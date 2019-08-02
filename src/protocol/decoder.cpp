@@ -96,7 +96,7 @@ Result<void, Error>
 Decoder::read(Address* addr) {
 	auto r = read(&addr->addr.ss_family);
 	if (!r) {
-		 return Err(r.getError());
+		 return r;
 	}
 
 	switch (addr->addr.ss_family) {
@@ -109,7 +109,7 @@ Decoder::read(Address* addr) {
 		readAddress(_src, *reinterpret_cast<sockaddr_in6*>(&addr->addr));
 	} break;
 	default:
-		return Err(makeError(BasicError::InvalidInput, "address family"));
+		return makeError(BasicError::InvalidInput, "address family");
 	}
 
 	return Ok();

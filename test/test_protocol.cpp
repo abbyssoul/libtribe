@@ -54,13 +54,13 @@ struct TestGossipMessage : public ::testing::Test {
 		auto message = parser.parse(reader);
 		if (!message) {
 			ADD_FAILURE() << "Failed to parse message from a buffer";
-			return Err(Error{});
+			return Error{};
 		}
 
 		auto& msg = *message;
 		if (!std::holds_alternative<MessageType>(msg)) {
 			ADD_FAILURE() << "Unexpected message type parsed";
-			return Err(Error{});
+			return Error{};
 		}
 
 		return Ok(std::get<MessageType>(std::move(msg)));

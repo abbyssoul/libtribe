@@ -125,7 +125,7 @@ parseIPAddress(StringView str) {
 	if (auto r2 = tryParseIP6(str))
 		return Ok(r2.moveResult());
 
-	return Err(makeError(BasicError::InvalidInput, "parseIPAddress"));
+	return makeError(BasicError::InvalidInput, "parseIPAddress");
 }
 
 Address
@@ -206,12 +206,12 @@ tryParseAddress(StringView src) {
 	}
 
 	if (portValue.empty()) {
-		return Err(makeError(BasicError::InvalidInput, "tryParseAddress"));
+		return makeError(BasicError::InvalidInput, "tryParseAddress");
 	}
 
 	auto address = parseIPAddress(ipString);
 	if (!address) {
-		return Err(address.moveError());
+		return address.moveError();
 	}
 
 	// FIXME: Use uint16 parser to catch uint16 overflow
@@ -220,7 +220,7 @@ tryParseAddress(StringView src) {
 			: std::strtoul(portValue.data(), nullptr, 10);
 
 	if (maybePort > std::numeric_limits<uint16>::max()) {
-		return Err(makeError(BasicError::Overflow, "tryParseAddress:port"));
+		return makeError(BasicError::Overflow, "tryParseAddress:port");
 	}
 
 	auto const port = narrow_cast<uint16>(maybePort);

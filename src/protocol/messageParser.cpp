@@ -35,7 +35,7 @@ parseJoinRequest(ByteReader& reader) {
 			.then([&](){ return decoder.read(&msg.auth);  });
 
 	if (!result) {
-		return Err(MessageParser::Error{});
+		return MessageParser::Error{};
 	}
 
 	return Ok(std::move(msg));
@@ -51,7 +51,7 @@ parseJoinAck(ByteReader& reader) {
   // .then([&](){ return decoder.read(&msg.snapshot);  });
 
 	if (!result) {
-		return Err(MessageParser::Error{});
+		return MessageParser::Error{};
 	}
 
 	return Ok(std::move(msg));
@@ -72,7 +72,7 @@ parseJoinRedirect(ByteReader& reader) {
 			.then([&](){ return decoder.read(&reasonMessage);	});
 
 	if (!result) {
-		return Err(MessageParser::Error{});
+		return MessageParser::Error{};
 	}
 
 	ConnectResponseRedirect msg {
@@ -96,7 +96,7 @@ parseConnectRejected(ByteReader& reader) {
 						.then([&](){ return decoder.read(&reasonMessage);	});
 
 	if (!result) {
-		return Err(MessageParser::Error{});
+		return MessageParser::Error{};
 	}
 
 	ConnectResponseRejected msg {
@@ -116,7 +116,7 @@ parseBroadcastMessage(ByteReader& reader) {
 		return Ok(std::move(msg));
 	}
 
-	return Err(MessageParser::Error{});
+	return MessageParser::Error{};
 }
 
 
@@ -130,7 +130,7 @@ parsePingMessage(ByteReader& reader) {
 						 .then([&](){ return decoder.read(&msg.ttl); });
 
 	if (!result) {
-		return Err(MessageParser::Error{});
+		return MessageParser::Error{};
 	}
 
 	return Ok(std::move(msg));
@@ -145,7 +145,7 @@ parsePongMessage(ByteReader& reader) {
 						 .then([&](){ return decoder.read(&msg.nodeDetails); })
 						 .then([&](){ return decoder.read(&msg.ttl); });
 	if (!result) {
-		return Err(MessageParser::Error{});
+		return MessageParser::Error{};
 	}
 
 	return Ok(std::move(msg));
@@ -161,7 +161,7 @@ MessageParser::parseMessageHeader(ByteReader& buffer) const {
 
 	// Check that we have enough data to read mandatory message header
 	if (dataAvailliable < mandatoryHeaderSize) {
-		return Err(MessageParser::Error{});
+		return MessageParser::Error{};
 	}
 
 	Gossip::MessageHeader header;
@@ -170,11 +170,11 @@ MessageParser::parseMessageHeader(ByteReader& buffer) const {
 //    // Sanity checks:
 //    // It is a serious error if server responded with the message of a size bigger than negotiated one.
 //    if (header.msgSize < headerSize()) {
-//        return Err(MessageParser::Error{});
+//        return MessageParser::Error{};
 //    }
 
 //    if (header.msgSize > maxMessageSize()) {
-//        return Err(MessageParser::Error{});
+//        return MessageParser::Error{};
 //    }
 
 	// Read message type:
@@ -184,7 +184,7 @@ MessageParser::parseMessageHeader(ByteReader& buffer) const {
 	header.type = static_cast<Gossip::MessageType>(messageBytecode);
 //    if (header.type < MessageType::_beginSupportedMessageCode ||
 //        header.type >= MessageType::_endSupportedMessageCode) {
-//        return Err(MessageParser::Error{});
+//        return MessageParser::Error{};
 //    }
 
 	// Read message tag. Tags are provided by the client and can not be checked by the message parser.
@@ -199,7 +199,7 @@ Result<Message, MessageParser::Error>
 MessageParser::parse(ByteReader& reader) const {
 	auto maybeHeader = parseMessageHeader(reader);
 	if (!maybeHeader) {
-		return Err(maybeHeader.moveError());
+		return maybeHeader.moveError();
 	}
 
 	auto& header = maybeHeader.unwrap();
@@ -215,5 +215,5 @@ MessageParser::parse(ByteReader& reader) const {
 	case Gossip::MessageType::Broadcast:		return parseBroadcastMessage(reader);
 	}
 
-	return Err(MessageParser::Error{});
+	return MessageParser::Error{};
 }
