@@ -18,7 +18,7 @@
 using namespace tribe;
 
 
-TEST(TestAddress, testParsing_ipv4) {
+TEST(Address, parse_ipv4) {
 	EXPECT_TRUE(tryParseAddress("238.255.0.1:5670").isOk());
 	EXPECT_TRUE(tryParseAddress("255.255.255.255:5670").isOk());
 
@@ -31,7 +31,7 @@ TEST(TestAddress, testParsing_ipv4) {
 }
 
 
-TEST(TestAddress, testParsing_ipv6) {
+TEST(Address, parsing_ipv6) {
 	EXPECT_TRUE(tryParseAddress("[ff02::1]:5678").isOk());
 	EXPECT_TRUE(tryParseAddress("[2001:db8:85a3:8d3:1319:8a2e:370:7348]:5670").isOk());
 	EXPECT_TRUE(tryParseAddress("[fe80::27ae:adff:dfa1:743e]:5670").isOk());

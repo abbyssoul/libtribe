@@ -26,14 +26,14 @@
 using namespace tribe;
 
 
-TEST(TestBroadcastModel, test_initialModel) {
+TEST(BroadcastModel, test_initialModel) {
 	auto model = BroadcastModel{};
 
 	ASSERT_TRUE(model.groups.empty());
 }
 
 
-TEST(TestBroadcastModel, test_join_group) {
+TEST(BroadcastModel, test_join_group) {
 	auto const group1Address = anyAddress(0);
 	auto model = update(BroadcastModel{}, JoinBroadcastGroup{group1Address});
 	ASSERT_EQ(1, model.groups.size());
@@ -45,7 +45,7 @@ TEST(TestBroadcastModel, test_join_group) {
 	ASSERT_NE(model2.groups.find(group2Address), model2.groups.end());
 }
 
-TEST(TestBroadcastModel, test_LeaveBroadcastGroup) {
+TEST(BroadcastModel, test_LeaveBroadcastGroup) {
 	auto maybeTestAddress = tryParseAddress("10.1.2.3:7654");
 	ASSERT_TRUE(maybeTestAddress.isOk());
 	auto const groupAddress = *maybeTestAddress;
@@ -60,7 +60,7 @@ TEST(TestBroadcastModel, test_LeaveBroadcastGroup) {
 }
 
 
-TEST(TestBroadcastModel, test_LeaveBroadcastGroup_nonExistent) {
+TEST(BroadcastModel, test_LeaveBroadcastGroup_nonExistent) {
 	auto maybeTestAddress = tryParseAddress("10.1.2.3:7654");
 	ASSERT_TRUE(maybeTestAddress.isOk());
 	auto const groupAddress = *maybeTestAddress;

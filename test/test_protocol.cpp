@@ -41,7 +41,7 @@ TEST(TestProtocol, test_parser) {
 	ASSERT_FALSE(message.isOk());
 }
 
-struct TestGossipMessage : public ::testing::Test {
+struct GossipMessage : public ::testing::Test {
 
 	/// Test error
 	struct Error{};
@@ -76,7 +76,7 @@ protected:
 };
 
 
-TEST_F(TestGossipMessage, ConnectRequest) {
+TEST_F(GossipMessage, ConnectRequest) {
 	messageWriter.join(otherNodeInfo);
 
 	EXPECT_TRUE(expectMessage<ConnectRequest>()
@@ -91,7 +91,7 @@ TEST_F(TestGossipMessage, ConnectRequest) {
 
 
 
-TEST_F(TestGossipMessage, ConnectResponseAck) {
+TEST_F(GossipMessage, ConnectResponseAck) {
 	messageWriter.joinAck(selfNodeInfo);
 
 	EXPECT_TRUE(expectMessage<ConnectResponseAck>()
@@ -102,7 +102,7 @@ TEST_F(TestGossipMessage, ConnectResponseAck) {
 }
 
 
-TEST_F(TestGossipMessage, ConnectResponseRedirect) {
+TEST_F(GossipMessage, ConnectResponseRedirect) {
 	auto maybeAltAddress = tryParseAddress("10.1.1.3:12483");
 	ASSERT_TRUE(maybeAltAddress.isOk());
 	auto altAddress = *maybeAltAddress;
