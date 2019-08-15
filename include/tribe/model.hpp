@@ -124,7 +124,7 @@ struct PeersModel {
 
 
 //---------------------------------------------------------------------------
-// Peer management
+// Peer management actions
 //---------------------------------------------------------------------------
 
 /// Add a single seed to the list of seeds

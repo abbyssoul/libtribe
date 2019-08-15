@@ -34,21 +34,21 @@ namespace tribe {
 
 /// Requrest to connect to a recepient and join it's group
 struct ConnectRequest {
-	NodeInfo		nodeInfo;
+	NodeInfo			nodeInfo;
 	Solace::MemoryView	token;
 	Solace::MemoryView	auth;
 };
 
 /// Response acknowleding a node joining the group of the sender
 struct ConnectResponseAck {
-	NodeInfo		self;  	// The peer you have joined
+	NodeInfo			self;  	// The peer you have joined
 	// TODO(abbyssoul): Encoded base state a view of the group this peer is sharing with requestor
 };
 
 /// Response when peer cannot accept requestor into a group but someone else in the group may
 struct ConnectResponseRedirect {
-	Address			otherNode;
-	Solace::Error	reason;
+	Address				otherNode;
+	Solace::Error		reason;
 };
 
 /// Response when peer rejects connection request in a polite manner
@@ -58,21 +58,21 @@ struct ConnectResponseRejected {
 
 /// "Are you there?"
 struct PingMessage {
-	NodeID			origin;
-	NodeID			target;
+	NodeID				origin;
+	NodeID				target;
 	Solace::uint8		ttl;
 };
 
 /// "Hey! I am alive" Message
 struct PongMessage {
-	NodeID			origin;
-	NodeInfo		nodeDetails;
+	NodeID				origin;
+	NodeInfo			nodeDetails;
 	Solace::uint8		ttl;
 };
 
 /// Broadcast message to elicit peer intoduction
 struct BroadcastMessage {
-	NodeInfo		node;
+	NodeInfo			node;
 };
 
 using Message = std::variant<ConnectRequest,
