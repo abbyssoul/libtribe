@@ -17,7 +17,7 @@ Sans-IO C++23 library for **Partial-View SWIM + Lifeguard** Group Membership and
 HyParView/Cyclon:
 
 - **Partial-view by design**: bounded active view (`maxPeers`) with outbound headroom (`targetPeers <= maxPeers`),
-  bounded passive view (`maxSeeds`), capacity redirects, and Cyclon-style peer sampling.
+  bounded passive view (`maxSeeds`), edge splitting for newcomers, capacity redirects, and Cyclon-style peer sampling.
 - **Lifeguard failure detection**: Local Health Multiplier (`LHM`), indirect `PingReq` relays with explicit `Nack`,
   Dogpile logarithmic suspicion timeouts, Buddy System fast refutation, and Ringpop anti-zombie tombstones.
 - **Security-aware unknown-peer probing**: transport-verified `SenderTrust` allows authenticated non-member peers to
@@ -27,7 +27,8 @@ HyParView/Cyclon:
 
 See [docs/intro.md](docs/intro.md) for motivation, [docs/protocol.md](docs/protocol.md) for the full v1 protocol
 specification, [docs/lessons-for-prod-distributed-systems.md](docs/lessons-for-prod-distributed-systems.md) for
-field-tested SWIM lessons, and [docs/coding_convention.md](docs/coding_convention.md) for C++23 coding conventions.
+field-tested SWIM lessons, [docs/scaling-to-1m.md](docs/scaling-to-1m.md) for the plan to reach 1,000,000 nodes, and
+[docs/coding_convention.md](docs/coding_convention.md) for C++23 coding conventions.
 
 ## Usage
 
@@ -39,6 +40,8 @@ transmit any returned `SendDatagram` directives:
 #include <tribe/protocol/messageParser.hpp>
 #include <tribe/protocol/messageWriter.hpp>
 #include <tribe/tribe.hpp>
+
+#include <solace/byteBuffer.hpp>
 
 Solace::Result<void, tribe::Error>
 onDatagram(tribe::TribeEngine& engine,
@@ -64,10 +67,10 @@ onDatagram(tribe::TribeEngine& engine,
 		auto const& send = std::get<tribe::SendDatagram>(directive);
 		Solace::ByteWriter   writer{outBuf};
 		tribe::MessageWriter msgWriter{writer, clusterId};
-		if (auto const res = msgWriter.write(send.message); !res) {
+		if (auto res = msgWriter.write(send.message); !res) {
 			return res;
 		}
-		sendDatagram(send.destination, outBuf.view(0, writer.position()));
+		sendDatagram(send.destination, outBuf.data());
 	}
 
 	return Solace::Ok();
@@ -111,6 +114,10 @@ make test
 
 # Build examples:
 make examples
+
+# Build the simulator of large clusters, always optimised, and run 100,000 nodes of which 1% die:
+make simulator
+build/Release/bin/tribe_sim --nodes 100000 --seconds 90 --kill 0.01
 
 # Run static analysis (cpplint + cppcheck):
 make codecheck

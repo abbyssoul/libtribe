@@ -20,7 +20,7 @@ ifdef CONAN_PROFILE
     CONAN_INSTALL_PROFILE = --profile:host "$(CONAN_PROFILE)"
 endif
 
-.PHONY: all build-config lib tests test examples install doc
+.PHONY: all build-config lib tests test examples simulator simulator-optimised install doc
 all: lib
 
 # Unreleased dependencies must be in the Conan cache first: see ci/export-deps.sh.
@@ -47,6 +47,13 @@ test: tests
 
 examples: build-config
 	cmake --build $(BUILD_DIR) --target examples --parallel
+
+# Always optimised: a simulation with sanitizers takes many times longer.
+simulator:
+	$(MAKE) dbg= sanitize= coverage= profile= simulator-optimised
+
+simulator-optimised: build-config
+	cmake --build $(BUILD_DIR) --target tribe_sim --parallel
 
 install: lib
 	cmake --install $(BUILD_DIR)

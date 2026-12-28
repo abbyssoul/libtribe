@@ -42,9 +42,9 @@ To prevent the overlay from saturating all nodes at `maxPeers` and causing join 
   `members.size() < targetPeers`.
 - The remaining `maxPeers - targetPeers` slots are preserved as **headroom for incoming `ConnectRequest`s** from
   newly joining or healing peers.
-- Once a node reaches `maxPeers`, additional incoming `ConnectRequest`s are either redirected
-  (`ConnectResponseRedirect` pointing to the healthiest, least-loaded active peer when `allowedRedirect` is enabled)
-  or rejected (`ConnectResponseRejected`).
+- Once a node reaches `maxPeers`, it [splits an edge](#14-joining-a-full-node) for the newcomer. Without headroom
+  (`targetPeers == maxPeers`), or when joining is not allowed, it redirects (`ConnectResponseRedirect` pointing to the
+  healthiest, least-loaded active peer when `allowedRedirect` is enabled) or rejects (`ConnectResponseRejected`).
 
 ### 1.2 Sans-IO and Driver-Owned Configuration
 
@@ -58,6 +58,23 @@ To prevent the overlay from saturating all nodes at `maxPeers` and causing join 
 - Every hot-path operation (`onMessage`, `onTick`, `leave`, `MessageParser::parse`, `MessageWriter::write`) performs
   **zero dynamic heap allocations**. All buffers and tables are allocated once via `MemoryManager&` during
   `makeTribeEngine` or reside in fixed-capacity `Solace::InplaceVector` / `Solace::ByteBuffer` storage.
+
+### 1.4 Joining a Full Node
+
+Redirects alone can not grow a cluster: the first `maxPeers + 1` nodes fill each other's views, and every redirect then
+leads to another full node of that group. So a full node `A` makes room for a newcomer `X`:
+
+1. `A` picks a random `Alive` peer `P`, stops tracking it, and sends it `Disconnect(A, altAddress = X)`.
+2. `A` takes `X` and answers `ConnectResponseAck`, whose sample contains `P`.
+3. `X` still needs peers and connects to `P`. If `P` fell below its `targetPeers`, it connects to `X`.
+
+The edge `A-P` becomes `A-X` and `X-P`. `P` is alive and stays in the cluster, so there is no tombstone and no rumor, and the
+drivers of `A` and `P` only see `PeerRemoved`.
+
+This needs `targetPeers < maxPeers`. Without headroom, `P` would fall below its target and take a place from somebody else,
+without end. **A cluster whose nodes all have `targetPeers == maxPeers` can stop growing at `maxPeers + 1` nodes.**
+
+A member that sends `ConnectRequest` again has missed the answer, and gets it again even if the node is full.
 
 ---
 
@@ -179,6 +196,9 @@ When `P` receives a `Suspect` or `Dead` item about itself with `item.gen >= self
 - **Gossip Queue**: bounded `_gossipQueue` (capacity `maxGossipEntries`). Entries are piggybacked onto `Ping`,
   `PingReq`, and `Ack` packets in **fewest-transmissions-first** order (`MaxGossipPerPacket = 8`) and pruned once
   transmitted `retransmitMult * ceil(log2(N + 1))` times. When full, the most-transmitted entry is evicted.
+- **Who passes on a death**: only a node that holds the peer in its active view gossips that it is `Dead` or `Left`. Others
+  record the tombstone and stay silent. In a partial view nobody else needs the news, and if all passed it on, it would
+  start anew each time it is heard and never end.
 - **Peer Sampling**: `ConnectResponseAck`, `Ping`, and `Ack` carry up to `MaxSamplesPerPacket = 4` `PeerSample`
   entries (`node`, `address`, `age`) selected from active peers (`age = 0`) and passive seeds (`age + 1`).
   Recipients merge unknown samples into their passive view (`seeds`), evicting rejected or oldest entries when at
@@ -221,14 +241,18 @@ inside `libtribe`. After verifying the datagram's authentication tag and cluster
 
 | Message from `src` | `src` in active view? | `SenderTrust` | Engine Action | Mutates Active View? |
 | :--- | :--- | :--- | :--- | :--- |
-| `Ping` | Yes | Any | Update `lastHeardMs`, apply gossip/samples, reply `Ack` | Refreshes existing peer |
-| `Ping` | **No** | **`Untrusted`** | **Silently drop** (0 replies, 0 events) | **No** |
+| Any except `ConnectRequest` | Any | **`Untrusted`** | **Silently drop** (0 replies, 0 events) | **No** |
+| `Ping` | Yes | `ClusterMember` | Update `lastHeardMs`, apply gossip/samples, reply `Ack` | Refreshes existing peer |
 | `Ping` | **No** | **`ClusterMember`** | Reply `Ack` (with gossip/samples) | **No (strict invariant)** |
-| `PingReq` | Yes | Any | Apply gossip, relay `Ping` to `targetAddress` | No |
-| `PingReq` | **No** | **`Untrusted`** | **Silently drop** (0 relays) | **No** |
+| `PingReq` | Yes | `ClusterMember` | Apply gossip, relay `Ping` to `targetAddress` | No |
 | `PingReq` | **No** | **`ClusterMember`** | Apply gossip, relay `Ping` to `targetAddress` | **No** |
-| `ConnectRequest` | No | `Untrusted` (when `requireAuthenticatedJoin` is true) | Silently drop | No |
-| `ConnectRequest` | No | Authorized | Admit if `< maxPeers`; else `Redirect` or `Rejected` | Only via explicit Join |
+| `Leave`, `Disconnect` | Yes | `ClusterMember` | Stop tracking the sender | Removes the sender |
+| `ConnectRequest` | Any | `Untrusted` | Reply `Rejected` | No |
+| `ConnectRequest` | No | `ClusterMember` | Admit, [splitting an edge](#14-joining-a-full-node) if full; else `Redirect` or `Rejected` | Only via explicit Join |
+
+An id or an address in a datagram proves nothing, as anybody can write those of a member into it. So being in the active
+view does not replace authentication. A driver without authentication passes `ClusterMember` for everything, and then trusts
+everybody who can reach its port.
 
 ### 4.3 No Auto-Join / No Auto-Heal on `Ping`
 
@@ -248,7 +272,7 @@ altering `A`'s worldview**:
 
 All protocol messages are framed inside a single datagram with a maximum payload budget of
 **`Gossip::MaxMessageSize = 1200` bytes** (safe under standard IPv4 and IPv6 path MTUs without UDP fragmentation).
-All multi-byte integers are encoded in **big-endian (network) byte order**.
+All multi-byte integers are encoded in **little-endian byte order**. Only the octets of an IP address are in network order.
 
 ### 5.1 Common 6-Byte Header
 
@@ -262,17 +286,17 @@ Every datagram begins with a fixed 6-byte header (`MessageHeader`):
 ```
 
 - `version`: must equal `Gossip::ProtocolVersion` (`1`). Any other value returns `TribeError::UnsupportedVersion`.
-- `type`: message type code (`Gossip::MessageType`, `0x01`..`0x0A`). Unknown codes return `TribeError::InvalidMessage`.
+- `type`: message type code (`Gossip::MessageType`, `0x01`..`0x0A` and `0xFA`). Unknown codes return `TribeError::InvalidMessage`.
 - `clusterId`: 32-bit cluster group identifier (`GroupID`). When `MessageParser::parse(src, expectedCluster)` is
   supplied a non-zero `expectedCluster`, mismatches return `TribeError::ClusterMismatch` before parsing the payload.
 
 ### 5.2 Primitive Encodings
 
 - **`NodeInfo`** (8 bytes): `id[4]` (`uint32`) + `gen[4]` (`uint32`).
-- **`Address`**: `family[1]` (`0` = empty, `1` = IPv4, `2` = IPv6) + `addr[4 or 16]` + `port[2]` (`uint16`).
+- **`Address`**: `family[1]` (`4` = IPv4, `6` = IPv6; an empty address is not valid) + `port[2]` (`uint16`) + `addr[4 or 16]`.
 - **`Bytes` (`token`, `auth`, `etag`)**: `len[2]` (`uint16`) + `data[len]`.
-- **`Error`**: `domain[8]` (`uint64`) + `code[4]` (`uint32`) + `tag[Bytes]`.
-- **`GossipItem`**: `kind[1]` (`0=Alive, 1=Suspect, 2=Dead, 3=Left`) + `node[NodeInfo]` + `from[4]` (`NodeID`) +
+- **`Error`**: `domain[8]` (`uint64`) + `code[8]` (`uint64`) + `tag[Bytes]`.
+- **`GossipItem`**: `kind[1]` (`1=Alive, 2=Suspect, 3=Dead, 4=Left`) + `node[NodeInfo]` + `from[4]` (`NodeID`) +
   `address[Address]`.
 - **`GossipList`**: `count[1]` (`<= 8`) + `count * GossipItem`.
 - **`PeerSample`**: `node[NodeInfo]` + `address[Address]` + `age[2]` (`uint16`).
@@ -289,9 +313,10 @@ Every datagram begins with a fixed 6-byte header (`MessageHeader`):
 | `Ping` | `0x05` | `seqNo[4]`, `origin[NodeInfo]`, `targetId[4]`, `gossip[GossipList]`, `sample[SampleList]` | Direct liveness probe + piggybacked gossip & peer samples |
 | `PingRequest` | `0x06` | `seqNo[4]`, `origin[NodeInfo]`, `targetId[4]`, `targetAddress[Address]`, `gossip[GossipList]` | Indirect probe request routed via relay to `targetAddress` |
 | `Ack` | `0x07` | `seqNo[4]`, `responder[NodeInfo]`, `gossip[GossipList]`, `sample[SampleList]` | Probe acknowledgement + piggybacked gossip & peer samples |
-| `Nack` | `0x08` | `seqNo[4]`, `responder[NodeInfo]`, `targetId[4]` | Lifeguard negative ack when relay's probe to target timed out |
-| `Leave` | `0x09` | `nodeInfo[NodeInfo]` | Graceful voluntary departure notification |
-| `Broadcast` | `0x0A` | `nodeInfo[NodeInfo]` | Optional LAN discovery seed announcement |
+| `Nack` | `0x08` | `seqNo[4]`, `targetId[4]` | Lifeguard negative ack when relay's probe to target timed out |
+| `Leave` | `0x09` | `nodeInfo[NodeInfo]`, `token[Bytes]` | Graceful voluntary departure notification |
+| `Disconnect` | `0x0A` | `nodeInfo[NodeInfo]`, `altAddress[Address]` | Sender made room for `altAddress` and no longer tracks the receiver |
+| `Broadcast` | `0xFA` | `nodeInfo[NodeInfo]` | Optional LAN discovery seed announcement |
 
 ---
 

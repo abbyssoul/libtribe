@@ -10,15 +10,24 @@ set(TEST_SOURCE_FILES
         test_gossip_messages.cpp
         test_protocol.cpp
         test_simulator.cpp
+        test_scale.cpp
         test_noAllocation.cpp
     )
 
 find_package(GTest REQUIRED)
+find_package(Threads REQUIRED)
+
+# Large simulated clusters: small ones run with the unit tests, and tribe_sim runs the others.
+add_library(tribe_scale STATIC EXCLUDE_FROM_ALL scale/scaleSimulation.cpp)
+target_link_libraries(tribe_scale PUBLIC ${PROJECT_NAME} Threads::Threads)
+# GCC warns about the index arithmetic inside its own std::sort.
+target_compile_options(tribe_scale PRIVATE $<$<CXX_COMPILER_ID:GNU>:-Wno-strict-overflow>)
 
 add_executable(test_${PROJECT_NAME} EXCLUDE_FROM_ALL ${TEST_SOURCE_FILES})
 
 target_link_libraries(test_${PROJECT_NAME}
     ${PROJECT_NAME}
+    tribe_scale
     GTest::gtest
     $<$<PLATFORM_ID:Linux>:rt>
     )
@@ -34,3 +43,13 @@ add_test(
     NAME test_${PROJECT_NAME}
     COMMAND test_${PROJECT_NAME}
     )
+
+if(TRIBE_BUILD_EXAMPLES)
+  find_package(libclime CONFIG REQUIRED)
+
+  add_executable(tribe_sim EXCLUDE_FROM_ALL scale/tribe_sim.cpp)
+  target_link_libraries(tribe_sim PRIVATE tribe_scale libclime::libclime)
+
+  add_dependencies(test_${PROJECT_NAME} tribe_sim)
+  add_test(NAME simulator_small_cluster COMMAND tribe_sim --nodes 200 --seconds 5 --join-seconds 1 --threads 2)
+endif()

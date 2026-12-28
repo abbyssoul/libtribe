@@ -22,8 +22,15 @@ Apply them to library code, examples and tests. Keep changes local and require C
     `self.gen = T_gen + 1` via self-refutation. Drivers should also seed initial `gen` monotonically (e.g., Unix time).
   - Lifeguard Buddy System must synthesize `Suspect(P, P.gen)` directly from `TribeModel`'s active peer state when
     packing gossip to a currently-suspected peer `P`, even after the rumor ages out of `_gossipQueue`.
-  - Unknown-peer `Ping`/`PingReq` require transport-verified `SenderTrust::ClusterMember` and must never mutate the
-    receiver's active view (no auto-join/auto-heal on `Ping`). Untrusted non-member packets are silently dropped.
+  - Untrusted packets are dropped in `TribeEngine::onMessage` before any handler, even with the id of a member: only
+    `ConnectRequest` gets a rejection. Do not check trust in handlers instead: `Leave` was forgotten that way.
+  - `Ping`/`PingReq` from authenticated non-members must never mutate the receiver's active view (no auto-join/auto-heal).
+  - A full node with headroom splits an edge for a newcomer (`splitEdgeFor`). With redirects alone, a cluster stopped at
+    `maxPeers + 1` nodes. Test growth with many times more nodes than `maxPeers`.
+  - Only holders of a peer gossip its `Dead`/`Left`. Otherwise the rumor never ends, and tombstones do not stop it.
+  - `nextDeadlineMs()` must not name a time at which `onTick` can do nothing: drivers spin. The simulator checks it.
+- The goal is a cluster of 1,000,000 nodes with small views: read [docs/scaling-to-1m.md](docs/scaling-to-1m.md) for the plan
+  and the baseline. The cost of a node may depend on the size of its view, never on that of the cluster.
 - Follow the [library design principles](docs/coding_convention.md#library-design-principles). Prefer fixed-size
   storage for known counts. The application owns threads, sockets, clocks, RNG, configuration loading, process
   lifetime and logging. Never read config files, environment variables, or CLI flags from library code.
@@ -43,5 +50,9 @@ Apply them to library code, examples and tests. Keep changes local and require C
   Run `./configure` after changing the wrapper. Each `make test` refreshes Conan and CMake configuration.
 - `test/test_noAllocation.cpp` verifies that address parsing, message encoding/decoding, and protocol handling
   perform zero heap allocations: extend it whenever adding new hot-path operations.
+- Changes of joining, probing or gossip can look fine with 30 nodes and fail with 10,000. Compare them with the baseline in
+  [the plan for 1,000,000 peers](docs/scaling-to-1m.md#baseline): `make simulator`, then `build/Release/bin/tribe_sim`.
+  Run one at a time, it uses all cores. The order in which datagrams of one step arrive must stay random: sorted by
+  sender, the cluster looked better at finding deaths than it is.
 - Follow [CONTRIBUTING.md](CONTRIBUTING.md) for tests and checks: register new test files in `test/CMakeLists.txt`
   and run `make test` and `make codecheck`.

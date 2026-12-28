@@ -85,8 +85,10 @@ converging a joining node becomes slow or fails under churn.
 - Separate hard capacity **`maxPeers`** from proactive outbound target **`targetPeers`** (`targetPeers < maxPeers`).
 - Proactively dial passive seeds only while `activePeers < targetPeers`.
 - Reserve `maxPeers - targetPeers` slots as **headroom for incoming `ConnectRequest`s**.
-- When full (`activePeers == maxPeers`), redirect to the healthiest active peer with the lowest advertised
-  `peerCount / capacity` ratio rather than picking blindly.
+- **Headroom and redirects are not enough.** The first `maxPeers + 1` nodes join each other until all are full, and every
+  redirect then leads to another of them. We saw 17 of 10,000 nodes join. A full node has to make room: let go of one
+  peer, take the newcomer, and introduce the two to each other. The edge is split and nobody loses a link.
+- A test with 30 nodes did not show this, and one with 100 did. Test with many times more nodes than a view holds.
 
 ---
 
@@ -167,7 +169,36 @@ Designing the protocol core as a pure, single-threaded, zero-allocation state ma
 
 ---
 
-## 10. Wire Protocol Hygiene & Operational Checklist
+## 10. In a Partial View, Only the Neighbours of a Dead Peer Pass on the News
+
+**The failure mode (17 nodes, one crash):** every node that heard `Dead(P)` recorded a tombstone and queued the rumor, also
+when it did not hold `P`. After a node had sent it often enough and dropped it, a neighbour sent it back and it started anew.
+Minutes later the rumor still filled every packet, and each round renewed the tombstones.
+
+**Ignoring what a tombstone already covers is not enough.** The cache is bounded: with more deaths than places, tombstones are
+evicted, and the same news is new again.
+
+**The rule:** a node gossips `Dead` or `Left` only for peers in its own active view. The others need no news of `P`.
+
+---
+
+## 11. The Next Deadline Must Be One at Which Something Can Be Done
+
+A failed probe takes three ACK timeouts, which can be longer than the probe interval. The engine then reported the time of the
+next probe, which could not start yet. The driver woke, did nothing, and woke again: one core at 100% for each failed probe.
+Whatever blocks an action has to hide its deadline too. Let the simulator fail when time stands still.
+
+---
+
+## 12. Authenticate Before the State Machine, Not in Each Handler
+
+`Ping` from strangers was checked, but `Leave` was not, and packets with a member's id were trusted without proof. With a
+cluster secret set, one forged packet removed a healthy peer. Drop unproven packets at one place, before any handler runs, so
+that a new message type can not forget it.
+
+---
+
+## 13. Wire Protocol Hygiene & Operational Checklist
 
 - **Version + Cluster ID in the fixed header** (`version | type | clusterId`) so mismatched protocols or cross-cluster
   packets are rejected in O(1) before touching the parser or state machine.

@@ -1,0 +1,156 @@
+/*
+*  Copyright 2026 Ivan Ryabov
+*
+*  Licensed under the Apache License, Version 2.0 (the "License");
+*  you may not use this file except in compliance with the License.
+*  You may obtain a copy of the License at
+*
+*      http://www.apache.org/licenses/LICENSE-2.0
+*
+*  Unless required by applicable law or agreed to in writing, software
+*  distributed under the License is distributed on an "AS IS" BASIS,
+*  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+*  See the License for the specific language governing permissions and
+*  limitations under the License.
+*/
+/*******************************************************************************
+ * libtribe Unit Test Suite
+ *	@file		test/test_scale.cpp
+ *	@brief		Clusters with many times more nodes than a view holds
+ ******************************************************************************/
+#include "scale/scaleSimulation.hpp"
+
+#include <gtest/gtest.h>
+
+
+using namespace tribe;
+using namespace tribe::scale;
+using namespace Solace;
+
+
+namespace /* anonymous */ {
+
+/// Faster timers than the defaults, so that less time has to be simulated.
+MembershipSettings
+fastMembership() noexcept {
+	return MembershipSettings{.maxPeers = 8, .targetPeers = 6, .probeIntervalMs = 300, .ackTimeoutMs = 100};
+}
+
+}  // anonymous namespace
+
+
+TEST(TestScale, resultsDoNotDependOnTheNumberOfThreads) {
+	auto settings = SimulationSettings{
+			.nodes           = 200,
+			.joinMs          = 2000,
+			.minDelayMs      = 10,
+			.maxDelayMs      = 60,
+			.loss            = 0.02,
+			.kill            = 0.05,
+			.killAtMs        = 5000,
+			.churn           = 0.01,
+			.churnFromMs     = 5000,
+			.partition       = 0.3,
+			.partitionFromMs = 8000,
+			.partitionMs     = 2000,
+			.receiveRate     = 200,
+			.receiveQueue    = 5,
+			.membership      = fastMembership(),
+	};
+	auto const run = [&settings](uint32 threads) {
+		settings.threads = threads;
+		ScaleSimulation simulation{settings};
+		simulation.runUntil(4000);
+		static_cast<void>(simulation.report());
+		simulation.runUntil(15000);
+
+		return simulation.report();
+	};
+
+	auto const single = run(1);
+	EXPECT_GT(single.messages, 0U);
+	EXPECT_GT(single.lost, 0U);
+	EXPECT_GT(single.deathsFound, 0U);
+	EXPECT_EQ(single, run(2));
+	EXPECT_EQ(single, run(3));
+
+	settings.seed = 43;
+	EXPECT_NE(single, run(1));
+}
+
+
+TEST(TestScale, thousandNodesFormOneClusterAndFindTheDead) {
+	ScaleSimulation simulation{SimulationSettings{
+			.nodes      = 1000,
+			.threads    = 2,
+			.joinMs     = 3000,
+			.kill       = 0.02,
+			.killAtMs   = 10000,
+			.membership = fastMembership(),
+	}};
+
+	simulation.runUntil(9990);
+	auto const before = simulation.report();
+	EXPECT_EQ(1000U, before.up);
+	EXPECT_EQ(1000U, before.joined);
+	EXPECT_EQ(1000U, before.largestComponent);
+	EXPECT_EQ(0U, before.deadLinks);
+	EXPECT_EQ(0U, before.lost + before.dropped);
+
+	simulation.runUntil(40000);
+	auto const after = simulation.report();
+	EXPECT_EQ(980U, after.up);
+	EXPECT_EQ(980U, after.largestComponent);
+	EXPECT_EQ(0U, after.deadLinks);
+	EXPECT_GT(after.deathsFound, 0U);
+	EXPECT_EQ(0U, after.falseDeaths);
+	EXPECT_LE(after.medianDeathMs, after.slowestDeathsMs);
+}
+
+
+TEST(TestScale, partitionKeepsNodesApart) {
+	auto settings = SimulationSettings{
+			.nodes       = 200,
+			.threads     = 1,
+			.joinMs      = 1000,
+			.partition   = 0.5,
+			.partitionMs = 5000,
+			.membership  = fastMembership(),
+	};
+	{
+		ScaleSimulation simulation{settings};
+		simulation.runUntil(5000);
+		auto const report = simulation.report();
+		EXPECT_LT(report.largestComponent, 150U);
+		EXPECT_GT(report.lost, 0U);
+	}
+
+	settings.partitionMs = 0;
+	ScaleSimulation simulation{settings};
+	simulation.runUntil(5000);
+	EXPECT_EQ(200U, simulation.report().largestComponent);
+}
+
+
+TEST(TestScale, slowNodesDropWhatDoesNotFitIntoTheirQueue) {
+	auto settings = SimulationSettings{
+			.nodes        = 300,
+			.bootstraps   = 1,
+			.threads      = 1,
+			.joinMs       = 0,
+			.receiveRate  = 1000,
+			.receiveQueue = 10,
+			.membership   = fastMembership(),
+	};
+	{
+		// 299 nodes ask in the same step. Ten datagrams are handled, ten can wait.
+		ScaleSimulation simulation{settings};
+		simulation.runUntil(20);
+		EXPECT_EQ(299U - 20U, simulation.report().dropped);
+	}
+
+	settings.receiveQueue = 1000;
+	ScaleSimulation simulation{settings};
+	simulation.runUntil(20);
+	EXPECT_EQ(0U, simulation.report().dropped);
+}
