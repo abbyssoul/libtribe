@@ -70,6 +70,7 @@ struct Gossip {
 		Ack          = 7,
 		Nack         = 8,
 		Leave        = 9,
+		Disconnect   = 10,
 		Broadcast    = 250,
 	};
 
@@ -194,6 +195,13 @@ struct LeaveMessage {
 	Solace::MemoryView token{};
 };
 
+/// Tells a peer that the sender no longer tracks it, because it made room for @c altAddress.
+/// The sender is alive and stays in the cluster: this is neither a Leave nor a rumor.
+struct DisconnectMessage {
+	NodeInfo nodeInfo{};    ///< Identity of the sender.
+	Address  altAddress{};  ///< The node that took the place, offered as a replacement.
+};
+
 /// Variant holding any supported gossip protocol message.
 /// @note Views inside decoded messages borrow from the input ByteReader buffer and must not outlive it.
 using Message = std::variant<ConnectRequest,
@@ -205,6 +213,7 @@ using Message = std::variant<ConnectRequest,
 							 AckMessage,
 							 NackMessage,
 							 LeaveMessage,
+							 DisconnectMessage,
 							 BroadcastMessage>;
 
 /// Decoded datagram pairing the wire header's clusterId with the message payload.

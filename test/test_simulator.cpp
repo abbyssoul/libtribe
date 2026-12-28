@@ -115,6 +115,7 @@ public:
 	}
 
 	void runUntil(TimestampMs endTimeMs, TimestampMs latencyMs = 10) {
+		uint32 stalled = 0;
 		while (_nowMs <= endTimeMs) {
 			Optional<TimestampMs> nextEvent{none};
 
@@ -140,7 +141,14 @@ public:
 				break;
 			}
 
-			_nowMs = *nextEvent;
+			// Work can be overdue, such as seeds that are needed again. It must be done after a few ticks, though:
+			// a deadline that stays in the past makes a driver spin.
+			if (*nextEvent > _nowMs) {
+				_nowMs  = *nextEvent;
+				stalled = 0;
+			}
+			stalled += 1U;
+			ASSERT_LT(stalled, 100U) << "time stands still at " << _nowMs;
 
 			// Deliver all packets due at _nowMs.
 			while (!_wire.empty() && _wire.top().deliverAtMs <= _nowMs) {
@@ -461,4 +469,55 @@ TEST(TestSimulator, rollingRestartsWithResetGenHealMaroonedNodeViaPersistentBoot
 	EXPECT_EQ(2U, n1.engine.model().members().size());
 	EXPECT_EQ(2U, n2.engine.model().members().size());
 	EXPECT_EQ(2U, n3.engine.model().members().size());
+}
+
+
+TEST(TestSimulator, clusterGrowsFarBeyondTheSizeOfAView) {
+	// All views of the first nodes are full long before the others come.
+	ClusterSimulator sim{};
+	auto const       cfg = MembershipSettings{.maxPeers = 8, .targetPeers = 6, .seedRetryMs = 500};
+
+	constexpr std::size_t NodeCount = 150;
+	auto const            seedAddr  = sim.addNode(1, cfg, 1001).addr;
+	sim.runUntil(100);
+	for (uint32 id = 2; id <= NodeCount; ++id) {
+		auto& n = sim.addNode(id, cfg, 1000ULL + id * 17ULL);
+		ASSERT_TRUE(n.engine.addBootstrap(seedAddr, sim.nowMs()).isOk());
+		if (id % 10U == 0U) {
+			sim.runUntil(sim.nowMs() + 500);
+		}
+	}
+	sim.runUntil(sim.nowMs() + 20000);
+
+	std::size_t alone = 0;
+	for (std::size_t i = 0; i < NodeCount; ++i) {
+		auto const count = sim.node(i).engine.model().members().size();
+		EXPECT_LE(count, cfg.maxPeers);
+		alone += (count < 2U) ? 1U : 0U;
+	}
+	EXPECT_EQ(0U, alone);
+	EXPECT_EQ(NodeCount, sim.reachableLiveCount(0));
+}
+
+
+TEST(TestSimulator, newsOfDeathsEndsOnceEverybodyHasHeard) {
+	ClusterSimulator sim{};
+	auto const       cfg = MembershipSettings{.probeIntervalMs = 400, .ackTimeoutMs = 120, .tombstoneTtlMs = 10000};
+
+	constexpr std::size_t NodeCount = 17;
+	auto const            seedAddr  = sim.addNode(1, cfg, 1001).addr;
+	for (uint32 id = 2; id <= NodeCount; ++id) {
+		auto& n = sim.addNode(id, cfg, 1000ULL + id * 17ULL);
+		ASSERT_TRUE(n.engine.addBootstrap(seedAddr, 0).isOk());
+	}
+	sim.runUntil(10000);
+	sim.node(NodeCount - 1).crashed = true;
+	sim.runUntil(90000);
+
+	for (std::size_t i = 0; i < NodeCount - 1; ++i) {
+		auto const& engine = sim.node(i).engine;
+		EXPECT_TRUE(engine.model().findMember(NodeID{.value = NodeCount}).isNone());
+		EXPECT_TRUE(engine.gossipQueue().empty()) << "node " << sim.node(i).id << " still spreads old news";
+		EXPECT_TRUE(engine.tombstones().empty()) << "node " << sim.node(i).id << " was told again and again";
+	}
 }

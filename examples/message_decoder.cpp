@@ -104,6 +104,11 @@ struct GossipMessagePrinter {
 				  << ", \"token\": " << msg.token << " }\n";
 	}
 
+	void operator() (DisconnectMessage const& msg) const {
+		std::cout << "DisconnectMessage { \"nodeInfo\": " << msg.nodeInfo
+				  << ", \"altAddress\": " << msg.altAddress << " }\n";
+	}
+
 	void operator() (BroadcastMessage const& msg) const {
 		std::cout << "BroadcastMessage { \"nodeInfo\": " << msg.nodeInfo << " }\n";
 	}

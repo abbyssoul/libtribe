@@ -155,7 +155,7 @@ struct SeedEntry {
 struct MembershipSettings {
 	GroupID        clusterId{};              ///< Cluster / group identifier carried in every wire header.
 	Solace::uint32 maxPeers{16};             ///< Hard capacity of the active partial-view table.
-	Solace::uint32 targetPeers{12};          ///< Proactive outbound join target (<= maxPeers); leaves join headroom.
+	Solace::uint32 targetPeers{12};          ///< Proactive join target. Keep it < maxPeers, or growth may stop.
 	Solace::uint32 maxSeeds{32};             ///< Hard capacity of the passive seed / candidate table.
 	Solace::uint32 maxTombstones{32};        ///< Hard capacity of the anti-zombie tombstone cache.
 	Solace::uint32 maxGossipEntries{32};     ///< Hard capacity of the piggybacked dissemination buffer.
@@ -179,7 +179,7 @@ struct MembershipSettings {
 
 	bool isPromiscuous{true};                ///< Accept discovered seeds from redirects, broadcasts and samples.
 	bool allowedToJoin{true};                ///< Accept incoming JoinReq when below maxPeers.
-	bool allowedRedirect{true};              ///< Redirect incoming JoinReq when full or closed.
+	bool allowedRedirect{true};              ///< Redirect incoming JoinReq when full without headroom, or closed.
 
 	/// Effective proactive join target, always clamped to maxPeers.
 	[[nodiscard]] constexpr Solace::uint32 effectiveTargetPeers() const noexcept {

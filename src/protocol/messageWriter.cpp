@@ -225,6 +225,21 @@ MessageWriter::write(LeaveMessage const& message) noexcept {
 
 
 Result<void, Error>
+MessageWriter::write(DisconnectMessage const& message) noexcept {
+	Encoder encode{_writer};
+
+	if (auto res = writeHeader(encode, Gossip::MessageType::Disconnect, _clusterId); !res) {
+		return res;
+	}
+	if (auto res = encode.write(message.nodeInfo); !res) {
+		return res;
+	}
+
+	return encode.write(message.altAddress);
+}
+
+
+Result<void, Error>
 MessageWriter::write(Message const& message) noexcept {
 	return std::visit([this](auto const& msg) noexcept { return write(msg); }, message);
 }

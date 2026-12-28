@@ -276,6 +276,24 @@ parseLeaveMessage(ByteReader& reader) noexcept {
 
 
 Result<Message, Error>
+parseDisconnectMessage(ByteReader& reader) noexcept {
+	Decoder decoder{reader};
+
+	auto maybeInfo = decoder.readNodeInfo();
+	if (!maybeInfo) {
+		return maybeInfo.moveError();
+	}
+
+	auto maybeAddr = decoder.readAddress();
+	if (!maybeAddr) {
+		return maybeAddr.moveError();
+	}
+
+	return Ok(Message{DisconnectMessage{.nodeInfo = *maybeInfo, .altAddress = *maybeAddr}});
+}
+
+
+Result<Message, Error>
 parseBroadcastMessage(ByteReader& reader) noexcept {
 	Decoder decoder{reader};
 
@@ -300,6 +318,7 @@ parseBody(Gossip::MessageType type, ByteReader& src) noexcept {
 	case Gossip::MessageType::Ack:          return parseAckMessage(src);
 	case Gossip::MessageType::Nack:         return parseNackMessage(src);
 	case Gossip::MessageType::Leave:        return parseLeaveMessage(src);
+	case Gossip::MessageType::Disconnect:   return parseDisconnectMessage(src);
 	case Gossip::MessageType::Broadcast:    return parseBroadcastMessage(src);
 	}
 
@@ -346,6 +365,7 @@ MessageParser::parseMessageHeader(ByteReader& src) const noexcept {
 	case Gossip::MessageType::Ack:
 	case Gossip::MessageType::Nack:
 	case Gossip::MessageType::Leave:
+	case Gossip::MessageType::Disconnect:
 	case Gossip::MessageType::Broadcast:
 		return Ok(Gossip::MessageHeader{
 				.version   = *maybeVersion,

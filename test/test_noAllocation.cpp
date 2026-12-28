@@ -178,6 +178,17 @@ TEST(TestNoAllocation, tribeEngineAndBroadcastModelDoNotAllocateOnHotPath) {
 		// Authenticated rejoin colliding with active tombstone triggers zero-alloc catch-up Ping.
 		ASSERT_TRUE(engine.onMessage(1750, peerA, ConnectRequest{.nodeInfo = NodeInfo{.id = {2}, .gen = 1}},
 									 SenderTrust::ClusterMember).isOk());
+		// Fill the view, so that the last join splits an edge.
+		for (uint32 id = 10; id < 20; ++id) {
+			ASSERT_TRUE(engine.onMessage(1760, makeIPv4Address(10, 0, 1, static_cast<uint8>(id), 5670),
+										 ConnectRequest{.nodeInfo = NodeInfo{.id = {id}, .gen = 1}}).isOk());
+		}
+		ASSERT_TRUE(engine.model().findMember(NodeID{.value = 19}).isSome());
+		ASSERT_TRUE(engine.onMessage(1770, makeIPv4Address(10, 0, 1, 19, 5670), DisconnectMessage{
+				.nodeInfo   = NodeInfo{.id = {19}, .gen = 1},
+				.altAddress = peerB,
+		}).isOk());
+		ASSERT_TRUE(engine.model().findMember(NodeID{.value = 19}).isNone());
 		ASSERT_TRUE(engine.leave(1800).isOk());
 
 		ASSERT_TRUE(update(broadcastModel, JoinBroadcastGroup{.groupAddress = bcast}).isOk());

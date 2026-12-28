@@ -59,7 +59,7 @@ protected:
 };
 
 
-TEST_F(TestProtocol, joinHeadroomTargetPeersAndRedirectWhenAtMaxPeers) {
+TEST_F(TestProtocol, joinsOnlyUpToTargetPeersAndKeepsHeadroom) {
 	auto engine = makeEngine(MembershipSettings{
 			.maxPeers        = 2,
 			.targetPeers     = 1,
@@ -95,18 +95,89 @@ TEST_F(TestProtocol, joinHeadroomTargetPeersAndRedirectWhenAtMaxPeers) {
 	auto const inJoin = engine.onMessage(3100, otherAddr, ConnectRequest{.nodeInfo = otherNodeInfo}).unwrap();
 	EXPECT_EQ(2U, engine.model().members().size());
 	ASSERT_EQ(1U, inJoin.directives.size());
-	EXPECT_TRUE(std::holds_alternative<ConnectResponseAck>(std::get<SendDatagram>(inJoin.directives[0]).message));
+	EXPECT_TRUE(std::holds_alternative<ConnectResponseAck>(std::get<SendDatagram>(inJoin.directives[0]).message));}
 
-	// A third peer arriving at maxPeers is redirected to a healthy active peer.
-	auto const fourthAddr = makeIPv4Address(10, 0, 0, 4, 5670);
-	auto const overflow   = engine.onMessage(3200, fourthAddr,
-											 ConnectRequest{.nodeInfo = NodeInfo{.id = {4}, .gen = 1}}).unwrap();
+
+TEST_F(TestProtocol, fullNodeWithHeadroomSplitsAnEdgeForANewcomer) {
+	auto engine = makeEngine(MembershipSettings{.maxPeers = 2, .targetPeers = 1});
+	ASSERT_TRUE(engine.onMessage(0, remoteAddr, ConnectRequest{.nodeInfo = peerNodeInfo}).isOk());
+	ASSERT_TRUE(engine.onMessage(0, otherAddr, ConnectRequest{.nodeInfo = otherNodeInfo}).isOk());
+
+	auto const newAddr = makeIPv4Address(10, 0, 0, 4, 5670);
+	NodeInfo const newcomer{.id = {4}, .gen = 1};
+	auto const out = engine.onMessage(100, newAddr, ConnectRequest{.nodeInfo = newcomer}).unwrap();
+
 	EXPECT_EQ(2U, engine.model().members().size());
+	EXPECT_TRUE(engine.model().findMember(newcomer.id).isSome());
+	ASSERT_EQ(2U, out.directives.size());
+
+	// The released peer learns who took its place.
+	auto const& goodbye = std::get<SendDatagram>(out.directives[0]);
+	ASSERT_TRUE(std::holds_alternative<DisconnectMessage>(goodbye.message));
+	EXPECT_EQ(selfNodeInfo, std::get<DisconnectMessage>(goodbye.message).nodeInfo);
+	EXPECT_EQ(newAddr, std::get<DisconnectMessage>(goodbye.message).altAddress);
+
+	// The newcomer learns about the released peer.
+	auto const& welcome = std::get<SendDatagram>(out.directives[1]);
+	EXPECT_EQ(newAddr, welcome.destination);
+	ASSERT_TRUE(std::holds_alternative<ConnectResponseAck>(welcome.message));
+	bool offered = false;
+	for (auto const& sample : std::get<ConnectResponseAck>(welcome.message).sample) {
+		offered = offered || (sample.address == goodbye.destination);
+	}
+	EXPECT_TRUE(offered);
+
+	// The released peer is alive: no tombstone and no rumor about it.
+	ASSERT_EQ(2U, out.events.size());
+	ASSERT_TRUE(std::holds_alternative<PeerRemoved>(out.events[0]));
+	auto const releasedId = std::get<PeerRemoved>(out.events[0]).id;
+	EXPECT_TRUE(engine.model().findMember(releasedId).isNone());
+	EXPECT_TRUE(engine.tombstones().empty());
+	for (auto const& entry : engine.gossipQueue()) {
+		EXPECT_EQ(GossipKind::Alive, entry.item.kind);
+	}
+
+	// Asking again, because the answer was lost, gives the same answer and releases nobody else.
+	auto const again = engine.onMessage(200, newAddr, ConnectRequest{.nodeInfo = newcomer}).unwrap();
+	ASSERT_EQ(1U, again.directives.size());
+	EXPECT_TRUE(std::holds_alternative<ConnectResponseAck>(std::get<SendDatagram>(again.directives[0]).message));
+	EXPECT_TRUE(again.events.empty());
+}
+
+
+TEST_F(TestProtocol, fullNodeWithoutHeadroomRedirects) {
+	auto engine = makeEngine(MembershipSettings{.maxPeers = 2, .targetPeers = 2});
+	ASSERT_TRUE(engine.onMessage(0, remoteAddr, ConnectRequest{.nodeInfo = peerNodeInfo}).isOk());
+	ASSERT_TRUE(engine.onMessage(0, otherAddr, ConnectRequest{.nodeInfo = otherNodeInfo}).isOk());
+
+	auto const overflow = engine.onMessage(100, makeIPv4Address(10, 0, 0, 4, 5670),
+										   ConnectRequest{.nodeInfo = NodeInfo{.id = {4}, .gen = 1}}).unwrap();
+	EXPECT_EQ(2U, engine.model().members().size());
+	EXPECT_TRUE(overflow.events.empty());
 	ASSERT_EQ(1U, overflow.directives.size());
 	auto const& redirMsg = std::get<SendDatagram>(overflow.directives[0]).message;
 	ASSERT_TRUE(std::holds_alternative<ConnectResponseRedirect>(redirMsg));
 	EXPECT_EQ(static_cast<int>(TribeError::Overloaded),
 			  std::get<ConnectResponseRedirect>(redirMsg).reason.value());
+}
+
+
+TEST_F(TestProtocol, disconnectReleasesThePeerAndKeepsTheReplacement) {
+	auto engine = makeEngine();
+	ASSERT_TRUE(engine.onMessage(0, remoteAddr, ConnectRequest{.nodeInfo = peerNodeInfo}).isOk());
+	DisconnectMessage const goodbye{.nodeInfo = peerNodeInfo, .altAddress = otherAddr};
+
+	auto const forged = engine.onMessage(50, remoteAddr, goodbye, SenderTrust::Untrusted).unwrap();
+	EXPECT_TRUE(forged.events.empty());
+	EXPECT_EQ(1U, engine.model().members().size());
+
+	auto const out = engine.onMessage(100, remoteAddr, goodbye).unwrap();
+	EXPECT_TRUE(engine.model().members().empty());
+	EXPECT_TRUE(engine.tombstones().empty());
+	EXPECT_TRUE(out.directives.empty());
+	ASSERT_EQ(1U, out.events.size());
+	EXPECT_TRUE(std::holds_alternative<PeerRemoved>(out.events[0]));
+	EXPECT_TRUE(engine.model().findSeed(otherAddr).isSome());
 }
 
 
@@ -390,4 +461,114 @@ TEST_F(TestProtocol, persistentBootstrapHealsAfterDepartureWithBackoff) {
 		}
 	}
 	EXPECT_TRUE(sentConnectToBootstrap);
+}
+
+
+TEST_F(TestProtocol, untrustedDatagramsNeverChangeState) {
+	auto engine = makeEngine(MembershipSettings{.maxPeers = 4, .targetPeers = 2});
+	ASSERT_TRUE(engine.onMessage(0, remoteAddr, ConnectRequest{.nodeInfo = peerNodeInfo}).isOk());
+	ASSERT_TRUE(engine.onMessage(0, otherAddr, ConnectRequest{.nodeInfo = otherNodeInfo}).isOk());
+	ASSERT_TRUE(engine.addSeed(makeIPv4Address(10, 0, 0, 9, 5670), 0).isOk());
+
+	// Anybody can write the id and the address of a member into a datagram.
+	GossipList deadRumor{};
+	ASSERT_TRUE(deadRumor.push_back(GossipItem{
+			.kind = GossipKind::Dead,
+			.node = otherNodeInfo,
+			.from = peerNodeInfo.id,
+	}).isOk());
+
+	Message const forged[]{
+			LeaveMessage{.nodeInfo = peerNodeInfo},
+			PingMessage{.seqNo = 1, .origin = peerNodeInfo, .targetId = selfNodeInfo.id, .gossip = deadRumor},
+			PingRequestMessage{
+					.seqNo         = 2,
+					.origin        = peerNodeInfo,
+					.targetId      = otherNodeInfo.id,
+					.targetAddress = otherAddr,
+					.gossip        = deadRumor,
+			},
+			AckMessage{.seqNo = 3, .responder = nextGeneration(peerNodeInfo), .gossip = deadRumor},
+			ConnectResponseRejected{},
+			BroadcastMessage{.nodeInfo = NodeInfo{.id = {7}, .gen = 1}},
+	};
+	for (auto const& message : forged) {
+		auto const out = engine.onMessage(100, makeIPv4Address(10, 0, 0, 9, 5670), message,
+										  SenderTrust::Untrusted).unwrap();
+		EXPECT_TRUE(out.directives.empty()) << "message " << message.index();
+		EXPECT_TRUE(out.events.empty()) << "message " << message.index();
+	}
+
+	EXPECT_EQ(2U, engine.model().members().size());
+	ASSERT_TRUE(engine.model().findMember(peerNodeInfo.id).isSome());
+	EXPECT_EQ(peerNodeInfo.gen, (*engine.model().findMember(peerNodeInfo.id)).generation);
+	EXPECT_TRUE(engine.tombstones().empty());
+	ASSERT_EQ(1U, engine.model().seeds().size());
+	EXPECT_FALSE(engine.model().seeds()[0].seed.rejected);
+}
+
+
+TEST_F(TestProtocol, deathOfAPeerWeDoNotHoldIsNotPassedOn) {
+	auto engine = makeEngine();
+	ASSERT_TRUE(engine.onMessage(0, remoteAddr, ConnectRequest{.nodeInfo = peerNodeInfo}).isOk());
+
+	NodeInfo const stranger{.id = {77}, .gen = 3};
+	for (auto const kind : {GossipKind::Dead, GossipKind::Left}) {
+		GossipList rumor{};
+		ASSERT_TRUE(rumor.push_back(GossipItem{.kind = kind, .node = stranger, .from = peerNodeInfo.id}).isOk());
+		ASSERT_TRUE(engine.onMessage(100, remoteAddr, PingMessage{
+				.seqNo    = 1,
+				.origin   = peerNodeInfo,
+				.targetId = selfNodeInfo.id,
+				.gossip   = rumor,
+		}).isOk());
+	}
+
+	// The tombstone still guards against stale rumors, but the news ends here.
+	ASSERT_EQ(1U, engine.tombstones().size());
+	EXPECT_EQ(stranger.id, engine.tombstones()[0].id);
+	for (auto const& entry : engine.gossipQueue()) {
+		EXPECT_NE(stranger.id, entry.item.node.id);
+	}
+
+	// The holder of a peer does pass on that it left.
+	ASSERT_TRUE(engine.onMessage(200, remoteAddr, LeaveMessage{.nodeInfo = peerNodeInfo}).isOk());
+	bool passedOn = false;
+	for (auto const& entry : engine.gossipQueue()) {
+		passedOn = passedOn || (entry.item.node == peerNodeInfo && entry.item.kind == GossipKind::Left);
+	}
+	EXPECT_TRUE(passedOn);
+}
+
+
+TEST_F(TestProtocol, nextDeadlineIsNeverInThePast) {
+	// Direct and indirect phase take 3 * ackTimeoutMs: longer than the interval, as with the default settings.
+	auto engine = makeEngine(MembershipSettings{
+			.maxPeers        = 4,
+			.targetPeers     = 2,
+			.maxSeeds        = 1,
+			.probeIntervalMs = 1000,
+			.ackTimeoutMs    = 500,
+	});
+	ASSERT_TRUE(engine.onMessage(0, remoteAddr, ConnectRequest{.nodeInfo = peerNodeInfo}).isOk());
+	ASSERT_TRUE(engine.onMessage(0, otherAddr, ConnectRequest{.nodeInfo = otherNodeInfo}).isOk());
+
+	// Nobody ever answers. The only seed place stays taken, so bootstraps can not always be queued.
+	for (uint8 i = 0; i < 3; ++i) {
+		ASSERT_TRUE(engine.addBootstrap(makeIPv4Address(10, 0, 1, i, 5670), 0).isOk());
+	}
+
+	TimestampMs now = 0;
+	for (int step = 0; step < 2000; ++step) {
+		auto const deadline = engine.nextDeadlineMs();
+		ASSERT_TRUE(deadline.isSome());
+		if (*deadline > now) {
+			now = *deadline;
+		}
+		ASSERT_TRUE(engine.onTick(now).isOk());
+
+		auto const next = engine.nextDeadlineMs();
+		ASSERT_TRUE(next.isSome());
+		ASSERT_GT(*next, now) << "the driver would spin, step " << step;
+	}
 }

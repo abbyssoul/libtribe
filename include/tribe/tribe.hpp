@@ -166,9 +166,12 @@ struct BootstrapEntry {
  *  - Hot-path operations (onMessage, onTick, addSeed, leave, nextDeadlineMs) never allocate.
  *  - Deterministic: all timestamps come from the driver and all randomness from a seeded SplitMix64 PRNG.
  *  - Partial-view: proactively fills up to targetPeers (<= maxPeers) from passive seeds while reserving
- *    (maxPeers - targetPeers) slots for incoming joins, redirecting overflow to the healthiest least-loaded peer.
- *  - Unknown-peer Ping security: unauthenticated Pings from non-members are silently dropped; cryptographically
- *    authenticated Pings (SenderTrust::ClusterMember) from non-members receive an Ack without mutating the view.
+ *    (maxPeers - targetPeers) slots for incoming joins. A full node with headroom configured splits an edge for a
+ *    newcomer; without headroom it redirects to the healthiest least-loaded peer.
+ *  - Untrusted datagrams never change state, whatever id or address they carry. Only a ConnectRequest is answered,
+ *    with a rejection.
+ *  - Authenticated Pings (SenderTrust::ClusterMember) from non-members receive an Ack without mutating the view.
+ *  - nextDeadlineMs() is never a time at which onTick() has nothing to do, so a driver can sleep until then.
  */
 class TribeEngine {
 public:
@@ -282,6 +285,11 @@ private:
 					 TimestampMs nowMs,
 					 StepOutput& out) noexcept;
 
+	/// Stop tracking a peer that is alive: no tombstone and no rumor.
+	void releasePeer(NodeID id, StepOutput& out) noexcept;
+	/// Let go of a random live peer, so that @p newcomer can take its place. None if the view has no headroom.
+	Solace::Optional<PeerSample> splitEdgeFor(Address const& newcomer, StepOutput& out) noexcept;
+
 	void rebuildProbeRing() noexcept;
 	Solace::Optional<NodeID> nextProbeTarget() noexcept;
 	void markPeerSuspected(NodeID id, NodeID accuserId, TimestampMs nowMs, StepOutput& out) noexcept;
@@ -306,20 +314,21 @@ private:
 	void handleConnectRejected(Address const& srcAddress, TimestampMs nowMs) noexcept;
 	void handlePing(PingMessage const& ping,
 					Address const& srcAddress,
-					SenderTrust trust,
 					TimestampMs nowMs,
 					StepOutput& out) noexcept;
 	void handlePingRequest(PingRequestMessage const& req,
 						   Address const& srcAddress,
-						   SenderTrust trust,
 						   TimestampMs nowMs,
 						   StepOutput& out) noexcept;
 	void handleAck(AckMessage const& ack,
-				   SenderTrust trust,
 				   TimestampMs nowMs,
 				   StepOutput& out) noexcept;
 	void handleNack(NackMessage const& nack) noexcept;
 	void handleLeave(LeaveMessage const& leaveMsg, TimestampMs nowMs, StepOutput& out) noexcept;
+	void handleDisconnect(DisconnectMessage const& msg,
+						  Address const& srcAddress,
+						  TimestampMs nowMs,
+						  StepOutput& out) noexcept;
 	void handleBroadcast(BroadcastMessage const& bcast,
 						 Address const& srcAddress,
 						 TimestampMs nowMs) noexcept;

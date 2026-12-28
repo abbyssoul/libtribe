@@ -246,7 +246,7 @@ TEST_F(TestGossipMessage, pingPingReqAckNackWithPiggybackRoundTrip) {
 }
 
 
-TEST_F(TestGossipMessage, leaveAndBroadcastRoundTrip) {
+TEST_F(TestGossipMessage, leaveDisconnectAndBroadcastRoundTrip) {
 	auto const token = makeRandomUUID();
 	{
 		ByteWriter    writer{buffer};
@@ -257,6 +257,18 @@ TEST_F(TestGossipMessage, leaveAndBroadcastRoundTrip) {
 		ASSERT_TRUE(r.isOk());
 		EXPECT_EQ(otherNodeInfo, (*r).nodeInfo);
 		EXPECT_EQ(token.view(), (*r).token);
+	}
+
+	{
+		ByteWriter    writer{buffer};
+		MessageWriter msgWriter{writer, clusterId};
+		auto const    altAddress = makeIPv4Address(10, 0, 0, 4, 5670);
+		ASSERT_TRUE(msgWriter.write(DisconnectMessage{.nodeInfo = selfNodeInfo, .altAddress = altAddress}).isOk());
+
+		auto const r = expectMessage<DisconnectMessage>(clusterId);
+		ASSERT_TRUE(r.isOk());
+		EXPECT_EQ(selfNodeInfo, (*r).nodeInfo);
+		EXPECT_EQ(altAddress, (*r).altAddress);
 	}
 
 	{

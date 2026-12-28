@@ -684,15 +684,17 @@ TribeEngine::markPeerDeadOrLeft(NodeID id,
 	}
 
 	recordTombstone(id, gen, nowMs);
+	if (!maybePeer) {
+		// Only those who hold a peer pass on that it is gone. If everybody did, the news would start anew
+		// each time it is heard, and never end.
+		return;
+	}
+
 	enqueueGossip(GossipItem{
 			.kind = voluntaryLeave ? GossipKind::Left : GossipKind::Dead,
 			.node = NodeInfo{.id = id, .gen = gen},
 			.from = _model.self().id,
 	});
-
-	if (!maybePeer) {
-		return;
-	}
 
 	auto const peerAddress = (*maybePeer).address;
 
@@ -800,6 +802,48 @@ TribeEngine::applyGossip(GossipList const& gossip,
 
 
 void
+TribeEngine::releasePeer(NodeID id, StepOutput& out) noexcept {
+	if (_pendingProbe.active && _pendingProbe.targetId == id) {
+		_pendingProbe.active = false;
+	}
+	_model.forgetPeer(id);
+	emitEvent(out, PeerRemoved{.id = id});
+}
+
+
+Optional<PeerSample>
+TribeEngine::splitEdgeFor(Address const& newcomer, StepOutput& out) noexcept {
+	auto const& params = _model.params();
+	if (params.effectiveTargetPeers() >= params.maxPeers) {
+		// The released peer would drop below its target, and take a place from somebody else in turn.
+		return none;
+	}
+
+	auto const members = _model.members();
+	auto const count   = members.size();
+	auto const start   = static_cast<ArrayView<MemberEntry const>::size_type>(nextRandom() % count);
+	for (ArrayView<MemberEntry const>::size_type offset = 0; offset < count; ++offset) {
+		auto const& entry = members[(start + offset) % count];
+		if (!TribeModel::isAlive(entry.peer)) {
+			continue;  // Keep watching suspects, and offer the newcomer only good peers.
+		}
+
+		PeerSample const released{
+				.node    = NodeInfo{.id = entry.id, .gen = entry.peer.generation},
+				.address = entry.peer.address,
+				.age     = 0,
+		};
+		emitSend(out, released.address, DisconnectMessage{.nodeInfo = _model.self(), .altAddress = newcomer});
+		releasePeer(released.node.id, out);
+
+		return released;
+	}
+
+	return none;
+}
+
+
+void
 TribeEngine::handleConnectRequest(ConnectRequest const& req,
 								  Address const& srcAddress,
 								  SenderTrust trust,
@@ -826,9 +870,14 @@ TribeEngine::handleConnectRequest(ConnectRequest const& req,
 
 	auto const maybeMember          = _model.findMember(req.nodeInfo.id);
 	auto const existingMember       = maybeMember.isSome();
-	auto const existingMemberUpdate = existingMember && ((*maybeMember).generation < req.nodeInfo.gen);
 
-	if (existingMemberUpdate || (_model.params().allowedToJoin && !_model.membersFull())) {
+	Optional<PeerSample> released{none};
+	if (!existingMember && _model.params().allowedToJoin && _model.membersFull()) {
+		released = splitEdgeFor(srcAddress, out);
+	}
+
+	// A member that asks again has missed our answer.
+	if (existingMember || (_model.params().allowedToJoin && !_model.membersFull())) {
 		bool const wasEmpty = _model.members().empty();
 		if (auto res = _model.addPeer(srcAddress, req.nodeInfo, nowMs); !res) {
 			return;
@@ -850,18 +899,22 @@ TribeEngine::handleConnectRequest(ConnectRequest const& req,
 			});
 		}
 
+		auto sample = packSample(req.nodeInfo.id);
+		if (released) {
+			// The newcomer takes the other half of the split edge as well.
+			if (sample.full()) {
+				sample.pop_back();
+			}
+			static_cast<void>(sample.push_back(*released));
+		}
 		emitSend(out, srcAddress, ConnectResponseAck{
 				.token     = req.token,
 				.self      = _model.self(),
 				.peerCount = static_cast<uint32>(_model.members().size()),
 				.capacity  = _model.params().maxPeers,
-				.sample    = packSample(req.nodeInfo.id),
+				.sample    = sample,
 		});
 
-		return;
-	}
-
-	if (existingMember) {
 		return;
 	}
 
@@ -960,7 +1013,6 @@ TribeEngine::handleConnectRejected(Address const& srcAddress, TimestampMs nowMs)
 void
 TribeEngine::handlePing(PingMessage const& ping,
 						Address const& srcAddress,
-						SenderTrust trust,
 						TimestampMs nowMs,
 						StepOutput& out) noexcept {
 	if (_leaving || ping.origin.id == _model.self().id) {
@@ -974,13 +1026,7 @@ TribeEngine::handlePing(PingMessage const& ping,
 	auto maybeMember = _model.findMember(ping.origin.id);
 	bool const isKnownMember = maybeMember.isSome();
 
-	// Security & worldview invariant:
-	// - Untrusted non-member Pings are silently ignored (zero noise / zero amplification).
-	// - Authenticated fellow cluster members receive an Ack WITHOUT modifying our active view.
-	if (!isKnownMember && trust != SenderTrust::ClusterMember) {
-		return;
-	}
-
+	// Fellow cluster members outside of our active view receive an Ack WITHOUT modifying that view.
 	if (isKnownMember) {
 		auto& peer = *maybeMember;
 		peer.lastHeardMs = nowMs;
@@ -1014,18 +1060,12 @@ TribeEngine::handlePing(PingMessage const& ping,
 void
 TribeEngine::handlePingRequest(PingRequestMessage const& req,
 							   Address const& srcAddress,
-							   SenderTrust trust,
 							   TimestampMs nowMs,
 							   StepOutput& out) noexcept {
 	if (_leaving || req.origin.id == _model.self().id || req.targetId == _model.self().id) {
 		return;
 	}
 	if (req.targetAddress.empty()) {
-		return;
-	}
-
-	bool const isKnownOrigin = _model.findMember(req.origin.id).isSome();
-	if (!isKnownOrigin && trust != SenderTrust::ClusterMember) {
 		return;
 	}
 
@@ -1056,7 +1096,6 @@ TribeEngine::handlePingRequest(PingRequestMessage const& req,
 
 void
 TribeEngine::handleAck(AckMessage const& ack,
-					   SenderTrust trust,
 					   TimestampMs nowMs,
 					   StepOutput& out) noexcept {
 	if (_leaving || ack.responder.id == _model.self().id) {
@@ -1114,10 +1153,8 @@ TribeEngine::handleAck(AckMessage const& ack,
 		}
 	}
 
-	if (maybePeer.isSome() || matchedLocalProbe || trust == SenderTrust::ClusterMember) {
-		applyGossip(ack.gossip, nowMs, out);
-		mergeSamples(ack.sample, nowMs);
-	}
+	applyGossip(ack.gossip, nowMs, out);
+	mergeSamples(ack.sample, nowMs);
 }
 
 
@@ -1137,6 +1174,26 @@ TribeEngine::handleLeave(LeaveMessage const& leaveMsg, TimestampMs nowMs, StepOu
 	}
 
 	markPeerDeadOrLeft(leaveMsg.nodeInfo.id, leaveMsg.nodeInfo.gen, true, nowMs, out);
+}
+
+
+void
+TribeEngine::handleDisconnect(DisconnectMessage const& msg,
+							  Address const& srcAddress,
+							  TimestampMs nowMs,
+							  StepOutput& out) noexcept {
+	auto const maybePeer = _model.findMember(msg.nodeInfo.id);
+	if (_leaving || !maybePeer || (*maybePeer).generation > msg.nodeInfo.gen) {
+		return;
+	}
+
+	releasePeer(msg.nodeInfo.id, out);
+	scheduleBootstrapRetry(srcAddress, nowMs, true);
+
+	if (_model.params().isPromiscuous && !msg.altAddress.empty()
+		&& (_selfAddress.empty() || msg.altAddress != _selfAddress)) {
+		static_cast<void>(_model.addSeed(msg.altAddress, generateToken(), none, 0, nowMs));
+	}
 }
 
 
@@ -1306,6 +1363,9 @@ TribeEngine::advanceSeedJoins(TimestampMs nowMs, StepOutput& out) noexcept {
 					(*inserted).ttl = 1U;
 				}
 			}
+		} else {
+			// No place in the seed table now. Without a new time, the deadline would stay in the past.
+			scheduleBootstrapRetry(boot.address, nowMs);
 		}
 	}
 
@@ -1434,7 +1494,8 @@ TribeEngine::nextDeadlineMs() const noexcept {
 		}
 	}
 
-	if (!_model.members().empty()) {
+	// The next probe can not start before the current one ends, even if its time has come.
+	if (!_pendingProbe.active && !_model.members().empty()) {
 		updateMinDeadline(next, _nextProbeAtMs);
 	}
 
@@ -1466,6 +1527,12 @@ TribeEngine::onMessage(TimestampMs nowMs,
 					   Message const& message,
 					   SenderTrust trust) noexcept {
 	StepOutput out{};
+
+	// An id or an address proves nothing: anybody can write those of a member into a datagram.
+	if (trust != SenderTrust::ClusterMember && !std::holds_alternative<ConnectRequest>(message)) {
+		return Ok(mv(out));
+	}
+
 	pruneTombstones(nowMs);
 
 	struct Visitor {
@@ -1488,19 +1555,22 @@ TribeEngine::onMessage(TimestampMs nowMs,
 			engine.handleConnectRejected(src, now);
 		}
 		void operator() (PingMessage const& m) const noexcept {
-			engine.handlePing(m, src, senderTrust, now, output);
+			engine.handlePing(m, src, now, output);
 		}
 		void operator() (PingRequestMessage const& m) const noexcept {
-			engine.handlePingRequest(m, src, senderTrust, now, output);
+			engine.handlePingRequest(m, src, now, output);
 		}
 		void operator() (AckMessage const& m) const noexcept {
-			engine.handleAck(m, senderTrust, now, output);
+			engine.handleAck(m, now, output);
 		}
 		void operator() (NackMessage const& m) const noexcept {
 			engine.handleNack(m);
 		}
 		void operator() (LeaveMessage const& m) const noexcept {
 			engine.handleLeave(m, now, output);
+		}
+		void operator() (DisconnectMessage const& m) const noexcept {
+			engine.handleDisconnect(m, src, now, output);
 		}
 		void operator() (BroadcastMessage const& m) const noexcept {
 			engine.handleBroadcast(m, src, now);

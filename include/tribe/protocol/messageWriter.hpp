@@ -55,6 +55,7 @@ public:
 	[[nodiscard]] Solace::Result<void, Error> write(AckMessage const& message) noexcept;
 	[[nodiscard]] Solace::Result<void, Error> write(NackMessage const& message) noexcept;
 	[[nodiscard]] Solace::Result<void, Error> write(LeaveMessage const& message) noexcept;
+	[[nodiscard]] Solace::Result<void, Error> write(DisconnectMessage const& message) noexcept;
 	[[nodiscard]] Solace::Result<void, Error> write(Message const& message) noexcept;
 
 private:
