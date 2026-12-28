@@ -42,7 +42,7 @@ authenticate(NodeInfo const&, MemoryView, MemoryView) noexcept {
 template <typename Vec>
 Result<void, Error>
 emitReply(Vec& out, Address const& dest, Message&& msg) noexcept {
-	auto res = out.emplace_back(UpdateEffect::Reply{dest, mv(msg)});
+	auto res = out.emplace_back(UpdateEffect::Reply{.address = dest, .message = mv(msg)});
 	if (!res) {
 		return makeError(TribeError::CapacityExceeded, "tribe::emitReply");
 	}
@@ -67,7 +67,7 @@ handleConnectRequest(TribeModel& state,
 	if (existingMemberUpdate || (state.params().allowedToJoin && !state.membersFull())) {
 		if (!authenticate(request.nodeInfo, request.token, request.auth)) {
 			return emitReply(effect.messages, srcAddress,
-							 ConnectResponseRejected{makeError(TribeError::Unauthorized, "Unauthorized")});
+							 ConnectResponseRejected{.reason = makeError(TribeError::Unauthorized, "Unauthorized")});
 		}
 
 		if (auto res = state.addPeer(srcAddress, request.nodeInfo); !res) {
@@ -75,7 +75,8 @@ handleConnectRequest(TribeModel& state,
 		}
 		state.forgetSeed(srcAddress);
 
-		return emitReply(effect.messages, srcAddress, ConnectResponseAck{request.token, state.self()});
+		return emitReply(effect.messages, srcAddress,
+						 ConnectResponseAck{.token = request.token, .self = state.self()});
 	}
 
 	if (existingMember) {
@@ -88,10 +89,11 @@ handleConnectRequest(TribeModel& state,
 
 	auto const maybeAltAddress = state.params().allowedRedirect ? state.findRedirectAddress() : Optional<Address>{none};
 	if (maybeAltAddress) {
-		return emitReply(effect.messages, srcAddress, ConnectResponseRedirect{*maybeAltAddress, reason});
+		return emitReply(effect.messages, srcAddress,
+						 ConnectResponseRedirect{.altAddress = *maybeAltAddress, .reason = reason});
 	}
 
-	return emitReply(effect.messages, srcAddress, ConnectResponseRejected{reason});
+	return emitReply(effect.messages, srcAddress, ConnectResponseRejected{.reason = reason});
 }
 
 
@@ -188,7 +190,7 @@ handlePing(TribeModel& state,
 		state.updatePeerGeneration(request.originId, (*maybeOrigin).generation, state.params().ttl);
 
 		return emitReply(effect.messages, (*maybeOrigin).address,
-						 PongMessage{request.originId, state.self(), request.ttl});
+						 PongMessage{.originId = request.originId, .targetInfo = state.self(), .ttl = request.ttl});
 	}
 
 	// Indirect ping relay: forward to target if ttl > 0 and target is a known non-dead peer.
@@ -198,7 +200,7 @@ handlePing(TribeModel& state,
 			auto const nextTtl = static_cast<uint8>(request.ttl - 1);
 
 			return emitReply(effect.messages, (*maybeTarget).address,
-							 PingMessage{request.originId, request.targetId, nextTtl});
+							 PingMessage{.originId = request.originId, .targetId = request.targetId, .ttl = nextTtl});
 		}
 	}
 
@@ -340,7 +342,7 @@ tick(TribeModel& state, uint32 elapsedMs, uint64 tickIndex) noexcept {
 				}
 
 				if (auto res = emitReply(effect.messages, entry.address,
-										 ConnectRequest{state.self(), entry.seed.token.view(), {}});
+										 ConnectRequest{.nodeInfo = state.self(), .token = entry.seed.token.view()});
 					!res) {
 					return res.moveError();
 				}
@@ -365,7 +367,7 @@ tick(TribeModel& state, uint32 elapsedMs, uint64 tickIndex) noexcept {
 			}
 
 			if (auto res = emitReply(effect.messages, entry.peer.address,
-									 PingMessage{state.self().id, entry.id, 0});
+									 PingMessage{.originId = state.self().id, .targetId = entry.id, .ttl = 0});
 				!res) {
 				return res.moveError();
 			}
@@ -376,7 +378,7 @@ tick(TribeModel& state, uint32 elapsedMs, uint64 tickIndex) noexcept {
 				auto const maybeHelper = findRelayHelper(state, entry.id, tickIndex + offset);
 				if (maybeHelper) {
 					if (auto res = emitReply(effect.messages, *maybeHelper,
-											 PingMessage{state.self().id, entry.id, 1});
+											 PingMessage{.originId = state.self().id, .targetId = entry.id, .ttl = 1});
 						!res) {
 						return res.moveError();
 					}
@@ -401,7 +403,10 @@ buildLeaveMessages(TribeModel const& state, ArrayView<UpdateEffect::Reply> dest)
 			continue;
 		}
 
-		dest[written++] = UpdateEffect::Reply{entry.peer.address, LeaveMessage{state.self(), {}}};
+		dest[written++] = UpdateEffect::Reply{
+				.address = entry.peer.address,
+				.message = LeaveMessage{.nodeInfo = state.self()},
+		};
 	}
 
 	return written;

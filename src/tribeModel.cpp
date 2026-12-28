@@ -186,7 +186,10 @@ TribeModel::addSeed(Address const& address, SeedToken token) noexcept {
 	}
 
 	if (!_seeds.full()) {
-		auto res = _seeds.emplace_back(SeedEntry{address, SeedPeer{_params.seedTtl, token, false}});
+		auto res = _seeds.emplace_back(SeedEntry{
+				.address = address,
+				.seed    = SeedPeer{.ttl = _params.seedTtl, .token = token, .rejected = false},
+		});
 		if (!res) {
 			return makeError(TribeError::CapacityExceeded, "TribeModel::addSeed");
 		}
@@ -198,7 +201,7 @@ TribeModel::addSeed(Address const& address, SeedToken token) noexcept {
 	for (auto& entry : _seeds) {
 		if (entry.seed.rejected) {
 			entry.address = address;
-			entry.seed    = SeedPeer{_params.seedTtl, token, false};
+			entry.seed    = SeedPeer{.ttl = _params.seedTtl, .token = token, .rejected = false};
 
 			return Ok();
 		}
@@ -255,8 +258,18 @@ TribeModel::addPeer(Address const& address, NodeInfo nodeInfo) noexcept {
 		return makeError(TribeError::CapacityExceeded, "TribeModel::addPeer");
 	}
 
-	auto res = _members.emplace_back(
-			MemberEntry{nodeInfo.id, Peer{nodeInfo.gen, address, _params.ttl, Peer::CertainlyAlive}});
+	auto res = _members.emplace_back(MemberEntry{
+			.id   = nodeInfo.id,
+			.peer = Peer{
+					.generation = nodeInfo.gen,
+					.address    = address,
+					.liveness   = Peer::Liveness{
+							.ttl         = _params.ttl,
+							.probability = Peer::CertainlyAlive,
+							.state       = Peer::State::Alive,
+					},
+			},
+	});
 	if (!res) {
 		return makeError(TribeError::CapacityExceeded, "TribeModel::addPeer");
 	}

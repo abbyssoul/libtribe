@@ -66,7 +66,7 @@ BroadcastModel::joinGroup(Address const& address) noexcept {
 		return makeError(TribeError::CapacityExceeded, "BroadcastModel::joinGroup");
 	}
 
-	auto res = _groups.emplace_back(BroadcastGroupEntry{address, BroadcastGroup{}});
+	auto res = _groups.emplace_back(BroadcastGroupEntry{.address = address, .group = BroadcastGroup{}});
 	if (!res) {
 		return makeError(TribeError::CapacityExceeded, "BroadcastModel::joinGroup");
 	}

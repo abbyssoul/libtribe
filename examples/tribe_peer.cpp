@@ -24,6 +24,7 @@
 #include "tribe/tribe.hpp"
 
 #include <clime/parser.hpp>
+#include <solace/byteBuffer.hpp>
 #include <solace/inplaceVector.hpp>
 #include <solace/output_utils.hpp>
 #include <solace/uuid.hpp>
@@ -39,7 +40,6 @@
 #include <csignal>
 #include <cstdlib>
 #include <iostream>
-#include <vector>
 
 
 using namespace Solace;
@@ -48,8 +48,37 @@ using namespace tribe;
 
 namespace /* anonymous */ {
 
-constexpr std::size_t MaxCliSeeds  = 16;
-constexpr std::size_t MaxLeaveBatch = 128;
+Version const         AppVersion{0, 1, 0};
+constexpr std::size_t MaxCliSeeds      = 16;
+constexpr std::size_t MaxTrackedPeers  = 128;
+
+/// All CLI configuration options for tribe_peer.
+struct PeerConfig {
+	uint32                               nodeId{1};
+	StringView                           bindText{"127.0.0.1:0"};
+	uint32                               maxPeers{8};
+	uint32                               maxSeeds{16};
+	uint32                               samplingRate{3};
+	uint32                               intervalMs{1000};
+	float32                              decayRate{0.3f};
+	uint16                               peerTtl{5};
+	uint16                               seedTtl{10};
+	uint32                               durationMs{0};
+	bool                                 allowRedirect{false};
+	bool                                 promiscuous{false};
+	bool                                 allowJoin{true};
+	bool                                 noLeave{false};
+	InplaceVector<Address, MaxCliSeeds>  seeds{};
+};
+
+struct MemberSnapshot {
+	NodeID      id{};
+	Address     address{};
+	Peer::State state{Peer::State::Alive};
+};
+
+using SnapshotList = InplaceVector<MemberSnapshot, MaxTrackedPeers>;
+
 
 char const*
 stateName(Peer::State state) noexcept {
@@ -102,13 +131,6 @@ fromAsioEndpoint(asio::ip::udp::endpoint const& ep) noexcept {
 }
 
 
-struct MemberSnapshot {
-	NodeID      id{};
-	Address     address{};
-	Peer::State state{Peer::State::Alive};
-};
-
-
 class AsioTribeNode {
 public:
 	AsioTribeNode(asio::io_context& io,
@@ -151,8 +173,8 @@ public:
 		_tickTimer.cancel();
 
 		if (_sendLeaveOnStop) {
-			UpdateEffect::Reply leaveBuf[MaxLeaveBatch]{};
-			auto const          count = buildLeaveMessages(_model, arrayView(leaveBuf));
+			std::array<UpdateEffect::Reply, MaxTrackedPeers> leaveBuf{};
+			auto const count = buildLeaveMessages(_model, arrayView(leaveBuf.data(), leaveBuf.size()));
 			for (std::size_t i = 0; i < count; ++i) {
 				sendReply(leaveBuf[i]);
 			}
@@ -173,16 +195,16 @@ private:
 			return;
 		}
 
-		byte          outBuf[Gossip::MaxMessageSize]{};
-		ByteWriter    writer{wrapMemory(outBuf)};
-		MessageWriter msgWriter{writer};
+		ByteBuffer<Gossip::MaxMessageSize> outBuf{};
+		ByteWriter                         writer{outBuf};
+		MessageWriter                      msgWriter{writer};
 		if (auto const res = msgWriter.write(reply.message); !res) {
 			std::cerr << "[WARN] Failed to encode outbound message: " << res.getError() << '\n';
 
 			return;
 		}
 
-		auto const       written = writer.viewWritten();
+		auto const       written = outBuf.data();
 		asio::error_code ec;
 		_socket.send_to(asio::buffer(written.dataAddress(), written.size()), toAsioEndpoint(reply.address), 0, ec);
 		if (ec) {
@@ -190,18 +212,24 @@ private:
 		}
 	}
 
-	std::vector<MemberSnapshot> captureSnapshot() const {
-		std::vector<MemberSnapshot> snap;
-		snap.reserve(_model.members().size());
+	SnapshotList captureSnapshot() const noexcept {
+		SnapshotList snap{};
 		for (auto const& entry : _model.members()) {
-			snap.push_back(MemberSnapshot{entry.id, entry.peer.address, entry.peer.liveness.state});
+			if (snap.full()) {
+				break;
+			}
+			static_cast<void>(snap.emplace_back(MemberSnapshot{
+					.id      = entry.id,
+					.address = entry.peer.address,
+					.state   = entry.peer.liveness.state,
+			}));
 		}
 
 		return snap;
 	}
 
-	void reportDiff(std::vector<MemberSnapshot> const& before) const {
-		auto const findIn = [](std::vector<MemberSnapshot> const& list, NodeID id) -> MemberSnapshot const* {
+	void reportDiff(SnapshotList const& before) const {
+		auto const findIn = [](SnapshotList const& list, NodeID id) noexcept -> MemberSnapshot const* {
 			for (auto const& item : list) {
 				if (item.id == id) {
 					return &item;
@@ -239,8 +267,9 @@ private:
 	}
 
 	void startReceive() {
+		auto rxView = _rxBuf.storage();
 		_socket.async_receive_from(
-				asio::buffer(_rxBuf.data(), _rxBuf.size()),
+				asio::buffer(rxView.dataAddress(), rxView.size()),
 				_rxSender,
 				[this](asio::error_code const& ec, std::size_t bytesReceived) {
 					if (ec) {
@@ -260,7 +289,8 @@ private:
 	}
 
 	void onDatagram(Address const& srcAddr, std::size_t bytesReceived) {
-		ByteReader reader{wrapMemory(_rxBuf.data(), bytesReceived)};
+		_rxBuf.resetSize(bytesReceived);
+		ByteReader reader{_rxBuf};
 		auto const maybeMsg = _parser.parse(reader);
 		if (!maybeMsg) {
 			std::cerr << "[WARN] Dropped invalid datagram from " << srcAddr << ": " << maybeMsg.getError() << '\n';
@@ -317,17 +347,17 @@ private:
 	}
 
 private:
-	asio::ip::udp::socket                  _socket;
-	asio::steady_timer                     _tickTimer;
-	TribeModel                             _model;
-	MessageParser                          _parser{};
-	Address                                _boundAddress{};
-	std::array<byte, Gossip::MaxMessageSize> _rxBuf{};
-	asio::ip::udp::endpoint                _rxSender{};
-	uint32                                 _intervalMs{1000};
-	uint64                                 _tickIndex{0};
-	bool                                   _sendLeaveOnStop{true};
-	bool                                   _stopping{false};
+	asio::ip::udp::socket              _socket;
+	asio::steady_timer                 _tickTimer;
+	TribeModel                         _model;
+	MessageParser                      _parser{};
+	Address                            _boundAddress{};
+	ByteBuffer<Gossip::MaxMessageSize> _rxBuf{};
+	asio::ip::udp::endpoint            _rxSender{};
+	uint32                             _intervalMs{1000};
+	uint64                             _tickIndex{0};
+	bool                               _sendLeaveOnStop{true};
+	bool                               _stopping{false};
 };
 
 }  // anonymous namespace
@@ -337,26 +367,9 @@ int
 main(int argc, char const* argv[]) {
 	using clime::Parser;
 
-	auto const appVersion = Version{0, 1, 0};
+	PeerConfig config{};
 
-	uint32     nodeId          = 1;
-	StringView bindText        = "127.0.0.1:0";
-	uint32     maxPeers        = 8;
-	uint32     maxSeeds        = 16;
-	uint32     samplingRate    = 3;
-	uint32     intervalMs      = 1000;
-	float32    decayRate       = 0.3f;
-	uint16     peerTtl         = 5;
-	uint16     seedTtl         = 10;
-	uint32     durationMs      = 0;
-	bool       allowRedirect   = false;
-	bool       promiscuous     = false;
-	bool       allowJoin       = true;
-	bool       noLeave         = false;
-
-	InplaceVector<Address, MaxCliSeeds> seedAddresses;
-
-	auto addSeedOption = [&seedAddresses](Optional<StringView> const& val, Parser::Context const&) -> Optional<Error> {
+	auto addSeedOption = [&config](Optional<StringView> const& val, Parser::Context const&) -> Optional<Error> {
 		if (!val) {
 			return tribe::makeError(TribeError::InvalidAddress, "--seed requires ip:port");
 		}
@@ -364,8 +377,7 @@ main(int argc, char const* argv[]) {
 		if (!maybeAddr) {
 			return maybeAddr.moveError();
 		}
-		auto res = seedAddresses.push_back(*maybeAddr);
-		if (!res) {
+		if (auto res = config.seeds.push_back(*maybeAddr); !res) {
 			return tribe::makeError(TribeError::CapacityExceeded, "too many --seed entries");
 		}
 
@@ -375,30 +387,32 @@ main(int argc, char const* argv[]) {
 	auto const action = Parser{"Run a partial-view SWIM tribe peer over Asio UDP"}
 								.options({
 										Parser::printHelp(),
-										Parser::printVersion("tribe_peer", appVersion),
-										{{"i", "id"}, "Numeric node identifier (default: 1)", &nodeId},
+										Parser::printVersion("tribe_peer", AppVersion),
+										{{"i", "id"}, "Numeric node identifier (default: 1)", &config.nodeId},
 										{{"b", "bind"}, "Local UDP bind endpoint ip:port (default: 127.0.0.1:0)",
-										 &bindText},
+										 &config.bindText},
 										{{"s", "seed"}, "Seed peer endpoint ip:port (repeatable)",
 										 Parser::ArgumentValue::Required, addSeedOption},
 										{{"p", "max-peers"}, "Partial-view peer table capacity (default: 8)",
-										 &maxPeers},
-										{{"m", "max-seeds"}, "Seed table capacity (default: 16)", &maxSeeds},
-										{{"k", "sample"}, "Peers sampled per tick (default: 3)", &samplingRate},
+										 &config.maxPeers},
+										{{"m", "max-seeds"}, "Seed table capacity (default: 16)", &config.maxSeeds},
+										{{"k", "sample"}, "Peers sampled per tick (default: 3)", &config.samplingRate},
 										{{"t", "interval-ms"}, "Protocol tick interval in ms (default: 1000)",
-										 &intervalMs},
+										 &config.intervalMs},
 										{{"D", "decay-rate"}, "Liveness decay rate per second (default: 0.3)",
-										 &decayRate},
-										{{"l", "ttl"}, "Peer liveness TTL ticks (default: 5)", &peerTtl},
-										{{"S", "seed-ttl"}, "Seed retry TTL ticks (default: 10)", &seedTtl},
+										 &config.decayRate},
+										{{"l", "ttl"}, "Peer liveness TTL ticks (default: 5)", &config.peerTtl},
+										{{"S", "seed-ttl"}, "Seed retry TTL ticks (default: 10)", &config.seedTtl},
 										{{"r", "allow-redirect"}, "Redirect joins when at peer capacity",
-										 &allowRedirect},
-										{{"P", "promiscuous"}, "Accept discovered and redirected seeds", &promiscuous},
+										 &config.allowRedirect},
+										{{"P", "promiscuous"}, "Accept discovered and redirected seeds",
+										 &config.promiscuous},
 										{{"j", "allow-join"}, "Accept incoming join requests (default: true)",
-										 &allowJoin},
-										{{"d", "duration-ms"}, "Auto-exit after N ms (0 = until signal)", &durationMs},
+										 &config.allowJoin},
+										{{"d", "duration-ms"}, "Auto-exit after N ms (0 = until signal)",
+										 &config.durationMs},
 										{{"C", "no-leave"}, "Exit without sending LeaveMessage (simulate crash)",
-										 &noLeave},
+										 &config.noLeave},
 								})
 								.parseDetailed(argc, argv);
 
@@ -412,26 +426,27 @@ main(int argc, char const* argv[]) {
 		return EXIT_FAILURE;
 	}
 
-	auto const maybeBind = tryParseAddress(bindText);
+	auto const maybeBind = tryParseAddress(config.bindText);
 	if (!maybeBind) {
-		std::cerr << "Invalid --bind address '" << bindText << "': " << maybeBind.getError() << '\n';
+		std::cerr << "Invalid --bind address '" << config.bindText << "': " << maybeBind.getError() << '\n';
 
 		return EXIT_FAILURE;
 	}
 
-	MembershipSettings settings{};
-	settings.maxPeers            = maxPeers;
-	settings.maxSeeds            = maxSeeds;
-	settings.samplingRate        = samplingRate;
-	settings.ttl                 = peerTtl;
-	settings.seedTtl             = seedTtl;
-	settings.peerInfoDecayTimeMs = intervalMs;
-	settings.peerInfoDecayRate   = decayRate;
-	settings.allowedToJoin       = allowJoin;
-	settings.allowedRedirect     = allowRedirect;
-	settings.isPromiscuous       = promiscuous;
+	auto const settings = MembershipSettings{
+			.peerInfoDecayTimeMs = config.intervalMs,
+			.peerInfoDecayRate   = config.decayRate,
+			.seedTtl             = config.seedTtl,
+			.ttl                 = config.peerTtl,
+			.isPromiscuous       = config.promiscuous,
+			.allowedToJoin       = config.allowJoin,
+			.allowedRedirect     = config.allowRedirect,
+			.maxPeers            = config.maxPeers,
+			.maxSeeds            = config.maxSeeds,
+			.samplingRate        = config.samplingRate,
+	};
 
-	auto maybeModel = makeTribeModel(NodeInfo{{nodeId}, 1}, settings);
+	auto maybeModel = makeTribeModel(NodeInfo{.id = NodeID{.value = config.nodeId}, .gen = 1}, settings);
 	if (!maybeModel) {
 		std::cerr << "Failed to allocate TribeModel: " << maybeModel.getError() << '\n';
 
@@ -439,7 +454,7 @@ main(int argc, char const* argv[]) {
 	}
 
 	auto model = maybeModel.moveResult();
-	for (auto const& seedAddr : seedAddresses) {
+	for (auto const& seedAddr : config.seeds) {
 		if (auto const res = model.addSeed(seedAddr, makeSeedToken(makeRandomUUID())); !res) {
 			std::cerr << "Failed to add seed " << seedAddr << ": " << res.getError() << '\n';
 
@@ -449,7 +464,7 @@ main(int argc, char const* argv[]) {
 
 	try {
 		asio::io_context io{};
-		AsioTribeNode    node{io, *maybeBind, mv(model), intervalMs, !noLeave};
+		AsioTribeNode    node{io, *maybeBind, mv(model), config.intervalMs, !config.noLeave};
 
 		asio::signal_set signals{io, SIGINT, SIGTERM};
 		signals.async_wait([&node](asio::error_code const& ec, int) {
@@ -459,8 +474,8 @@ main(int argc, char const* argv[]) {
 		});
 
 		asio::steady_timer durationTimer{io};
-		if (durationMs > 0) {
-			durationTimer.expires_after(std::chrono::milliseconds{durationMs});
+		if (config.durationMs > 0) {
+			durationTimer.expires_after(std::chrono::milliseconds{config.durationMs});
 			durationTimer.async_wait([&node, &signals](asio::error_code const& ec) {
 				if (!ec) {
 					signals.cancel();

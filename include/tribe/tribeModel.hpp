@@ -94,17 +94,6 @@ struct Peer {
 	Solace::uint64 comSequence{0};  ///< Highest observed communication sequence number.
 	Solace::uint32 capacity{0};     ///< Peer's advertised maxPeers capacity, if known.
 	Solace::uint32 peerCount{0};    ///< Peer's estimated current member count.
-
-	constexpr Peer() noexcept = default;
-
-	constexpr Peer(Solace::uint32 gen,
-				   Address rsvpAddress,
-				   Solace::uint16 baseTtl,
-				   Solace::float32 aliveness) noexcept
-		: generation{gen}
-		, address{rsvpAddress}
-		, liveness{baseTtl, aliveness, State::Alive}
-	{}
 };
 
 

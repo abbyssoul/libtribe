@@ -49,14 +49,14 @@ onDatagram(tribe::TribeModel& model,
 		return maybeEffect.moveError();
 	}
 
-	Solace::byte outBuf[tribe::Gossip::MaxMessageSize]{};
+	Solace::ByteBuffer<tribe::Gossip::MaxMessageSize> outBuf{};
 	for (auto const& reply : (*maybeEffect).messages) {
-		Solace::ByteWriter    writer{Solace::wrapMemory(outBuf)};
-		tribe::MessageWriter  msgWriter{writer};
+		Solace::ByteWriter   writer{outBuf};
+		tribe::MessageWriter msgWriter{writer};
 		if (auto const res = msgWriter.write(reply.message); !res) {
 			return res;
 		}
-		sendDatagram(reply.address, writer.viewWritten());
+		sendDatagram(reply.address, outBuf.data());
 	}
 
 	return Solace::Ok();

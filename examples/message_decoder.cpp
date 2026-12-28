@@ -40,6 +40,13 @@ using namespace tribe;
 
 namespace /* anonymous */ {
 
+Version const AppVersion{0, 1, 0};
+
+struct DecoderConfig {
+	Gossip::size_type maxMessageSize{Gossip::MaxMessageSize};
+	StringView        filePath{};
+};
+
 struct GossipMessagePrinter {
 	void operator() (ConnectRequest const& msg) const {
 		std::cout << "ConnectRequest { \"nodeInfo\": " << msg.nodeInfo
@@ -117,16 +124,15 @@ int
 main(int argc, char const* argv[]) {
 	using clime::Parser;
 
-	auto const        appVersion     = Version{0, 1, 0};
-	Gossip::size_type maxMessageSize = Gossip::MaxMessageSize;
-	StringView        filePath{};
+	DecoderConfig config{};
 
 	auto const action = Parser{"Parse a binary tribe gossip message from a file or stdin"}
 								.options({
 										Parser::printHelp(),
-										Parser::printVersion("message_decoder", appVersion),
-										{{"m", "max-size"}, "Maximum message buffer size in bytes", &maxMessageSize},
-										{{"f", "file"}, "Input file path (reads stdin if omitted)", &filePath},
+										Parser::printVersion("message_decoder", AppVersion),
+										{{"m", "max-size"}, "Maximum message buffer size in bytes",
+										 &config.maxMessageSize},
+										{{"f", "file"}, "Input file path (reads stdin if omitted)", &config.filePath},
 								})
 								.parseDetailed(argc, argv);
 
@@ -140,14 +146,14 @@ main(int argc, char const* argv[]) {
 		return EXIT_FAILURE;
 	}
 
-	if (maxMessageSize == 0) {
+	if (config.maxMessageSize == 0) {
 		std::cerr << "Option --max-size requires a positive integer value.\n";
 
 		return EXIT_FAILURE;
 	}
 
 	auto& memManager = getSystemHeapMemoryManager();
-	auto  buffer     = memManager.allocate(maxMessageSize);
+	auto  buffer     = memManager.allocate(config.maxMessageSize);
 	if (!buffer) {
 		std::cerr << "Failed to allocate message buffer: " << buffer.getError() << '\n';
 
@@ -155,8 +161,8 @@ main(int argc, char const* argv[]) {
 	}
 
 	MessageParser const parser{};
-	if (!filePath.empty()) {
-		std::string const pathStr{filePath.data(), filePath.size()};
+	if (!config.filePath.empty()) {
+		std::string const pathStr{config.filePath.data(), config.filePath.size()};
 		std::ifstream     input{pathStr, std::ios::binary};
 		if (!input) {
 			std::cerr << "Failed to open file: " << std::quoted(pathStr) << '\n';

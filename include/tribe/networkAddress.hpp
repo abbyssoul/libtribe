@@ -58,13 +58,6 @@ struct Address {
 	Solace::uint16 port{0};
 	Solace::byte   bytes[IPv6Length]{};
 
-	constexpr Address() noexcept = default;
-
-	constexpr Address(AddressFamily addrFamily, Solace::uint16 addrPort) noexcept
-		: family{addrFamily}
-		, port{addrPort}
-	{}
-
 	[[nodiscard]] constexpr bool empty() const noexcept { return family == AddressFamily::Unspecified; }
 	[[nodiscard]] constexpr bool isIPv4() const noexcept { return family == AddressFamily::IPv4; }
 	[[nodiscard]] constexpr bool isIPv6() const noexcept { return family == AddressFamily::IPv6; }
@@ -110,20 +103,21 @@ struct Address {
 [[nodiscard]]
 constexpr Address
 makeIPv4Address(Solace::uint8 a, Solace::uint8 b, Solace::uint8 c, Solace::uint8 d, Solace::uint16 port) noexcept {
-	Address addr{AddressFamily::IPv4, port};
-	addr.bytes[0] = a;
-	addr.bytes[1] = b;
-	addr.bytes[2] = c;
-	addr.bytes[3] = d;
-
-	return addr;
+	return Address{
+			.family = AddressFamily::IPv4,
+			.port   = port,
+			.bytes  = {a, b, c, d},
+	};
 }
 
 /// Construct an IPv6 endpoint from 16 octets in network byte order and port.
 [[nodiscard]]
 constexpr Address
 makeIPv6Address(Solace::byte const (&octets)[Address::IPv6Length], Solace::uint16 port) noexcept {
-	Address addr{AddressFamily::IPv6, port};
+	Address addr{
+			.family = AddressFamily::IPv6,
+			.port   = port,
+	};
 	for (std::size_t i = 0; i < Address::IPv6Length; ++i) {
 		addr.bytes[i] = octets[i];
 	}

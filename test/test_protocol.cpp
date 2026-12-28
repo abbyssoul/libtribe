@@ -75,11 +75,11 @@ TEST_F(TestProtocol, emptyMessageParserFails) {
 
 
 TEST_F(TestProtocol, connectRequestAccepted) {
-	MembershipSettings settings{};
-	settings.allowedToJoin   = true;
-	settings.allowedRedirect = false;
-	settings.maxPeers        = 30;
-	auto model               = makeModel(settings);
+	auto model = makeModel(MembershipSettings{
+			.allowedToJoin   = true,
+			.allowedRedirect = false,
+			.maxPeers        = 30,
+	});
 
 	auto const msg = roundTrip(ConnectRequest{otherNodeInfo}).unwrap();
 	auto const res = handleMessage(model, msg, remoteAddress);
@@ -94,10 +94,7 @@ TEST_F(TestProtocol, connectRequestAccepted) {
 
 
 TEST_F(TestProtocol, connectRequestRejectedIfNotAllowedToJoin) {
-	MembershipSettings settings{};
-	settings.allowedToJoin   = false;
-	settings.allowedRedirect = false;
-	auto model               = makeModel(settings);
+	auto model = makeModel(MembershipSettings{.allowedToJoin = false, .allowedRedirect = false});
 
 	auto const msg = roundTrip(ConnectRequest{otherNodeInfo}).unwrap();
 	auto const res = handleMessage(model, msg, remoteAddress);
@@ -112,10 +109,7 @@ TEST_F(TestProtocol, connectRequestRejectedIfNotAllowedToJoin) {
 
 
 TEST_F(TestProtocol, connectRequestRejectedIfNoPeersToRedirectTo) {
-	MembershipSettings settings{};
-	settings.allowedToJoin   = false;
-	settings.allowedRedirect = true;
-	auto model               = makeModel(settings);
+	auto model = makeModel(MembershipSettings{.allowedToJoin = false, .allowedRedirect = true});
 
 	auto const msg = roundTrip(ConnectRequest{otherNodeInfo}).unwrap();
 	auto const res = handleMessage(model, msg, remoteAddress);
@@ -130,10 +124,7 @@ TEST_F(TestProtocol, connectRequestRejectedIfNoPeersToRedirectTo) {
 
 
 TEST_F(TestProtocol, connectRequestRedirectedIfNotAllowedToJoin) {
-	MembershipSettings settings{};
-	settings.allowedToJoin   = false;
-	settings.allowedRedirect = true;
-	auto model               = makeModel(settings);
+	auto model = makeModel(MembershipSettings{.allowedToJoin = false, .allowedRedirect = true});
 
 	auto const altAddress = anyAddress(8719);
 	ASSERT_TRUE(model.addPeer(altAddress, peerNodeInfo).isOk());
@@ -152,11 +143,11 @@ TEST_F(TestProtocol, connectRequestRedirectedIfNotAllowedToJoin) {
 
 
 TEST_F(TestProtocol, connectRequestRejectedAtCapacity) {
-	MembershipSettings settings{};
-	settings.allowedToJoin   = true;
-	settings.allowedRedirect = false;
-	settings.maxPeers        = 1;
-	auto model               = makeModel(settings);
+	auto model = makeModel(MembershipSettings{
+			.allowedToJoin   = true,
+			.allowedRedirect = false,
+			.maxPeers        = 1,
+	});
 
 	ASSERT_TRUE(model.addPeer(anyAddress(8719), peerNodeInfo).isOk());
 
@@ -173,11 +164,11 @@ TEST_F(TestProtocol, connectRequestRejectedAtCapacity) {
 
 
 TEST_F(TestProtocol, connectRequestRedirectedAtCapacity) {
-	MembershipSettings settings{};
-	settings.allowedToJoin   = true;
-	settings.allowedRedirect = true;
-	settings.maxPeers        = 1;
-	auto model               = makeModel(settings);
+	auto model = makeModel(MembershipSettings{
+			.allowedToJoin   = true,
+			.allowedRedirect = true,
+			.maxPeers        = 1,
+	});
 
 	auto const altAddress = anyAddress(8719);
 	ASSERT_TRUE(model.addPeer(altAddress, peerNodeInfo).isOk());
@@ -196,11 +187,11 @@ TEST_F(TestProtocol, connectRequestRedirectedAtCapacity) {
 
 
 TEST_F(TestProtocol, connectRequestFromSelfOrPrevGenIgnoredAndNextGenAccepted) {
-	MembershipSettings settings{};
-	settings.allowedToJoin   = true;
-	settings.allowedRedirect = true;
-	settings.maxPeers        = 1;
-	auto model               = makeModel(settings);
+	auto model = makeModel(MembershipSettings{
+			.allowedToJoin   = true,
+			.allowedRedirect = true,
+			.maxPeers        = 1,
+	});
 
 	// Self ignored.
 	auto const selfMsg = roundTrip(ConnectRequest{selfNodeInfo}).unwrap();
@@ -268,9 +259,7 @@ TEST_F(TestProtocol, connectResponseAckMatchesSeedByTokenFromAltAddress) {
 
 
 TEST_F(TestProtocol, connectResponseRedirectAndRejectedMarkSeed) {
-	MembershipSettings settings{};
-	settings.isPromiscuous = true;
-	auto       model       = makeModel(settings);
+	auto       model      = makeModel(MembershipSettings{.isPromiscuous = true});
 	auto const altAddress  = tryParseAddress("10.1.2.9:7654").unwrap();
 	auto const seedToken   = makeSeedToken(makeRandomUUID());
 	ASSERT_TRUE(model.addSeed(remoteAddress, seedToken).isOk());
@@ -346,26 +335,22 @@ TEST_F(TestProtocol, pingDirectRelayAndPongRestoreLiveness) {
 TEST_F(TestProtocol, broadcastDiscoveryAndSelfFiltering) {
 	// Not promiscuous -> ignored.
 	{
-		MembershipSettings settings{};
-		settings.isPromiscuous = false;
-		auto       model       = makeModel(settings);
-		auto const msg         = roundTrip(BroadcastMessage{peerNodeInfo}).unwrap();
-		auto const res         = handleMessage(model, msg, remoteAddress);
+		auto       model = makeModel(MembershipSettings{.isPromiscuous = false});
+		auto const msg   = roundTrip(BroadcastMessage{.nodeInfo = peerNodeInfo}).unwrap();
+		auto const res   = handleMessage(model, msg, remoteAddress);
 		ASSERT_TRUE(res.isOk());
 		EXPECT_EQ(0U, model.seeds().size());
 	}
 
 	// Promiscuous: broadcast from self is ignored; broadcast from unknown peer adds seed.
 	{
-		MembershipSettings settings{};
-		settings.isPromiscuous = true;
-		auto model             = makeModel(settings);
+		auto model = makeModel(MembershipSettings{.isPromiscuous = true});
 
-		auto const selfBcast = roundTrip(BroadcastMessage{selfNodeInfo}).unwrap();
+		auto const selfBcast = roundTrip(BroadcastMessage{.nodeInfo = selfNodeInfo}).unwrap();
 		ASSERT_TRUE(handleMessage(model, selfBcast, remoteAddress).isOk());
 		EXPECT_EQ(0U, model.seeds().size());
 
-		auto const peerBcast = roundTrip(BroadcastMessage{peerNodeInfo}).unwrap();
+		auto const peerBcast = roundTrip(BroadcastMessage{.nodeInfo = peerNodeInfo}).unwrap();
 		ASSERT_TRUE(handleMessage(model, peerBcast, remoteAddress).isOk());
 		EXPECT_EQ(1U, model.seeds().size());
 		EXPECT_TRUE(model.findSeed(remoteAddress).isSome());
@@ -373,14 +358,11 @@ TEST_F(TestProtocol, broadcastDiscoveryAndSelfFiltering) {
 
 	// Broadcast from known peer bumps generation and refreshes TTL without changing address.
 	{
-		MembershipSettings settings{};
-		settings.isPromiscuous = true;
-		settings.maxPeers      = 1;
-		auto model             = makeModel(settings);
+		auto model = makeModel(MembershipSettings{.isPromiscuous = true, .maxPeers = 1});
 		ASSERT_TRUE(model.addPeer(remoteAddress, prevGeneration(peerNodeInfo)).isOk());
 
 		auto const altAddress = anyAddress(8719);
-		auto const msg        = roundTrip(BroadcastMessage{peerNodeInfo}).unwrap();
+		auto const msg        = roundTrip(BroadcastMessage{.nodeInfo = peerNodeInfo}).unwrap();
 		ASSERT_TRUE(handleMessage(model, msg, altAddress).isOk());
 		EXPECT_EQ(1U, model.members().size());
 		EXPECT_EQ(0U, model.seeds().size());
@@ -391,10 +373,7 @@ TEST_F(TestProtocol, broadcastDiscoveryAndSelfFiltering) {
 
 
 TEST_F(TestProtocol, tickEmitsSeedJoinsAndSampledProbesWithIndirectRelay) {
-	MembershipSettings settings{};
-	settings.samplingRate = 2;
-	settings.ttl          = 5;
-	auto model            = makeModel(settings);
+	auto model = makeModel(MembershipSettings{.ttl = 5, .samplingRate = 2});
 
 	auto const seedAddr = tryParseAddress("10.1.2.10:5670").unwrap();
 	auto const seedTok  = makeSeedToken(makeRandomUUID());

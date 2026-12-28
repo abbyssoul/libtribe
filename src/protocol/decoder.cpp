@@ -159,7 +159,7 @@ Decoder::readAddress() noexcept {
 			return maybePort.moveError();
 		}
 
-		Address addr{AddressFamily::IPv4, *maybePort};
+		Address addr{.family = AddressFamily::IPv4, .port = *maybePort};
 		if (auto const res = _src.read(wrapMemory(addr.bytes, Address::IPv4Length)); !res) {
 			return makeError(TribeError::TruncatedMessage, "Decoder::readAddress");
 		}
@@ -172,7 +172,7 @@ Decoder::readAddress() noexcept {
 			return maybePort.moveError();
 		}
 
-		Address addr{AddressFamily::IPv6, *maybePort};
+		Address addr{.family = AddressFamily::IPv6, .port = *maybePort};
 		if (auto const res = _src.read(wrapMemory(addr.bytes, Address::IPv6Length)); !res) {
 			return makeError(TribeError::TruncatedMessage, "Decoder::readAddress");
 		}

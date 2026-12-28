@@ -51,7 +51,7 @@ parseJoinRequest(ByteReader& reader) noexcept {
 		return maybeAuth.moveError();
 	}
 
-	return Ok(Message{ConnectRequest{*maybeInfo, *maybeToken, *maybeAuth}});
+	return Ok(Message{ConnectRequest{.nodeInfo = *maybeInfo, .token = *maybeToken, .auth = *maybeAuth}});
 }
 
 
@@ -69,7 +69,7 @@ parseJoinAck(ByteReader& reader) noexcept {
 		return maybeSelf.moveError();
 	}
 
-	return Ok(Message{ConnectResponseAck{*maybeToken, *maybeSelf}});
+	return Ok(Message{ConnectResponseAck{.token = *maybeToken, .self = *maybeSelf}});
 }
 
 
@@ -87,7 +87,7 @@ parseJoinRedirect(ByteReader& reader) noexcept {
 		return maybeReason.moveError();
 	}
 
-	return Ok(Message{ConnectResponseRedirect{*maybeAddr, (*maybeReason).value}});
+	return Ok(Message{ConnectResponseRedirect{.altAddress = *maybeAddr, .reason = (*maybeReason).value}});
 }
 
 
@@ -100,7 +100,7 @@ parseConnectRejected(ByteReader& reader) noexcept {
 		return maybeReason.moveError();
 	}
 
-	return Ok(Message{ConnectResponseRejected{(*maybeReason).value}});
+	return Ok(Message{ConnectResponseRejected{.reason = (*maybeReason).value}});
 }
 
 
@@ -118,7 +118,7 @@ parseLeaveMessage(ByteReader& reader) noexcept {
 		return maybeToken.moveError();
 	}
 
-	return Ok(Message{LeaveMessage{*maybeInfo, *maybeToken}});
+	return Ok(Message{LeaveMessage{.nodeInfo = *maybeInfo, .token = *maybeToken}});
 }
 
 
@@ -131,7 +131,7 @@ parseBroadcastMessage(ByteReader& reader) noexcept {
 		return maybeInfo.moveError();
 	}
 
-	return Ok(Message{BroadcastMessage{*maybeInfo}});
+	return Ok(Message{BroadcastMessage{.nodeInfo = *maybeInfo}});
 }
 
 
@@ -154,7 +154,7 @@ parsePingMessage(ByteReader& reader) noexcept {
 		return maybeTtl.moveError();
 	}
 
-	return Ok(Message{PingMessage{*maybeOrigin, *maybeTarget, *maybeTtl}});
+	return Ok(Message{PingMessage{.originId = *maybeOrigin, .targetId = *maybeTarget, .ttl = *maybeTtl}});
 }
 
 
@@ -177,7 +177,7 @@ parsePongMessage(ByteReader& reader) noexcept {
 		return maybeTtl.moveError();
 	}
 
-	return Ok(Message{PongMessage{*maybeOrigin, *maybeTarget, *maybeTtl}});
+	return Ok(Message{PongMessage{.originId = *maybeOrigin, .targetInfo = *maybeTarget, .ttl = *maybeTtl}});
 }
 
 }  // anonymous namespace

@@ -100,14 +100,15 @@ TEST(TestNoAllocation, addressParsingAndCodecDoNotAllocate) {
 
 
 TEST(TestNoAllocation, modelAndProtocolHandlingDoNotAllocate) {
-	MembershipSettings settings{};
-	settings.isPromiscuous   = true;
-	settings.allowedToJoin   = true;
-	settings.allowedRedirect = true;
-	settings.maxPeers        = 8;
-	settings.maxSeeds        = 8;
+	auto const settings = MembershipSettings{
+			.isPromiscuous   = true,
+			.allowedToJoin   = true,
+			.allowedRedirect = true,
+			.maxPeers        = 8,
+			.maxSeeds        = 8,
+	};
 
-	auto model          = makeTribeModel(NodeInfo{{1}, 1}, settings).unwrap();
+	auto model          = makeTribeModel(NodeInfo{.id = {1}, .gen = 1}, settings).unwrap();
 	auto broadcastModel = makeBroadcastModel(4).unwrap();
 
 	auto const peerA = makeIPv4Address(10, 0, 0, 2, 5670);

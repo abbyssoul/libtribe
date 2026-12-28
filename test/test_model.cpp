@@ -61,9 +61,7 @@ TEST(TestTribeModel, addAndForgetSeed) {
 
 
 TEST(TestTribeModel, seedCapacityEvictsRejectedSeed) {
-	MembershipSettings settings{};
-	settings.maxSeeds = 1;
-	auto model        = makeTribeModel(NodeInfo{{10}, 0}, settings).unwrap();
+	auto model = makeTribeModel(NodeInfo{.id = {10}, .gen = 0}, MembershipSettings{.maxSeeds = 1}).unwrap();
 
 	auto const seedA = tryParseAddress("10.1.2.3:7654").unwrap();
 	auto const seedB = tryParseAddress("10.1.2.4:7654").unwrap();
@@ -114,9 +112,7 @@ TEST(TestTribeModel, addPeerAndGenerationRules) {
 
 
 TEST(TestTribeModel, addPeerAtCapacity) {
-	MembershipSettings settings{};
-	settings.maxPeers = 1;
-	auto model        = makeTribeModel(NodeInfo{{100}, 0}, settings).unwrap();
+	auto model = makeTribeModel(NodeInfo{.id = {100}, .gen = 0}, MembershipSettings{.maxPeers = 1}).unwrap();
 
 	ASSERT_TRUE(update(model, AddPeer{anyAddress(1), {{1}, 0}}).isOk());
 	auto const res = update(model, AddPeer{anyAddress(4324), {{23}, 1}});
@@ -206,9 +202,7 @@ TEST(TestTribeModel, decayPeerInfoAndExpiry) {
 
 
 TEST(TestTribeModel, decayPeerInfoDoesNotUnderflow) {
-	MembershipSettings settings{};
-	settings.ttl = 3;
-	auto model   = makeTribeModel(NodeInfo{{100}, 0}, settings).unwrap();
+	auto model = makeTribeModel(NodeInfo{.id = {100}, .gen = 0}, MembershipSettings{.ttl = 3}).unwrap();
 
 	ASSERT_TRUE(update(model, AddSeed{anyAddress(888), SeedToken{}}).isOk());
 	ASSERT_TRUE(update(model, AddPeer{anyAddress(321), {{1}, 0}}).isOk());
