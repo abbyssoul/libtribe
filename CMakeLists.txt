@@ -1,45 +1,75 @@
-cmake_minimum_required(VERSION 3.5)
-project(tribe)
-set(PROJECT_DESCRIPTION "Framework for Group Membership and Failure Detection using gossip style protocol")
+cmake_minimum_required(VERSION 3.15)
+# A Conan build passes the version on the command line. Standalone builds can do the same.
+set(TRIBE_CORE_VERSION "0.1.0")
+if(TRIBE_VERSION)
+  string(REGEX MATCH "^[0-9]+[.][0-9]+[.][0-9]+" TRIBE_CORE_VERSION "${TRIBE_VERSION}")
+endif()
+project(tribe VERSION "${TRIBE_CORE_VERSION}"
+  DESCRIPTION "Sans-IO C++23 library for partial-view SWIM group membership and failure detection"
+  LANGUAGES CXX
+)
 
+# With a plain cmake invocation the toolchain first loads during project().
+if(NOT TRIBE_VERSION)
+  set(TRIBE_VERSION "${PROJECT_VERSION}")
+endif()
 
-option(TRIBE_GTEST_SUPPORT "Build without GTEST" ON)
 option(COVERAGE "Generate coverage data" OFF)
 option(SANITIZE "Enable 'sanitize' compiler flag" OFF)
 option(PROFILE "Enable profile information" OFF)
+option(PKG_CONFIG "Enable installation of pkgconfig file" OFF)
+option(TRIBE_BUILD_TESTS "Build unit tests (requires GTest)" ON)
+option(TRIBE_BUILD_EXAMPLES "Build examples (requires libclime)" ON)
 
-# Include common compile flag
+# A shared library on Windows exports every symbol: the sources carry no export annotations.
+set(CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS ON)
+
+# Include common compile flags
 include(cmake/compile_flags.cmake)
 include(GNUInstallDirs)
-include(${CMAKE_BINARY_DIR}/conanbuildinfo.cmake)
-conan_basic_setup()
+
+find_package(libsolace CONFIG REQUIRED)
+find_package(libtextparse CONFIG REQUIRED)
+
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
 
 # Configure the project:
-configure_file(lib${PROJECT_NAME}.pc.in lib${PROJECT_NAME}.pc @ONLY)
+if(PKG_CONFIG)
+  file(RELATIVE_PATH TRIBE_PREFIX_RELATIVE "${CMAKE_INSTALL_FULL_LIBDIR}/pkgconfig" "${CMAKE_INSTALL_PREFIX}")
+  configure_file(lib${PROJECT_NAME}.pc.in lib${PROJECT_NAME}.pc @ONLY)
+endif()
 
 # ---------------------------------
-# Build project dependencies
+# Build project targets
 # ---------------------------------
-set(TRIBE_EXTERNAL_DEP_GTEST_DIR "external/gtest/googletest"
-    CACHE PATH "The path to the Google Test framework.")
-
-include_directories(include)
-
 add_subdirectory(src)
-add_subdirectory(test EXCLUDE_FROM_ALL)
-add_subdirectory(examples EXCLUDE_FROM_ALL)
+
+# Test and example targets are EXCLUDE_FROM_ALL themselves. Their directories must not be so
+# multi-config generators include them in the top-level solution.
+if(TRIBE_BUILD_TESTS)
+  enable_testing()
+  add_subdirectory(test)
+endif()
+
+if(TRIBE_BUILD_EXAMPLES)
+  add_subdirectory(examples)
+endif()
 
 # Install include headers
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 
 # Install pkgconfig descriptor
-install(FILES ${CMAKE_BINARY_DIR}/lib${PROJECT_NAME}.pc
-    DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/pkgconfig)
+if(PKG_CONFIG)
+  install(FILES ${CMAKE_CURRENT_BINARY_DIR}/lib${PROJECT_NAME}.pc
+      DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
+endif()
 
 # ---------------------------------
 # Show build configuration status:
 # ---------------------------------
-message(STATUS, "BUILD_TYPE: ${CMAKE_BUILD_TYPE}")
-message(STATUS, "CXXFLAGS: ${CMAKE_CXX_FLAGS}")
-message(STATUS, "SANITIZE: ${SANITIZE}")
-message(STATUS, "COVERAGE: ${COVERAGE}")
+message(STATUS "BUILD_TYPE: ${CMAKE_BUILD_TYPE}")
+message(STATUS "CXXFLAGS: ${CMAKE_CXX_FLAGS}")
+message(STATUS "SANITIZE: ${SANITIZE}")
+message(STATUS "COVERAGE: ${COVERAGE}")

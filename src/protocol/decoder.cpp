@@ -13,14 +13,17 @@
 *  See the License for the specific language governing permissions and
 *  limitations under the License.
 */
+/*******************************************************************************
+ * libtribe: Wire Decoder
+ *	@file		src/protocol/decoder.cpp
+ *	@brief		Safe binary deserialization helpers
+ ******************************************************************************/
 #include "decoder.hpp"
 
+#include "tribe/errorDomain.hpp"
 #include "tribe/protocol/gossip.hpp"
 
-#include <solace/posixErrorDomain.hpp>
-
-#include <netinet/in.h>
-#include <arpa/inet.h>
+#include <solace/utils.hpp>
 
 
 using namespace Solace;
@@ -28,91 +31,180 @@ using namespace Solace;
 
 namespace tribe {
 
-Result<void, Error>
-Decoder::read(uint8* dest) {
-	return _src.readLE(*dest);
-}
-
-
-Result<void, Error>
-Decoder::read(uint16* dest) {
-	return _src.readLE(*dest);
-}
-
-Result<void, Error>
-Decoder::read(uint32* dest) {
-	return _src.readLE(*dest);
-}
-
-Result<void, Error>
-Decoder::read(uint64* dest) {
-	return _src.readLE(*dest);
-}
-
-Result<void, Error>
-Decoder::read(StringView* dest) {
-	uint16 dataSize = 0;
-
-	return _src.readLE(dataSize)
-			.then([&]() {
-				StringView view(_src.viewRemaining().dataAs<const char>(), dataSize);
-				return _src.advance(dataSize)
-						.then([dest, &view]() {
-							*dest = view;
-						});
-			});
-}
-
-Result<void, Error>
-Decoder::read(MemoryView* data) {
-	Gossip::size_type dataSize = 0;
-	// Read size of the following data.
-	return read(&dataSize)
-			.then([&]() {
-				if (dataSize <= _src.remaining()) {
-					// Read the data. Note we only take a view into the actual message buffer.
-					*data = _src.viewRemaining().slice(0, dataSize);
-				}
-
-				return _src.advance(dataSize);
-			});
-}
-
-
-void readAddress(ByteReader& reader, sockaddr_in& addr) {
-	reader.read(&(addr.sin_port));
-	reader.read(&(addr.sin_addr.s_addr));
-}
-
-
-void readAddress(ByteReader& reader, sockaddr_in6& addr) {
-	reader.read((&addr.sin6_port));
-	auto view = wrapMemory(addr.sin6_addr.__in6_u.__u6_addr8);
-	reader.read(view);
-}
-
-
-Result<void, Error>
-Decoder::read(Address* addr) {
-	auto r = read(&addr->addr.ss_family);
-	if (!r) {
-		 return r;
+Result<uint8, Error>
+Decoder::readUInt8() noexcept {
+	uint8 value = 0;
+	if (auto const res = _src.readLE(value); !res) {
+		return makeError(TribeError::TruncatedMessage, "Decoder::readUInt8");
 	}
 
-	switch (addr->addr.ss_family) {
-	case AF_INET: {
-		addr->size = sizeof (sockaddr_in);
-		readAddress(_src, *reinterpret_cast<sockaddr_in*>(&addr->addr));
-	} break;
-	case AF_INET6: {
-		addr->size = sizeof (sockaddr_in6);
-		readAddress(_src, *reinterpret_cast<sockaddr_in6*>(&addr->addr));
-	} break;
-	default:
-		return makeError(BasicError::InvalidInput, "address family");
-	}
-
-	return Ok();
+	return Ok(value);
 }
 
-}  // namespace tribe
+
+Result<uint16, Error>
+Decoder::readUInt16() noexcept {
+	uint16 value = 0;
+	if (auto const res = _src.readLE(value); !res) {
+		return makeError(TribeError::TruncatedMessage, "Decoder::readUInt16");
+	}
+
+	return Ok(value);
+}
+
+
+Result<uint32, Error>
+Decoder::readUInt32() noexcept {
+	uint32 value = 0;
+	if (auto const res = _src.readLE(value); !res) {
+		return makeError(TribeError::TruncatedMessage, "Decoder::readUInt32");
+	}
+
+	return Ok(value);
+}
+
+
+Result<uint64, Error>
+Decoder::readUInt64() noexcept {
+	uint64 value = 0;
+	if (auto const res = _src.readLE(value); !res) {
+		return makeError(TribeError::TruncatedMessage, "Decoder::readUInt64");
+	}
+
+	return Ok(value);
+}
+
+
+Result<StringView, Error>
+Decoder::readStringView() noexcept {
+	auto maybeLen = readUInt16();
+	if (!maybeLen) {
+		return maybeLen.moveError();
+	}
+
+	auto const dataSize = *maybeLen;
+	if (dataSize > _src.remaining()) {
+		return makeError(TribeError::TruncatedMessage, "Decoder::readStringView");
+	}
+
+	auto const bytes = _src.viewRemaining().slice(0, dataSize);
+	if (auto const res = _src.advance(dataSize); !res) {
+		return makeError(TribeError::TruncatedMessage, "Decoder::readStringView");
+	}
+
+	return Ok(StringView{reinterpret_cast<char const*>(bytes.dataAddress()), dataSize});
+}
+
+
+Result<MemoryView, Error>
+Decoder::readMemoryView() noexcept {
+	auto maybeLen = readUInt16();
+	if (!maybeLen) {
+		return maybeLen.moveError();
+	}
+
+	auto const dataSize = *maybeLen;
+	if (dataSize > _src.remaining()) {
+		return makeError(TribeError::TruncatedMessage, "Decoder::readMemoryView");
+	}
+
+	auto const data = _src.viewRemaining().slice(0, dataSize);
+	if (auto const res = _src.advance(dataSize); !res) {
+		return makeError(TribeError::TruncatedMessage, "Decoder::readMemoryView");
+	}
+
+	return Ok(data);
+}
+
+
+Result<NodeID, Error>
+Decoder::readNodeID() noexcept {
+	auto maybeId = readUInt32();
+	if (!maybeId) {
+		return maybeId.moveError();
+	}
+
+	return Ok(NodeID{*maybeId});
+}
+
+
+Result<NodeInfo, Error>
+Decoder::readNodeInfo() noexcept {
+	auto maybeId = readNodeID();
+	if (!maybeId) {
+		return maybeId.moveError();
+	}
+
+	auto maybeGen = readUInt32();
+	if (!maybeGen) {
+		return maybeGen.moveError();
+	}
+
+	return Ok(NodeInfo{*maybeId, *maybeGen});
+}
+
+
+Result<Address, Error>
+Decoder::readAddress() noexcept {
+	auto maybeFamily = readUInt8();
+	if (!maybeFamily) {
+		return maybeFamily.moveError();
+	}
+
+	auto const family = static_cast<AddressFamily>(*maybeFamily);
+	switch (family) {
+	case AddressFamily::IPv4: {
+		auto maybePort = readUInt16();
+		if (!maybePort) {
+			return maybePort.moveError();
+		}
+
+		Address addr{AddressFamily::IPv4, *maybePort};
+		if (auto const res = _src.read(wrapMemory(addr.bytes, Address::IPv4Length)); !res) {
+			return makeError(TribeError::TruncatedMessage, "Decoder::readAddress");
+		}
+
+		return Ok(addr);
+	}
+	case AddressFamily::IPv6: {
+		auto maybePort = readUInt16();
+		if (!maybePort) {
+			return maybePort.moveError();
+		}
+
+		Address addr{AddressFamily::IPv6, *maybePort};
+		if (auto const res = _src.read(wrapMemory(addr.bytes, Address::IPv6Length)); !res) {
+			return makeError(TribeError::TruncatedMessage, "Decoder::readAddress");
+		}
+
+		return Ok(addr);
+	}
+	case AddressFamily::Unspecified:
+		break;
+	}
+
+	return makeError(TribeError::InvalidAddress, "Decoder::readAddress");
+}
+
+
+Result<WireError, Error>
+Decoder::readError() noexcept {
+	auto maybeDomain = readUInt64();
+	if (!maybeDomain) {
+		return maybeDomain.moveError();
+	}
+
+	auto maybeCode = readUInt64();
+	if (!maybeCode) {
+		return maybeCode.moveError();
+	}
+
+	auto maybeTag = readStringView();
+	if (!maybeTag) {
+		return maybeTag.moveError();
+	}
+
+	return Ok(WireError{Error{static_cast<AtomValue>(*maybeDomain), static_cast<int>(*maybeCode), *maybeTag}});
+}
+
+}  // End of namespace tribe

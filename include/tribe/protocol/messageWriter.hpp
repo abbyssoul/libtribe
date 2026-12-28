@@ -13,45 +13,49 @@
 *  See the License for the specific language governing permissions and
 *  limitations under the License.
 */
+/*******************************************************************************
+ * libtribe: Gossip Message Writer
+ *	@file		tribe/protocol/messageWriter.hpp
+ *	@brief		Zero-allocation encoder for gossip protocol datagrams
+ ******************************************************************************/
 #pragma once
-#ifndef TRIBE_PROTOCOL_MESSAGEBUILDER_HPP
-#define TRIBE_PROTOCOL_MESSAGEBUILDER_HPP
+#ifndef TRIBE_PROTOCOL_MESSAGEWRITER_HPP
+#define TRIBE_PROTOCOL_MESSAGEWRITER_HPP
 
-#include "gossip.hpp"
+#include "tribe/protocol/broadcast.hpp"
+#include "tribe/protocol/gossip.hpp"
+
+#include <solace/byteWriter.hpp>
+#include <solace/result.hpp>
 
 
 namespace tribe {
 
 /**
- * Gossip Message Writer
- * This is an adapter for byte writer that writes gossip messages
- * directly into an output buffer.
+ * Allocation-free gossip message writer that serializes messages directly into a caller-owned ByteWriter.
  */
-struct MessageWriter {
-
-	constexpr MessageWriter(Solace::ByteWriter& dest) noexcept
-		: _writer(dest)
+class MessageWriter {
+public:
+	constexpr explicit MessageWriter(Solace::ByteWriter& dest) noexcept
+		: _writer{dest}
 	{}
 
 	constexpr Solace::ByteWriter& writer() noexcept { return _writer; }
+	constexpr Solace::ByteWriter const& writer() const noexcept { return _writer; }
 
-	Solace::ByteWriter& build();
-
-	MessageWriter& join(NodeInfo const& self);
-	MessageWriter& join(NodeInfo const& self, Solace::MemoryView token, Solace::MemoryView auth);
-
-	MessageWriter& joinAck(NodeInfo const& self);
-	MessageWriter& joinNack(Solace::Error reason);
-	MessageWriter& joinRedirect(Solace::Error reason, Address const& redirectAddress);
-
-	MessageWriter& advertise(NodeInfo const& state);
-	MessageWriter& ping(NodeID requestorId, NodeID targetId);
-	MessageWriter& pong(NodeID requestorId, NodeInfo const& selfInfo);
+	[[nodiscard]] Solace::Result<void, Error> write(BroadcastMessage const& message) noexcept;
+	[[nodiscard]] Solace::Result<void, Error> write(ConnectRequest const& message) noexcept;
+	[[nodiscard]] Solace::Result<void, Error> write(ConnectResponseAck const& message) noexcept;
+	[[nodiscard]] Solace::Result<void, Error> write(ConnectResponseRedirect const& message) noexcept;
+	[[nodiscard]] Solace::Result<void, Error> write(ConnectResponseRejected const& message) noexcept;
+	[[nodiscard]] Solace::Result<void, Error> write(LeaveMessage const& message) noexcept;
+	[[nodiscard]] Solace::Result<void, Error> write(PingMessage const& message) noexcept;
+	[[nodiscard]] Solace::Result<void, Error> write(PongMessage const& message) noexcept;
+	[[nodiscard]] Solace::Result<void, Error> write(Message const& message) noexcept;
 
 private:
-
-	Solace::ByteWriter&     _writer;
+	Solace::ByteWriter& _writer;
 };
 
-}  // namespace tribe
-#endif  // TRIBE_PROTOCOL_MESSAGEBUILDER_HPP
+}  // End of namespace tribe
+#endif  // TRIBE_PROTOCOL_MESSAGEWRITER_HPP

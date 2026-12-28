@@ -13,207 +13,221 @@
 *  See the License for the specific language governing permissions and
 *  limitations under the License.
 */
+/*******************************************************************************
+ * libtribe: Gossip Message Parser
+ *	@file		src/protocol/messageParser.cpp
+ *	@brief		Zero-allocation gossip wire decoder implementation
+ ******************************************************************************/
 #include "tribe/protocol/messageParser.hpp"
 
 #include "decoder.hpp"
+#include "tribe/errorDomain.hpp"
+
+#include <solace/utils.hpp>
 
 
-using namespace tribe;
 using namespace Solace;
+using namespace tribe;
 
 
 namespace /* anonymous */ {
 
-
-Result<Message, MessageParser::Error>
-parseJoinRequest(ByteReader& reader) {
-	ConnectRequest msg;
-
+Result<Message, Error>
+parseJoinRequest(ByteReader& reader) noexcept {
 	Decoder decoder{reader};
-	auto result = decoder.read(&msg.nodeInfo)
-			.then([&](){ return decoder.read(&msg.token); })
-			.then([&](){ return decoder.read(&msg.auth);  });
 
-	if (!result) {
-		return MessageParser::Error{};
+	auto maybeInfo = decoder.readNodeInfo();
+	if (!maybeInfo) {
+		return maybeInfo.moveError();
 	}
 
-	return Ok(std::move(msg));
+	auto maybeToken = decoder.readMemoryView();
+	if (!maybeToken) {
+		return maybeToken.moveError();
+	}
+
+	auto maybeAuth = decoder.readMemoryView();
+	if (!maybeAuth) {
+		return maybeAuth.moveError();
+	}
+
+	return Ok(Message{ConnectRequest{*maybeInfo, *maybeToken, *maybeAuth}});
 }
 
 
-Result<Message, MessageParser::Error>
-parseJoinAck(ByteReader& reader) {
-	ConnectResponseAck msg;
-
+Result<Message, Error>
+parseJoinAck(ByteReader& reader) noexcept {
 	Decoder decoder{reader};
-	auto result = decoder.read(&msg.self);
-  // .then([&](){ return decoder.read(&msg.snapshot);  });
 
-	if (!result) {
-		return MessageParser::Error{};
+	auto maybeToken = decoder.readMemoryView();
+	if (!maybeToken) {
+		return maybeToken.moveError();
 	}
 
-	return Ok(std::move(msg));
-}
-
-Result<Message, MessageParser::Error>
-parseJoinRedirect(ByteReader& reader) {
-
-	Address otherNode;
-	uint64 reasonDomain{};
-	uint64 reasonCode{};
-	StringView reasonMessage{};
-
-	Decoder decoder{reader};
-	auto result = decoder.read(&otherNode)
-			.then([&](){ return decoder.read(&reasonDomain);	})
-			.then([&](){ return decoder.read(&reasonCode);		})
-			.then([&](){ return decoder.read(&reasonMessage);	});
-
-	if (!result) {
-		return MessageParser::Error{};
+	auto maybeSelf = decoder.readNodeInfo();
+	if (!maybeSelf) {
+		return maybeSelf.moveError();
 	}
 
-	ConnectResponseRedirect msg {
-				std::move(otherNode),
-				Error(static_cast<AtomValue>(reasonDomain), reasonCode, StringLiteral{})
-	};
-
-	return Ok(std::move(msg));
+	return Ok(Message{ConnectResponseAck{*maybeToken, *maybeSelf}});
 }
 
 
-Result<Message, MessageParser::Error>
-parseConnectRejected(ByteReader& reader) {
-	uint64 reasonDomain{};
-	uint64 reasonCode{};
-	StringView reasonMessage{};
-
+Result<Message, Error>
+parseJoinRedirect(ByteReader& reader) noexcept {
 	Decoder decoder{reader};
-	auto result = decoder.read(&reasonDomain)
-						.then([&](){ return decoder.read(&reasonCode);		})
-						.then([&](){ return decoder.read(&reasonMessage);	});
 
-	if (!result) {
-		return MessageParser::Error{};
+	auto maybeAddr = decoder.readAddress();
+	if (!maybeAddr) {
+		return maybeAddr.moveError();
 	}
 
-	ConnectResponseRejected msg {
-				Error(static_cast<AtomValue>(reasonDomain), reasonCode, StringLiteral{})
-	};
-
-	return Ok(std::move(msg));
-}
-Result<Message, MessageParser::Error>
-parseBroadcastMessage(ByteReader& reader) {
-	Decoder decoder{reader};
-	BroadcastMessage msg;
-
-	auto result = decoder.read(&msg.node);
-
-	if (result) {
-		return Ok(std::move(msg));
+	auto maybeReason = decoder.readError();
+	if (!maybeReason) {
+		return maybeReason.moveError();
 	}
 
-	return MessageParser::Error{};
+	return Ok(Message{ConnectResponseRedirect{*maybeAddr, (*maybeReason).value}});
 }
 
 
-Result<Message, MessageParser::Error>
-parsePingMessage(ByteReader& reader) {
-	PingMessage msg;
-
+Result<Message, Error>
+parseConnectRejected(ByteReader& reader) noexcept {
 	Decoder decoder{reader};
-	auto result = decoder.read(&msg.origin)
-						 .then([&](){ return decoder.read(&msg.target); })
-						 .then([&](){ return decoder.read(&msg.ttl); });
 
-	if (!result) {
-		return MessageParser::Error{};
+	auto maybeReason = decoder.readError();
+	if (!maybeReason) {
+		return maybeReason.moveError();
 	}
 
-	return Ok(std::move(msg));
+	return Ok(Message{ConnectResponseRejected{(*maybeReason).value}});
 }
 
-Result<Message, MessageParser::Error>
-parsePongMessage(ByteReader& reader) {
-	PongMessage msg;
 
+Result<Message, Error>
+parseLeaveMessage(ByteReader& reader) noexcept {
 	Decoder decoder{reader};
-	auto result = decoder.read(&msg.origin)
-						 .then([&](){ return decoder.read(&msg.nodeDetails); })
-						 .then([&](){ return decoder.read(&msg.ttl); });
-	if (!result) {
-		return MessageParser::Error{};
+
+	auto maybeInfo = decoder.readNodeInfo();
+	if (!maybeInfo) {
+		return maybeInfo.moveError();
 	}
 
-	return Ok(std::move(msg));
+	auto maybeToken = decoder.readMemoryView();
+	if (!maybeToken) {
+		return maybeToken.moveError();
+	}
+
+	return Ok(Message{LeaveMessage{*maybeInfo, *maybeToken}});
+}
+
+
+Result<Message, Error>
+parseBroadcastMessage(ByteReader& reader) noexcept {
+	Decoder decoder{reader};
+
+	auto maybeInfo = decoder.readNodeInfo();
+	if (!maybeInfo) {
+		return maybeInfo.moveError();
+	}
+
+	return Ok(Message{BroadcastMessage{*maybeInfo}});
+}
+
+
+Result<Message, Error>
+parsePingMessage(ByteReader& reader) noexcept {
+	Decoder decoder{reader};
+
+	auto maybeOrigin = decoder.readNodeID();
+	if (!maybeOrigin) {
+		return maybeOrigin.moveError();
+	}
+
+	auto maybeTarget = decoder.readNodeID();
+	if (!maybeTarget) {
+		return maybeTarget.moveError();
+	}
+
+	auto maybeTtl = decoder.readUInt8();
+	if (!maybeTtl) {
+		return maybeTtl.moveError();
+	}
+
+	return Ok(Message{PingMessage{*maybeOrigin, *maybeTarget, *maybeTtl}});
+}
+
+
+Result<Message, Error>
+parsePongMessage(ByteReader& reader) noexcept {
+	Decoder decoder{reader};
+
+	auto maybeOrigin = decoder.readNodeID();
+	if (!maybeOrigin) {
+		return maybeOrigin.moveError();
+	}
+
+	auto maybeTarget = decoder.readNodeInfo();
+	if (!maybeTarget) {
+		return maybeTarget.moveError();
+	}
+
+	auto maybeTtl = decoder.readUInt8();
+	if (!maybeTtl) {
+		return maybeTtl.moveError();
+	}
+
+	return Ok(Message{PongMessage{*maybeOrigin, *maybeTarget, *maybeTtl}});
 }
 
 }  // anonymous namespace
 
 
-Result<Gossip::MessageHeader, MessageParser::Error>
-MessageParser::parseMessageHeader(ByteReader& buffer) const {
-	const auto mandatoryHeaderSize = Gossip::headerSize();
-	const auto dataAvailliable = buffer.remaining();
-
-	// Check that we have enough data to read mandatory message header
-	if (dataAvailliable < mandatoryHeaderSize) {
-		return MessageParser::Error{};
+Result<Gossip::MessageHeader, Error>
+MessageParser::parseMessageHeader(ByteReader& src) const noexcept {
+	if (src.remaining() < Gossip::headerSize()) {
+		return makeError(TribeError::TruncatedMessage, "MessageParser::parseMessageHeader");
 	}
 
-	Gossip::MessageHeader header;
-//    buffer.readLE(header.msgSize);
+	byte messageBytecode = 0;
+	if (auto const res = src.readLE(messageBytecode); !res) {
+		return makeError(TribeError::TruncatedMessage, "MessageParser::parseMessageHeader");
+	}
 
-//    // Sanity checks:
-//    // It is a serious error if server responded with the message of a size bigger than negotiated one.
-//    if (header.msgSize < headerSize()) {
-//        return MessageParser::Error{};
-//    }
+	auto const type = static_cast<Gossip::MessageType>(messageBytecode);
+	switch (type) {
+	case Gossip::MessageType::JoinReq:
+	case Gossip::MessageType::JoinAck:
+	case Gossip::MessageType::JoinRedirect:
+	case Gossip::MessageType::JoinNak:
+	case Gossip::MessageType::Leave:
+	case Gossip::MessageType::PingDirect:
+	case Gossip::MessageType::PongDirect:
+	case Gossip::MessageType::Broadcast:
+		return Ok(Gossip::MessageHeader{type});
+	}
 
-//    if (header.msgSize > maxMessageSize()) {
-//        return MessageParser::Error{};
-//    }
-
-	// Read message type:
-	byte messageBytecode;
-	buffer.readLE(messageBytecode);
-	// don't want any funny messages.
-	header.type = static_cast<Gossip::MessageType>(messageBytecode);
-//    if (header.type < MessageType::_beginSupportedMessageCode ||
-//        header.type >= MessageType::_endSupportedMessageCode) {
-//        return MessageParser::Error{};
-//    }
-
-	// Read message tag. Tags are provided by the client and can not be checked by the message parser.
-	// Unless we are provided with the expected tag...
-//    buffer.readLE(header.tag);
-
-	return Ok(header);
+	return makeError(TribeError::InvalidMessage, "MessageParser::parseMessageHeader");
 }
 
 
-Result<Message, MessageParser::Error>
-MessageParser::parse(ByteReader& reader) const {
-	auto maybeHeader = parseMessageHeader(reader);
+Result<Message, Error>
+MessageParser::parse(ByteReader& src) const noexcept {
+	auto maybeHeader = parseMessageHeader(src);
 	if (!maybeHeader) {
 		return maybeHeader.moveError();
 	}
 
-	auto& header = maybeHeader.unwrap();
-	switch (header.type) {
-	case Gossip::MessageType::JoinReq:			return parseJoinRequest(reader);
-	case Gossip::MessageType::JoinAck:			return parseJoinAck(reader);
-	case Gossip::MessageType::JoinRedirect:		return parseJoinRedirect(reader);
-	case Gossip::MessageType::JoinNak:			return parseConnectRejected(reader);
-
-	case Gossip::MessageType::PingDirect:		return parsePingMessage(reader);
-	case Gossip::MessageType::PongDirect:		return parsePongMessage(reader);
-
-	case Gossip::MessageType::Broadcast:		return parseBroadcastMessage(reader);
+	switch ((*maybeHeader).type) {
+	case Gossip::MessageType::JoinReq:      return parseJoinRequest(src);
+	case Gossip::MessageType::JoinAck:      return parseJoinAck(src);
+	case Gossip::MessageType::JoinRedirect: return parseJoinRedirect(src);
+	case Gossip::MessageType::JoinNak:      return parseConnectRejected(src);
+	case Gossip::MessageType::Leave:        return parseLeaveMessage(src);
+	case Gossip::MessageType::PingDirect:   return parsePingMessage(src);
+	case Gossip::MessageType::PongDirect:   return parsePongMessage(src);
+	case Gossip::MessageType::Broadcast:    return parseBroadcastMessage(src);
 	}
 
-	return MessageParser::Error{};
+	return makeError(TribeError::InvalidMessage, "MessageParser::parse");
 }

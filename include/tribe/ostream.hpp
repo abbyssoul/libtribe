@@ -13,21 +13,28 @@
 *  See the License for the specific language governing permissions and
 *  limitations under the License.
 */
+/*******************************************************************************
+ * libtribe: Stream Formatting
+ *	@file		tribe/ostream.hpp
+ *	@brief		std::ostream formatting operators for libtribe value types
+ ******************************************************************************/
 #pragma once
 #ifndef TRIBE_OSTREAM_HPP
 #define TRIBE_OSTREAM_HPP
 
-#include "nodeInfo.hpp"
-#include "model.hpp"
+#include "tribe/networkAddress.hpp"
+#include "tribe/nodeInfo.hpp"
+#include "tribe/tribeModel.hpp"
 
 #include <ostream>
+
 
 namespace tribe {
 
 std::ostream& operator<< (std::ostream& ostr, Address const& address);
-std::ostream& operator<< (std::ostream& ostr, NodeID const& nodeId);
-std::ostream& operator<< (std::ostream& ostr, NodeInfo const& node);
+std::ostream& operator<< (std::ostream& ostr, NodeID nodeId);
+std::ostream& operator<< (std::ostream& ostr, NodeInfo node);
 std::ostream& operator<< (std::ostream& ostr, Peer const& peer);
 
-}  // namespace tribe
+}  // End of namespace tribe
 #endif  // TRIBE_OSTREAM_HPP

@@ -1,8 +1,0 @@
-[requires]
-libsolace/0.2.3@abbyssoul/stable
-
-[options]
-libsolace:shared=False
-
-[generators]
-cmake

@@ -1,196 +1,139 @@
 # libtribe [![C++ standard][c++-standard-shield]][c++-standard-link] [![License][license-shield]][license-link]
----
-[![TravisCI][travis-shield]][travis-link]
 
-[c++-standard-shield]: https://img.shields.io/badge/c%2B%2B-14/17/20-blue.svg
+[c++-standard-shield]: https://img.shields.io/badge/c%2B%2B-23-blue.svg
 [c++-standard-link]: https://en.wikipedia.org/wiki/C%2B%2B#Standardization
-[travis-shield]: https://travis-ci.org/abbyssoul/libtribe.png?branch=master
-[travis-link]: https://travis-ci.org/abbyssoul/libtribe
 [license-shield]: https://img.shields.io/badge/License-Apache%202.0-blue.svg
 [license-link]: https://opensource.org/licenses/Apache-2.0
 
-C++ _library_ for Group Membership and Failure Detection using gossip style protocol.
-> library: a collection of types, functions, classes, etc. implementing a set of facilities (abstractions) meant to be potentially used as part of more that one program. From [Cpp Code guidelines gloassay](http://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines#glossary)
+Sans-IO C++23 library for **partial-view Group Membership** and **Failure Detection** using a SWIM-inspired
+gossip protocol.
 
-The protocol is based on ["SWIM: Scalable Weakly-consistent Infection-style Process Group Membership Protocol"](http://ieeexplore.ieee.org/document/1028914/)
-paper and some ideas implemented in Hashicorp's [Memberlist](https://github.com/hashicorp/memberlist)
-Go library although implementations are independent and not compatible.
+> library: a collection of types, functions, classes, etc. implementing a set of facilities (abstractions) meant
+> to be potentially used as part of more than one program. From
+> [C++ Core Guidelines Glossary](https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines#glossary)
 
+This library implements a membership protocol inspired by
+["SWIM: Scalable Weakly-consistent Infection-style Process Group Membership Protocol"](https://research.cs.cornell.edu/projects/Quicksilver/public_pdfs/SWIM.pdf)
+with a **partial-view** core design: each node tracks at most `maxPeers` peers in its local view (and `maxSeeds`
+candidate seeds), using redirects when at capacity and sampling for presence rather than assuming any single
+node holds a complete cluster table.
 
-In distributed systems participants may not be pre-determined. It is not sufficient to have a static list of nodes forming a cluster.
-This property is critical as individual nodes may be taken out for service or replace.
-This also enables scalability of the cluster as new nodes can be added as required if the task can benefit from new nodes.
-Given that nodes can join and leave the group unpredictably, it is required for a given node to keep track of its peers.
+See [docs/intro.md](docs/intro.md) for motivation, [docs/protocol.md](docs/protocol.md) for the protocol design,
+and [docs/coding_convention.md](docs/coding_convention.md) for C++23 coding conventions.
 
-On the other hand it may not be practical to keep track of all the members for extremely large clusters. If nodes join and leave group at a steady rate and each such event requires message exchange - number of such messages will grow with the size of a cluster limiting available bandwidth resources required for computation.
+## Usage
 
-It may also be beneficial to use membership protocol on a resource constrained systems aka IoT devices.
+`libtribe` is strictly Sans-IO: it performs no network I/O, allocates no memory on the hot path, and owns no
+threads or clocks. The application receives datagrams from its I/O layer (BSD sockets, Asio, io_uring, etc.),
+parses them with `tribe::MessageParser`, passes them to `tribe::handleMessage`, and transmits any returned
+outbound replies using `tribe::MessageWriter`.
 
-That is why this implementation of SWIM includes a notion of peer capacity - that is maximum number of peers one given node can have / track. Note that this setting not required for to be the same for each peer. This trade-off makes this implementation a weakly consistent/ probability based as it it possible for a given node to be tracked only by one other peer to be consider a part of the group.  
+```cpp
+#include <tribe/protocol/messageParser.hpp>
+#include <tribe/protocol/messageWriter.hpp>
+#include <tribe/tribe.hpp>
 
-Key observation here is that for a node to be part of a group it must be in peer list of at list one other node. It is not enough for a node to know other peers. This peers must know about that node as 'connections' are symmetrical.
+Solace::Result<void, tribe::Error>
+onDatagram(tribe::TribeModel& model,
+           tribe::Address const& srcAddress,
+           Solace::MemoryView datagram,
+           auto&& sendDatagram) {
+	Solace::ByteReader reader{datagram};
+	auto maybeMessage = tribe::MessageParser{}.parse(reader);
+	if (!maybeMessage) {
+		return maybeMessage.moveError();
+	}
 
-See [docs](docs/intro.md) for more information about project motivation and [protocol](docs/protocol.md) design.
+	auto maybeEffect = tribe::handleMessage(model, *maybeMessage, srcAddress);
+	if (!maybeEffect) {
+		return maybeEffect.moveError();
+	}
 
+	Solace::byte outBuf[tribe::Gossip::MaxMessageSize]{};
+	for (auto const& reply : (*maybeEffect).messages) {
+		Solace::ByteWriter    writer{Solace::wrapMemory(outBuf)};
+		tribe::MessageWriter  msgWriter{writer};
+		if (auto const res = msgWriter.write(reply.message); !res) {
+			return res;
+		}
+		sendDatagram(reply.address, writer.viewWritten());
+	}
 
-# Usage
-The library is designed to provide components for building distributed applications.
-It does not provide networking leaving it up to a library user to chose IO method.
-Some user may chose sockets directly, while other already have networking layer such as libuv or boost.asio.
-
-
-In order to use the library a user must get a message buffer from an IO subsitem,  
-for example when a message is received on a UDP socket or read from a file.
-This message then should be passed to the message handler to possibly update an estimated state of the cluster.
-The update function in turn produces messages that library user must dispatch to the network.
-
-
-```C++
-#include <tribe/protocol.hpp>  // Convenience header for message builders and parser
-#include <tribe/membership.hpp>   // Group membership model
-
-// A handler of the datagram that user must implement
-tribe::PeersModel handleDatagram(IO& io, tribe::PeersModel model, Solace::MemoryView msgBuffer) {
-
-  // parseAndUpdate will produce a new model given a valid message is parsed from the buffer
-  auto [newModel, outMessages] = tibe::parseAndUpdate(model, msgBuffer);
-
-  // It is user's should serialise and sent message out to the network,
-  // Or enqueue them to send later.
-  for (auto const& msg : outMessages) {
-    io << msg;
-  }
-
-  // A new model should be considered a new view of the cluster
-  return newModel;
+	return Solace::Ok();
 }
-
 ```
 
-`parseAndUpdate` function is a convenience function for parsing raw messages and updating the model.
-In case a more fine grained control is required - the process can be separated into two steps:
+## Dependencies
 
-```C++
+Dependencies are managed with **Conan 2** (`conanfile.py`):
 
-//... inside your IO service that handles datagrams
-Solace::Result<tribe::PeersModelUpdate, Error>
-parseDatagram(tribe::PeersModel model, Solace::MemoryView msgBuffer) {
-  auto maybeMessage = tribe::Gossip::MessageParser{}
-          .parse(reader);
+- [libsolace](https://github.com/abbyssoul/libsolace) (`>= 0.5.1`) — fixed-capacity containers, views, `ByteReader`/`ByteWriter`, `Result`, `Error`
+- [libtextparse](https://github.com/abbyssoul/libtextparse) (`>= 0.1.0`) — exact, allocation-free numeric/text parsing
+- [libclime](https://github.com/abbyssoul/libclime) (`>= 0.6.0`, examples only) — zero-allocation CLI parsing
+- GoogleTest (`1.18.0`, unit tests only)
 
-  if (!maybeMessage) {  // Data in the buffer does not constitute a valid gossip message.
-      return maybeMessage.getError();
-  }
+Export unreleased dependencies to the local Conan cache before building:
 
-  return tribe::update(model, *maybeMessage);
-}
-
-```
-
-## Consuming library with conan
-There is a [Conan](https://conan.io/) for this library.
-If your project is using for Conan for dependency management you can add `libtribe` to your conanfile.txt:
-
-```
-[requires]
-libtribe/0.0.1@abbyssoul/stable
-```
-
-While the library is not available in the conan-central repository - you need to use:
-```
-    conan remote add <REMOTE> https://api.bintray.com/conan/abbyssoul/public-conan
-```
-
-Please check the latest available [binary version](https://bintray.com/abbyssoul/public-conan/libsolace%3Aabbyssoul/_latestVersion).
-
-
-# Building
-Project build is managed by CMake with some make-files only to automate basic operations and drive CMake.
-
-# External dependencies
-The library depends on [libsolace](https://github.com/abbyssoul/libsolace) for low level data manipulation primitives
-such as ByteReader/ByteWriter and Result<> type.
-
-### GTest
-Note test framework used is *gtest* and it is managed via git modules.
-Don't forget to do `git submodule update --init --recursive` on a new checkout to pull sub-module dependencies.
-
-
-### Tool dependencies
-In order to build this project following tools must be present in the system:
-* git (to check out project and it’s external modules, see dependencies section)
-* doxygen (for documentation)
-* cppcheck (static code analysis, latest version from git is used as part of the 'codecheck' step)
-* cpplint (for static code analysis in addition to cppcheck)
-* valgrind (for runtime code quality verification)
-
-This project is using C++17 features extensively. The minimal tested/required version of gcc is gcc-7.
-[CI](https://travis-ci.org/abbyssoul/libtribe) is using clang-6 and gcc-7.
-To install build tools on Debian based Linux distribution:
 ```shell
-sudo apt-get update -qq
-sudo apt-get install git doxygen python-pip valgrind ggcov
-sudo pip install cpplint
+# Export pinned upstream commits:
+bash ci/export-deps.sh
+
+# Or export sibling checkouts in the parent directory:
+DEPS_SOURCE=.. bash ci/export-deps.sh
 ```
 
-The library has one external dependency: [libsolace](https://github.com/abbyssoul/libsolace)  which is managed via conan.
-Please make sure [conan is installed](https://docs.conan.io/en/latest/installation.html) on your system if you want to build this project.
+## Building
 
-## Building the library
+Requires C++23 or newer (GCC 13+, Clang 16+, MSVC 19.3+), CMake 3.15+, and Conan 2.
+
 ```shell
-# In the project check-out directory:
-# To build debug version with sanitizer enabled (recommended for development)
+# Configure build wrapper (debug + sanitizers recommended for development):
 ./configure --enable-debug --enable-sanitizer
 
-# To build the library it self
+# Build the library:
 make
 
-# To build and run unit tests:
+# Build and run unit tests (including example checks):
 make test
 
-# To run valgrind on test suit:
-# Note: `valgrind` doesn’t work with ./configure --enable-sanitize option
-make verify
-
-# To build API documentation using doxygen:
-make doc
-```
-
-To install locally for testing:
-```shell
-make --prefix=/user/home/<username>/test/lib install
-```
-To install system wide (as root):
-```shell
-make install
-```
-To run code quality check before submission of a patch:
-```shell
-# Verify code quality before submission
-make codecheck
-```
-
-## Building examples
-Library also has some basic usage examples that can be found in 'examples' subdirectory.
-
-To build all examples run from the based directory:
-```shell
-# Verify code quality before submission
+# Build examples:
 make examples
+
+# Run static analysis (cpplint + cppcheck):
+make codecheck
+
+# Build and verify Conan package:
+conan create . -s compiler.cppstd=23
 ```
 
+## Examples
 
-## Contributing changes
-This framework is work in progress and contributions are very welcomed.
-Please see  [`CONTRIBUTING.md`](CONTRIBUTING.md) for details on how to contribute to this project.
+Two examples are built by `make examples`:
 
-Note that in order to maintain code quality a set of static code analysis tools is used as part of the build process.
-Thus all contributions must be verified by this suite of tools before PR can be accepted.
+- `message_decoder` — decodes a binary gossip datagram from a file or stdin using `libclime`.
+- `tribe_peer` — a live UDP cluster node combining `libtribe`, standalone `Asio`, and `libclime` that joins seeds,
+  maintains a partial view, follows redirects when peers are at `maxPeers`, detects crashed peers, and sends
+  voluntary `LeaveMessage` on shutdown:
 
+```shell
+# Terminal 1: seed peer with partial-view capacity 1 and redirects enabled
+./build/Debug/bin/tribe_peer --id 1 --bind 127.0.0.1:5670 --max-peers 1 --allow-redirect --promiscuous
+
+# Terminal 2: peer 2 joins peer 1
+./build/Debug/bin/tribe_peer --id 2 --bind 127.0.0.1:5671 --seed 127.0.0.1:5670 --promiscuous
+
+# Terminal 3: peer 3 contacts peer 1, gets redirected to peer 2, and joins peer 2
+./build/Debug/bin/tribe_peer --id 3 --bind 127.0.0.1:5672 --seed 127.0.0.1:5670 --promiscuous
+```
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/coding_convention.md](docs/coding_convention.md).
 
 ## Licensing
-The library available under Apache License 2.0
-Please see [`LICENSE`](LICENSE) for details.
+
+Apache License 2.0 — see [LICENSE](LICENSE).
 
 ## Authors
-Please see [`AUTHORS`](AUTHORS) file for the list of contributors.
+
+See [AUTHORS](AUTHORS).

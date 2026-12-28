@@ -2,6 +2,7 @@
 # ----------------------------------------------------------------------------
 bin/
 build/
+CMakeUserPresets.json
 docs/html/*
 lib/
 libs/*/
@@ -10,7 +11,6 @@ src/generated/
 coverage.info
 Makefile
 
-<
 *~
 *.autosave
 *.a
@@ -50,6 +50,8 @@ Thumbs.db
 *.creator.user
 *.files
 *.includes
+*.cflags
+*.cxxflags
 
 # xemacs temporary files
 *.flc
@@ -78,32 +80,9 @@ Thumbs.db
 
 # Python byte code
 *.pyc
+__pycache__/
 
-
-# Compiled Object files
-*.slo
-*.lo
-
-# Precompiled Headers
-*.gch
-*.pch
-
-# Compiled Dynamic libraries
-*.so
-*.dylib
+# Binaries
+# --------
 *.dll
-
-# Fortran module files
-*.mod
-*.smod
-
-# Compiled Static libraries
-*.lai
-*.la
-*.a
-*.lib
-
-# Executables
 *.exe
-*.out
-*.app

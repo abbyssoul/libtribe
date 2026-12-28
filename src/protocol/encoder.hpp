@@ -13,6 +13,11 @@
 *  See the License for the specific language governing permissions and
 *  limitations under the License.
 */
+/*******************************************************************************
+ * libtribe: Wire Encoder
+ *	@file		src/protocol/encoder.hpp
+ *	@brief		Internal fallible binary encoder helpers
+ ******************************************************************************/
 #pragma once
 #ifndef TRIBE_PROTOCOL_ENCODER_HPP
 #define TRIBE_PROTOCOL_ENCODER_HPP
@@ -20,14 +25,14 @@
 #include "tribe/protocol/gossip.hpp"
 
 #include <solace/byteWriter.hpp>
+#include <solace/result.hpp>
 
 
 namespace tribe {
 
-
-struct Encoder {
-
-	constexpr Encoder(Solace::ByteWriter& dest) noexcept
+class Encoder {
+public:
+	constexpr explicit Encoder(Solace::ByteWriter& dest) noexcept
 		: _dest{dest}
 	{}
 
@@ -36,23 +41,20 @@ struct Encoder {
 
 	Solace::ByteWriter& writer() noexcept { return _dest; }
 
+	[[nodiscard]] Solace::Result<void, Solace::Error> write(Solace::uint8 value) noexcept;
+	[[nodiscard]] Solace::Result<void, Solace::Error> write(Solace::uint16 value) noexcept;
+	[[nodiscard]] Solace::Result<void, Solace::Error> write(Solace::uint32 value) noexcept;
+	[[nodiscard]] Solace::Result<void, Solace::Error> write(Solace::uint64 value) noexcept;
+	[[nodiscard]] Solace::Result<void, Solace::Error> write(Solace::StringView str) noexcept;
+	[[nodiscard]] Solace::Result<void, Solace::Error> write(Solace::MemoryView data) noexcept;
+	[[nodiscard]] Solace::Result<void, Solace::Error> write(NodeID id) noexcept;
+	[[nodiscard]] Solace::Result<void, Solace::Error> write(NodeInfo node) noexcept;
+	[[nodiscard]] Solace::Result<void, Solace::Error> write(Address const& addr) noexcept;
+	[[nodiscard]] Solace::Result<void, Solace::Error> write(Error error) noexcept;
+
 private:
-
 	Solace::ByteWriter& _dest;
-
 };
 
-Encoder& operator<< (Encoder& encoder, Solace::uint8 value);
-Encoder& operator<< (Encoder& encoder, Solace::uint16 value);
-Encoder& operator<< (Encoder& encoder, Solace::uint32 value);
-Encoder& operator<< (Encoder& encoder, Solace::uint64 value);
-Encoder& operator<< (Encoder& encoder, Solace::StringView str);
-Encoder& operator<< (Encoder& encoder, Solace::MemoryView str);
-
-Encoder& operator<< (Encoder& encoder, NodeID id);
-Encoder& operator<< (Encoder& encoder, Address const& addr);
-Encoder& operator<< (Encoder& encoder, NodeInfo const& node);
-
-
-}  // namespace tribe
+}  // End of namespace tribe
 #endif  // TRIBE_PROTOCOL_ENCODER_HPP

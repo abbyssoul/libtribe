@@ -14,296 +14,236 @@
 *  limitations under the License.
 */
 /*******************************************************************************
- * libTribe Unit Test Suit
- *	@file test/test_model.cpp
- *	@brief		Test suit for tribe::model
+ * libtribe Unit Test Suite
+ *	@file		test/test_model.cpp
+ *	@brief		Test suite for tribe::TribeModel
  ******************************************************************************/
-#include "tribe/model.hpp"    // Class being tested.
+#include "tribe/tribeModel.hpp"  // Class being tested.
 
-#include "tribe/ostream.hpp"  // ostream << Address
+#include "tribe/ostream.hpp"
+
 #include <gtest/gtest.h>
+
+#include <type_traits>
 
 
 using namespace tribe;
 
+static_assert(!std::is_copy_constructible_v<TribeModel>, "TribeModel must be move-only");
+static_assert(!std::is_copy_assignable_v<TribeModel>, "TribeModel must be move-only");
+static_assert(std::is_nothrow_move_constructible_v<TribeModel>, "TribeModel must be nothrow movable");
+static_assert(std::is_nothrow_move_assignable_v<TribeModel>, "TribeModel must be nothrow movable");
 
-TEST(Model, initialModel) {
-	auto model = PeersModel{};
 
-	ASSERT_TRUE(model.seeds.empty());
-	ASSERT_TRUE(model.members.empty());
+TEST(TestTribeModel, initialModel) {
+	auto model = makeTribeModel(NodeInfo{{10}, 0}).unwrap();
+
+	ASSERT_TRUE(model.seeds().empty());
+	ASSERT_TRUE(model.members().empty());
 }
 
 
-TEST(Model, addSeed) {
-	auto model = update(PeersModel{}, AddSeed{anyAddress(0), 1});
-	ASSERT_EQ(1, model.seeds.size());
-	ASSERT_TRUE(model.members.empty());
+TEST(TestTribeModel, addAndForgetSeed) {
+	auto const address = tryParseAddress("10.1.2.3:7654").unwrap();
+	auto       model   = makeTribeModel(NodeInfo{{10}, 0}).unwrap();
+
+	ASSERT_TRUE(update(model, AddSeed{address, SeedToken{}}).isOk());
+	ASSERT_EQ(1U, model.seeds().size());
+	ASSERT_TRUE(model.members().empty());
+
+	// Forgetting a non-existent seed leaves existing seeds intact.
+	ASSERT_TRUE(update(model, ForgetSeed{anyAddress(0)}).isOk());
+	ASSERT_EQ(1U, model.seeds().size());
+
+	ASSERT_TRUE(update(model, ForgetSeed{address}).isOk());
+	ASSERT_EQ(0U, model.seeds().size());
 }
 
 
-TEST(Model, ForgetSeed) {
-	auto maybeTestAddress = tryParseAddress("10.1.2.3:7654");
-	ASSERT_TRUE(maybeTestAddress.isOk());
-	auto const address = *maybeTestAddress;
+TEST(TestTribeModel, seedCapacityEvictsRejectedSeed) {
+	MembershipSettings settings{};
+	settings.maxSeeds = 1;
+	auto model        = makeTribeModel(NodeInfo{{10}, 0}, settings).unwrap();
 
-	auto initialModel = update(PeersModel{}, AddSeed{address, 1});
-	ASSERT_EQ(1, initialModel.seeds.size());
+	auto const seedA = tryParseAddress("10.1.2.3:7654").unwrap();
+	auto const seedB = tryParseAddress("10.1.2.4:7654").unwrap();
 
-	auto model = update(initialModel, ForgetSeed{address});
-	ASSERT_EQ(0, model.seeds.size());
+	ASSERT_TRUE(update(model, AddSeed{seedA, SeedToken{}}).isOk());
+	// Full of active seeds: adding seedB returns CapacityExceeded.
+	EXPECT_TRUE(update(model, AddSeed{seedB, SeedToken{}}).isError());
+
+	// Mark seedA rejected: adding seedB now evicts seedA cleanly.
+	ASSERT_TRUE(update(model, MarkSeedRejected{seedA}).isOk());
+	ASSERT_TRUE(update(model, AddSeed{seedB, SeedToken{}}).isOk());
+	EXPECT_EQ(1U, model.seeds().size());
+	EXPECT_TRUE(model.findSeed(seedA).isNone());
+	EXPECT_TRUE(model.findSeed(seedB).isSome());
 }
 
 
-TEST(Model, ForgetSeed_nonExistent) {
-	auto maybeTestAddress = tryParseAddress("10.1.2.3:7654");
-	ASSERT_TRUE(maybeTestAddress.isOk());
-	auto const address = *maybeTestAddress;
+TEST(TestTribeModel, addPeerAndGenerationRules) {
+	auto const address = tryParseAddress("10.1.2.3:7654").unwrap();
+	auto       model   = makeTribeModel(NodeInfo{{32}, 0}).unwrap();
 
-	auto initialModel = update(PeersModel{}, AddSeed{address, 1});
-	ASSERT_EQ(1, initialModel.seeds.size());
+	// Never add self.
+	ASSERT_TRUE(update(model, AddPeer{anyAddress(4324), {{32}, 3}}).isOk());
+	ASSERT_EQ(0U, model.members().size());
 
-	auto model = update(initialModel, ForgetSeed{anyAddress(0)});
-	ASSERT_EQ(1, model.seeds.size());
+	// Add peer at generation 8.
+	NodeInfo const nodeInfo{{13}, 8};
+	ASSERT_TRUE(update(model, AddPeer{address, nodeInfo}).isOk());
+	ASSERT_EQ(1U, model.members().size());
+
+	// Older generation does not overwrite existing record.
+	ASSERT_TRUE(update(model, AddPeer{anyAddress(213), prevGeneration(nodeInfo)}).isOk());
+	ASSERT_EQ(1U, model.members().size());
+	auto const peerOld = model.findMember(nodeInfo.id);
+	ASSERT_TRUE(peerOld.isSome());
+	EXPECT_EQ(nodeInfo.gen, (*peerOld).generation);
+	EXPECT_EQ(address, (*peerOld).address);
+
+	// Newer generation updates address and generation.
+	auto const address2 = tryParseAddress("10.1.2.9:9999").unwrap();
+	ASSERT_TRUE(update(model, AddPeer{address2, nextGeneration(nodeInfo)}).isOk());
+	ASSERT_EQ(1U, model.members().size());
+	auto const peerNew = model.findMember(nodeInfo.id);
+	ASSERT_TRUE(peerNew.isSome());
+	EXPECT_EQ(nodeInfo.gen + 1, (*peerNew).generation);
+	EXPECT_EQ(address2, (*peerNew).address);
 }
 
 
+TEST(TestTribeModel, addPeerAtCapacity) {
+	MembershipSettings settings{};
+	settings.maxPeers = 1;
+	auto model        = makeTribeModel(NodeInfo{{100}, 0}, settings).unwrap();
 
-TEST(Model, AddPeer) {
-	auto model = update(PeersModel{}, AddPeer{anyAddress(0), {{1}, 0}, 1});
-	ASSERT_EQ(1, model.members.size());
+	ASSERT_TRUE(update(model, AddPeer{anyAddress(1), {{1}, 0}}).isOk());
+	auto const res = update(model, AddPeer{anyAddress(4324), {{23}, 1}});
+	EXPECT_TRUE(res.isError());
+	EXPECT_EQ(static_cast<int>(TribeError::CapacityExceeded), res.getError().value());
+
+	ASSERT_EQ(1U, model.members().size());
+	ASSERT_TRUE(model.findMember({1}).isSome());
 }
 
 
-TEST(Model, AddPeer_twice) {
-	auto initialModel = update(PeersModel{}, AddPeer{anyAddress(0), {{1}, 0}, 1});
+TEST(TestTribeModel, forgetPeer) {
+	auto const address = tryParseAddress("10.1.2.3:7654").unwrap();
+	auto       model   = makeTribeModel(NodeInfo{{100}, 0}).unwrap();
 
-	auto maybeTestAddress = tryParseAddress("10.1.2.3:7654");
-	ASSERT_TRUE(maybeTestAddress.isOk());
-	auto const address = *maybeTestAddress;
+	ASSERT_TRUE(update(model, AddPeer{address, {{1}, 0}}).isOk());
+	ASSERT_TRUE(update(model, ForgetPeer{{32}}).isOk());
+	ASSERT_EQ(1U, model.members().size());
 
-	// Make sure that adding peer with the same id does not override existing records
-	auto model = update(initialModel, AddPeer{address, {{1}, 1}, 1});
-	ASSERT_EQ(1, model.members.size());
-
-	auto it = model.members.find({1});
-	ASSERT_NE(it, model.members.end());
-	ASSERT_NE(it->second.address, address);
+	ASSERT_TRUE(update(model, ForgetPeer{{1}}).isOk());
+	ASSERT_EQ(0U, model.members().size());
 }
 
 
-TEST(Model, ForgetPeer) {
-	auto maybeTestAddress = tryParseAddress("10.1.2.3:7654");
-	ASSERT_TRUE(maybeTestAddress.isOk());
-	auto const address = *maybeTestAddress;
+TEST(TestTribeModel, updatePeerAddressAndGeneration) {
+	auto const address1 = tryParseAddress("10.1.2.3:7654").unwrap();
+	auto const address2 = tryParseAddress("1.12.23.53:987").unwrap();
+	auto       model    = makeTribeModel(NodeInfo{{100}, 0}).unwrap();
 
-	auto model = update(PeersModel{}, AddPeer{address, {{1}, 0}, 1});
-	ASSERT_EQ(1, model.members.size());
+	ASSERT_TRUE(update(model, AddPeer{anyAddress(321), {{1}, 0}}).isOk());
 
-	auto model2 = update(model, ForgetPeer{1});
-	ASSERT_EQ(0, model2.members.size());
-}
+	ASSERT_TRUE(update(model, UpdatePeerAddress{{{1}, 3}, address1}).isOk());
+	EXPECT_EQ(address1, (*model.findMember({1})).address);
 
-TEST(Model, ForgetPeer_nonExistent) {
-	auto maybeTestAddress = tryParseAddress("10.1.2.3:7654");
-	ASSERT_TRUE(maybeTestAddress.isOk());
-	auto const address = *maybeTestAddress;
+	// Older generation is ignored.
+	ASSERT_TRUE(update(model, UpdatePeerAddress{{{1}, 1}, address2}).isOk());
+	EXPECT_EQ(address1, (*model.findMember({1})).address);
 
-	auto model = update(PeersModel{}, AddPeer{address, {{1}, 0}, 1});
-	ASSERT_EQ(1, model.members.size());
+	// Non-existent peer is ignored.
+	ASSERT_TRUE(update(model, UpdatePeerAddress{{{7127}, 0}, address2}).isOk());
+	EXPECT_EQ(1U, model.members().size());
 
-	auto model2 = update(model, ForgetPeer{32});
-	ASSERT_EQ(1, model2.members.size());
-}
+	// Generation update accepts >= and ignores <.
+	ASSERT_TRUE(update(model, UpdatePeerGeneration{{1}, 8, 5}).isOk());
+	EXPECT_EQ(8U, (*model.findMember({1})).generation);
 
-
-TEST(Model, UpdatePeerAddress) {
-	auto maybeTestAddress = tryParseAddress("10.1.2.3:7654");
-	ASSERT_TRUE(maybeTestAddress.isOk());
-	auto const address = *maybeTestAddress;
-
-	auto initialModel = update(PeersModel{}, AddPeer{anyAddress(321), {{1}, 0}, 1});
-	ASSERT_EQ(1, initialModel.members.size());
-	auto initialIt = initialModel.members.find({1});
-	ASSERT_NE(initialIt, initialModel.members.end());
-	ASSERT_NE(initialIt->second.address, address);
-
-	auto model = update(initialModel, UpdatePeerAddress{{{1}, 3}, address});
-	ASSERT_EQ(1, model.members.size());
-	{
-		auto it = model.members.find({1});
-		ASSERT_NE(it, model.members.end());
-		ASSERT_EQ(it->second.address, address);
-	}
-
-	{
-		auto maybeTestAddress2 = tryParseAddress("1.12.23.53:987");
-		ASSERT_TRUE(maybeTestAddress2.isOk());
-		auto const address2 = *maybeTestAddress2;
-
-		auto model2 = update(model, UpdatePeerAddress{{{1}, 1}, address2});
-		ASSERT_EQ(1, model2.members.size());
-		auto it = model2.members.find({1});
-		ASSERT_NE(it, model2.members.end());
-		ASSERT_NE(it->second.address, address2);
-		ASSERT_EQ(it->second.address, address);
-	}
+	ASSERT_TRUE(update(model, UpdatePeerGeneration{{1}, 4, 1}).isOk());
+	EXPECT_EQ(8U, (*model.findMember({1})).generation);
 }
 
 
-TEST(Model, UpdatePeerAddress_nonExistent) {
-	auto maybeTestAddress = tryParseAddress("10.1.2.3:7654");
-	ASSERT_TRUE(maybeTestAddress.isOk());
-	auto const address = *maybeTestAddress;
+TEST(TestTribeModel, pronouncePeerDead) {
+	auto model = makeTribeModel(NodeInfo{{100}, 0}).unwrap();
+	ASSERT_TRUE(update(model, AddPeer{anyAddress(321), {{1}, 0}}).isOk());
+	EXPECT_EQ(Peer::State::Alive, (*model.findMember({1})).liveness.state);
 
-	auto model = update(PeersModel{}, AddPeer{anyAddress(321), {{1}, 0}, 1});
-	ASSERT_EQ(1, model.members.size());
-	ASSERT_EQ(std::find_if(model.members.begin(), model.members.end(),
-						   [&address](std::pair<NodeID, Peer> const& p){ return p.second.address == address; }),
-			model.members.end());
+	ASSERT_TRUE(update(model, PronouncePeerDead{{{32}, 1}}).isOk());
+	EXPECT_EQ(Peer::State::Alive, (*model.findMember({1})).liveness.state);
 
-	auto model2 = update(model, UpdatePeerAddress{{{7127}, 0}, address});
-	ASSERT_EQ(1, model2.members.size());
-	ASSERT_EQ(std::find_if(model2.members.begin(), model2.members.end(),
-						   [&address](std::pair<NodeID, Peer> const& p){ return p.second.address == address; }),
-			model2.members.end());
-}
-
-TEST(Model, UpdatePeerGeneration) {
-	auto model = update(PeersModel{}, AddPeer{anyAddress(321), {{1}, 0}, 1});
-	ASSERT_EQ(1, model.members.size());
-
-	auto it = model.members.find({1});
-	ASSERT_NE(it, model.members.end());
-	ASSERT_EQ(it->second.generation, 0);
-
-
-	auto model2 = update(model, UpdatePeerGeneration{{1}, 8, 1});
-	ASSERT_EQ(1, model2.members.size());
-
-	auto it2 = model2.members.find({1});
-	ASSERT_NE(it2, model2.members.end());
-	ASSERT_EQ(it2->second.generation, 8);
-}
-
-TEST(Model, UpdatePeerGeneration_lower) {
-	auto model = update(PeersModel{}, AddPeer{anyAddress(321), {{1}, 12}, 1});
-	auto model2 = update(model, UpdatePeerGeneration{{1}, 8, 1});
-	ASSERT_EQ(1, model2.members.size());
-
-	auto it = model2.members.find({1});
-	ASSERT_NE(it, model2.members.end());
-	ASSERT_NE(it->second.generation, 8);
-	ASSERT_EQ(it->second.generation, 12);
+	ASSERT_TRUE(update(model, PronouncePeerDead{{{1}, 1}}).isOk());
+	EXPECT_EQ(Peer::State::Dead, (*model.findMember({1})).liveness.state);
 }
 
 
-TEST(Model, UpdatePeerGeneration_nonExistent) {
-	auto model = update(PeersModel{}, AddPeer{anyAddress(321), {{1}, 0}, 1});
-	auto model2 = update(model, UpdatePeerGeneration{{72}, 4, 1});
-	ASSERT_EQ(1, model2.members.size());
+TEST(TestTribeModel, decayPeerInfoAndExpiry) {
+	auto model = makeTribeModel(NodeInfo{{100}, 0}).unwrap();
+	ASSERT_TRUE(update(model, AddSeed{anyAddress(888), SeedToken{}}).isOk());
+	ASSERT_TRUE(update(model, AddPeer{anyAddress(321), {{1}, 0}}).isOk());
+	ASSERT_TRUE(update(model, AddPeer{anyAddress(12), {{2}, 0}}).isOk());
+	ASSERT_TRUE(update(model, AddPeer{anyAddress(13), {{3}, 0}}).isOk());
+	ASSERT_TRUE(update(model, PronouncePeerDead{{{3}, 3}}).isOk());
 
-	ASSERT_EQ(model2.members.find({72}), model2.members.end());
+	(*model.findMember({3})).liveness.ttl = 0;
+	(*model.findSeed(anyAddress(888))).ttl = 1;
 
-	auto it = model2.members.find({1});
-	ASSERT_NE(it, model2.members.end());
-	ASSERT_EQ(it->second.generation, 0);
+	auto const decayRate = 1.0f - (Peer::MaybeNotAlive * 0.9f / Peer::CertainlyAlive);
+	ASSERT_TRUE(update(model, DecayPeerInfo{1, 1000, decayRate}).isOk());
+
+	EXPECT_EQ(2U, model.members().size());
+	EXPECT_EQ(0U, model.seeds().size());
+
+	auto const peer1 = model.findMember({1});
+	ASSERT_TRUE(peer1.isSome());
+	EXPECT_EQ(model.params().ttl - 1, (*peer1).liveness.ttl);
+	EXPECT_EQ(Peer::State::Suspected, (*peer1).liveness.state);
 }
 
 
+TEST(TestTribeModel, decayPeerInfoDoesNotUnderflow) {
+	MembershipSettings settings{};
+	settings.ttl = 3;
+	auto model   = makeTribeModel(NodeInfo{{100}, 0}, settings).unwrap();
 
-TEST(Model, PronouncePeerDead) {
-	auto initialModel = update(PeersModel{}, AddPeer{anyAddress(321), {{1}, 0}, 1});
+	ASSERT_TRUE(update(model, AddSeed{anyAddress(888), SeedToken{}}).isOk());
+	ASSERT_TRUE(update(model, AddPeer{anyAddress(321), {{1}, 0}}).isOk());
 
-	{  // Check initial state of the peer
-		auto it = initialModel.members.find({1});
-		ASSERT_NE(it, initialModel.members.end());
-		ASSERT_EQ(it->second.liveness.state, Peer::State::Alive);
-	}
+	auto const decayRate = 1.0f - (Peer::MaybeNotAlive * 0.9f / Peer::CertainlyAlive);
+	ASSERT_TRUE(update(model, DecayPeerInfo{15, 1000, decayRate}).isOk());
 
+	ASSERT_EQ(1U, model.members().size());
+	ASSERT_EQ(0U, model.seeds().size());
 
-	auto model = update(initialModel, PronouncePeerDead{{{1}, 1}});
-	ASSERT_EQ(1, model.members.size());
-
-	{
-		auto it = model.members.find({1});
-		ASSERT_NE(it, model.members.end());
-		ASSERT_EQ(it->second.liveness.state, Peer::State::Dead);
-	}
-}
-
-TEST(Model, PronouncePeerDead_nonExistent) {
-	auto initialModel = update(PeersModel{}, AddPeer{anyAddress(321), {{1}, 0}, 1});
-	auto model = update(initialModel, PronouncePeerDead{{{32}, 1}});
-	ASSERT_EQ(1, model.members.size());
-	ASSERT_EQ(model.members.find({32}), model.members.end());
-
-	{
-		auto it = model.members.find({1});
-		ASSERT_NE(it, model.members.end());
-		ASSERT_EQ(it->second.liveness.state, Peer::State::Alive);
-	}
+	auto const peer1 = model.findMember({1});
+	ASSERT_TRUE(peer1.isSome());
+	EXPECT_EQ(0U, (*peer1).liveness.ttl);
+	EXPECT_EQ(Peer::State::Suspected, (*peer1).liveness.state);
 }
 
 
-TEST(Model, DecayPeerInfo) {
-	auto initialModel = update(PeersModel{}, AddSeed{anyAddress(888), 1});
+TEST(TestTribeModel, findRedirectAddressPrefersHealthyLeastLoadedPeer) {
+	auto model = makeTribeModel(NodeInfo{{100}, 0}).unwrap();
+	ASSERT_TRUE(model.findRedirectAddress().isNone());
 
-	initialModel = update(initialModel, AddPeer{anyAddress(321), {{1}, 0}, 2});
-	initialModel = update(initialModel, AddPeer{anyAddress(12), {{2}, 0}, 3});
-	initialModel = update(initialModel, AddPeer{anyAddress(13), {{3}, 0}, 0});
-	initialModel = update(initialModel, PronouncePeerDead{{{3}, 3}});
-	ASSERT_EQ(3, initialModel.members.size());
+	auto const addr1 = tryParseAddress("10.1.2.3:7654").unwrap();
+	auto const addr2 = tryParseAddress("10.1.2.4:7654").unwrap();
+	ASSERT_TRUE(update(model, AddPeer{addr1, {{1}, 0}}).isOk());
+	EXPECT_EQ(addr1, model.findRedirectAddress());
 
-	// Decay info such that all alive nodes transition to suspected in one go.
-	auto model = update(initialModel, DecayPeerInfo{1, 1000, (1 - Peer::kMaybeNotAlive*0.9f/Peer::kCertainlyAlive)});
-	ASSERT_EQ(2, model.members.size());
-	ASSERT_EQ(0, model.seeds.size());
+	// Expired peer must not be selected for redirect.
+	(*model.findMember({1})).liveness.ttl = 0;
+	EXPECT_TRUE(model.findRedirectAddress().isNone());
 
-	{
-		auto it = model.members.find({1});
-		ASSERT_NE(it, model.members.end());
-		ASSERT_EQ(it->second.liveness.ttl, 1);
-		ASSERT_EQ(it->second.liveness.state, Peer::State::Suspected);
-	}
-}
+	// Restore peer 1 with higher peerCount and add peer 2 with lower peerCount.
+	(*model.findMember({1})).liveness.ttl = 5;
+	(*model.findMember({1})).peerCount    = 40;
+	ASSERT_TRUE(update(model, AddPeer{addr2, {{2}, 0}}).isOk());
+	(*model.findMember({2})).peerCount = 5;
 
-TEST(Model, DecayPeerInfo_dontUndeflow) {
-	auto initialModel = update(PeersModel{}, AddSeed{anyAddress(888), 2});
-	initialModel = update(initialModel, AddPeer{anyAddress(321), {{1}, 0}, 3});
-
-	// Decay info such that all alive nodes transition to suspected in one go.
-	auto model = update(initialModel, DecayPeerInfo{15, 1000, (1 - Peer::kMaybeNotAlive*0.9f/Peer::kCertainlyAlive)});
-	ASSERT_EQ(1, model.members.size());
-	ASSERT_EQ(0, model.seeds.size());
-
-	{
-		auto it = model.members.find({1});
-		ASSERT_NE(it, model.members.end());
-		ASSERT_EQ(it->second.liveness.ttl, 0);
-		ASSERT_EQ(it->second.liveness.state, Peer::State::Suspected);
-	}
-}
-
-
-TEST(Model, noPeerNoRedirect) {
-	ASSERT_TRUE(PeersModel{}.findRedirectAddress().isNone());
-}
-
-TEST(Model, dontRedirectToExpiredPeers) {
-	auto maybeTestAddress = tryParseAddress("10.1.2.3:7654");
-	ASSERT_TRUE(maybeTestAddress.isOk());
-	auto const address = *maybeTestAddress;
-
-	ASSERT_TRUE(update(PeersModel{}, AddPeer{address, {{1}, 0}, 0}).findRedirectAddress().isNone());
-}
-
-
-TEST(Model, findRedirectAddress) {
-	auto maybeTestAddress = tryParseAddress("10.1.2.3:7654");
-	ASSERT_TRUE(maybeTestAddress.isOk());
-	auto const address = *maybeTestAddress;
-
-	ASSERT_TRUE(update(PeersModel{}, AddPeer{address, {{1}, 0}, 0}).findRedirectAddress().isNone());
-	ASSERT_EQ(update(PeersModel{}, AddPeer{address, {{1}, 0}, 2}).findRedirectAddress(), address);
+	EXPECT_EQ(addr2, model.findRedirectAddress());
 }

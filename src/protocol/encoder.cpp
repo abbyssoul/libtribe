@@ -13,94 +13,154 @@
 *  See the License for the specific language governing permissions and
 *  limitations under the License.
 */
+/*******************************************************************************
+ * libtribe: Wire Encoder
+ *	@file		src/protocol/encoder.cpp
+ *	@brief		Safe fallible binary serialization helpers
+ ******************************************************************************/
 #include "encoder.hpp"
 
-#include <netinet/in.h>
-#include <arpa/inet.h>
+#include "tribe/errorDomain.hpp"
+
+#include <solace/utils.hpp>
+
+#include <limits>
+
 
 using namespace Solace;
 
+
 namespace tribe {
 
-Encoder& operator<< (Encoder& encoder, Solace::uint8 value) {
-	encoder.writer().writeLE(value);
-	return encoder;
-}
+Result<void, Error>
+Encoder::write(uint8 value) noexcept {
+	if (auto res = _dest.writeLE(value); !res) {
+		return makeError(TribeError::BufferOverflow, "Encoder::write(uint8)");
+	}
 
-Encoder& operator<< (Encoder& encoder, Solace::uint16 value) {
-	encoder.writer().writeLE(value);
-	return encoder;
-}
-
-Encoder& operator<< (Encoder& encoder, Solace::uint32 value)  {
-	encoder.writer().writeLE(value);
-	return encoder;
-}
-
-Encoder& operator<< (Encoder& encoder, Solace::uint64 value)  {
-	encoder.writer().writeLE(value);
-	return encoder;
-}
-
-Encoder& operator<< (Encoder& encoder, Solace::StringView data) {
-	encoder << data.size();
-	encoder.writer().write(data.view());
-
-	return encoder;
-}
-
-Encoder& operator<< (Encoder& encoder, Solace::MemoryView data) {
-	encoder << data.size();
-	encoder.writer().write(data);
-
-	return encoder;
-}
-
-Encoder&
-operator<< (Encoder& out, NodeID id) {
-	return out << id.value;
+	return Ok();
 }
 
 
-void writeAddress(ByteWriter& writer, sockaddr_in const& addr) {
-	writer.write(addr.sin_port);
-	writer.write(addr.sin_addr.s_addr);
+Result<void, Error>
+Encoder::write(uint16 value) noexcept {
+	if (auto res = _dest.writeLE(value); !res) {
+		return makeError(TribeError::BufferOverflow, "Encoder::write(uint16)");
+	}
+
+	return Ok();
 }
 
 
-void writeAddress(ByteWriter& writer, sockaddr_in6 const& addr) {
-	writer.write(addr.sin6_port);
-	auto view = wrapMemory(addr.sin6_addr.__in6_u.__u6_addr8);
-	writer.write(view);
+Result<void, Error>
+Encoder::write(uint32 value) noexcept {
+	if (auto res = _dest.writeLE(value); !res) {
+		return makeError(TribeError::BufferOverflow, "Encoder::write(uint32)");
+	}
+
+	return Ok();
 }
 
 
-Encoder&
-operator<< (Encoder& out, Address const& address) {
-	auto& writer = out.writer();
-	out << address.addr.ss_family;
+Result<void, Error>
+Encoder::write(uint64 value) noexcept {
+	if (auto res = _dest.writeLE(value); !res) {
+		return makeError(TribeError::BufferOverflow, "Encoder::write(uint64)");
+	}
 
-	switch (address.addr.ss_family) {
-	case AF_INET: {
-		writeAddress(writer, *reinterpret_cast<sockaddr_in const*>(&address.addr));
-	} break;
-	case AF_INET6: {
-		writeAddress(writer, *reinterpret_cast<sockaddr_in6 const*>(&address.addr));
-	} break;
-	default:
-		// TODO(abbyssoul): Error handling required
+	return Ok();
+}
+
+
+Result<void, Error>
+Encoder::write(StringView data) noexcept {
+	auto const len = narrow_cast<Gossip::size_type>(data.size());
+	if (auto res = write(len); !res) {
+		return res;
+	}
+
+	if (!data.empty()) {
+		if (auto res = _dest.write(data.view()); !res) {
+			return makeError(TribeError::BufferOverflow, "Encoder::write(StringView)");
+		}
+	}
+
+	return Ok();
+}
+
+
+Result<void, Error>
+Encoder::write(MemoryView data) noexcept {
+	if (data.size() > std::numeric_limits<Gossip::size_type>::max()) {
+		return makeError(TribeError::BufferOverflow, "Encoder::write(MemoryView)");
+	}
+
+	auto const len = narrow_cast<Gossip::size_type>(data.size());
+	if (auto res = write(len); !res) {
+		return res;
+	}
+
+	if (!data.empty()) {
+		if (auto res = _dest.write(data); !res) {
+			return makeError(TribeError::BufferOverflow, "Encoder::write(MemoryView)");
+		}
+	}
+
+	return Ok();
+}
+
+
+Result<void, Error>
+Encoder::write(NodeID id) noexcept {
+	return write(id.value);
+}
+
+
+Result<void, Error>
+Encoder::write(NodeInfo node) noexcept {
+	if (auto res = write(node.id); !res) {
+		return res;
+	}
+
+	return write(node.gen);
+}
+
+
+Result<void, Error>
+Encoder::write(Address const& address) noexcept {
+	switch (address.family) {
+	case AddressFamily::IPv4:
+	case AddressFamily::IPv6: {
+		if (auto res = write(static_cast<uint8>(address.family)); !res) {
+			return res;
+		}
+		if (auto res = write(address.port); !res) {
+			return res;
+		}
+		if (auto res = _dest.write(address.addressBytes()); !res) {
+			return makeError(TribeError::BufferOverflow, "Encoder::write(Address)");
+		}
+
+		return Ok();
+	}
+	case AddressFamily::Unspecified:
 		break;
 	}
 
-	return out;
+	return makeError(TribeError::InvalidAddress, "Encoder::write(Address)");
 }
 
 
-Encoder&
-operator<< (Encoder& out, NodeInfo const& node) {
-	return out << node.id
-			   << node.gen;
+Result<void, Error>
+Encoder::write(Error error) noexcept {
+	if (auto res = write(static_cast<uint64>(error.domain())); !res) {
+		return res;
+	}
+	if (auto res = write(static_cast<uint64>(static_cast<int64>(error.value()))); !res) {
+		return res;
+	}
+
+	return write(error.tag());
 }
 
-
-}  // namespace tribe
+}  // End of namespace tribe

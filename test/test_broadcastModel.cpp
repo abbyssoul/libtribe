@@ -14,64 +14,98 @@
 *  limitations under the License.
 */
 /*******************************************************************************
- * libTribe Unit Test Suit
- *	@file test/test_broadcastModel.cpp
- *	@brief		Test suit for tribe::broadcastModel
+ * libtribe Unit Test Suite
+ *	@file		test/test_broadcastModel.cpp
+ *	@brief		Test suite for tribe::BroadcastModel
  ******************************************************************************/
 #include "tribe/broadcastModel.hpp"  // Class being tested.
 
 #include <gtest/gtest.h>
 
+#include <type_traits>
+
 
 using namespace tribe;
 
+static_assert(!std::is_copy_constructible_v<BroadcastModel>, "BroadcastModel must be move-only");
+static_assert(!std::is_copy_assignable_v<BroadcastModel>, "BroadcastModel must be move-only");
+static_assert(std::is_nothrow_move_constructible_v<BroadcastModel>, "BroadcastModel must be nothrow movable");
+static_assert(std::is_nothrow_move_assignable_v<BroadcastModel>, "BroadcastModel must be nothrow movable");
 
-TEST(BroadcastModel, test_initialModel) {
-	auto model = BroadcastModel{};
 
-	ASSERT_TRUE(model.groups.empty());
+TEST(TestBroadcastModel, initialModel) {
+	auto maybeModel = makeBroadcastModel();
+	ASSERT_TRUE(maybeModel.isOk());
+	auto const model = maybeModel.moveResult();
+
+	ASSERT_TRUE(model.groups().empty());
 }
 
 
-TEST(BroadcastModel, test_join_group) {
-	auto const group1Address = anyAddress(0);
-	auto model = update(BroadcastModel{}, JoinBroadcastGroup{group1Address});
-	ASSERT_EQ(1, model.groups.size());
-	ASSERT_NE(model.groups.find(group1Address), model.groups.end());
+TEST(TestBroadcastModel, joinGroup) {
+	auto model = makeBroadcastModel(2).unwrap();
 
-	auto const group2Address = anyAddress(1);
-	auto model2 = update(model, JoinBroadcastGroup{group2Address});
-	ASSERT_EQ(2, model2.groups.size());
-	ASSERT_NE(model2.groups.find(group2Address), model2.groups.end());
-}
+	auto const group1Address = anyAddress(1000);
+	ASSERT_TRUE(update(model, JoinBroadcastGroup{group1Address}).isOk());
+	ASSERT_EQ(1U, model.groups().size());
+	ASSERT_TRUE(model.findGroup(group1Address).isSome());
 
-TEST(BroadcastModel, test_LeaveBroadcastGroup) {
-	auto maybeTestAddress = tryParseAddress("10.1.2.3:7654");
-	ASSERT_TRUE(maybeTestAddress.isOk());
-	auto const groupAddress = *maybeTestAddress;
+	auto const group2Address = anyAddress(1001);
+	ASSERT_TRUE(update(model, JoinBroadcastGroup{group2Address}).isOk());
+	ASSERT_EQ(2U, model.groups().size());
+	ASSERT_TRUE(model.findGroup(group2Address).isSome());
 
-	auto model = update(BroadcastModel{}, JoinBroadcastGroup{groupAddress});
-	ASSERT_EQ(1, model.groups.size());
-	ASSERT_NE(model.groups.find(groupAddress), model.groups.end());
-
-	auto model2 = update(model, LeaveBroadcastGroup{groupAddress});
-	ASSERT_EQ(0, model2.groups.size());
-	ASSERT_EQ(model2.groups.find(groupAddress), model2.groups.end());
+	// At capacity: third group is rejected without growing storage.
+	auto const overflow = update(model, JoinBroadcastGroup{anyAddress(1002)});
+	EXPECT_TRUE(overflow.isError());
+	EXPECT_EQ(static_cast<int>(TribeError::CapacityExceeded), overflow.getError().value());
+	EXPECT_EQ(2U, model.groups().size());
 }
 
 
-TEST(BroadcastModel, test_LeaveBroadcastGroup_nonExistent) {
-	auto maybeTestAddress = tryParseAddress("10.1.2.3:7654");
-	ASSERT_TRUE(maybeTestAddress.isOk());
-	auto const groupAddress = *maybeTestAddress;
+TEST(TestBroadcastModel, leaveBroadcastGroup) {
+	auto const groupAddress = tryParseAddress("10.1.2.3:7654").unwrap();
+	auto       model        = makeBroadcastModel().unwrap();
 
-	auto model = update(BroadcastModel{}, JoinBroadcastGroup{groupAddress});
-	ASSERT_EQ(1, model.groups.size());
-	ASSERT_NE(model.groups.find(groupAddress), model.groups.end());
+	ASSERT_TRUE(update(model, JoinBroadcastGroup{groupAddress}).isOk());
+	ASSERT_EQ(1U, model.groups().size());
+	ASSERT_TRUE(model.findGroup(groupAddress).isSome());
+
+	ASSERT_TRUE(update(model, LeaveBroadcastGroup{groupAddress}).isOk());
+	ASSERT_EQ(0U, model.groups().size());
+	ASSERT_TRUE(model.findGroup(groupAddress).isNone());
+}
+
+
+TEST(TestBroadcastModel, leaveBroadcastGroupNonExistent) {
+	auto const groupAddress = tryParseAddress("10.1.2.3:7654").unwrap();
+	auto       model        = makeBroadcastModel().unwrap();
+
+	ASSERT_TRUE(update(model, JoinBroadcastGroup{groupAddress}).isOk());
+	ASSERT_EQ(1U, model.groups().size());
 
 	auto const someAddress = anyAddress(0);
-	auto model2 = update(model, LeaveBroadcastGroup{someAddress});
-	ASSERT_EQ(1, model2.groups.size());
-	ASSERT_EQ(model2.groups.find(someAddress), model2.groups.end());
-	ASSERT_NE(model2.groups.find(groupAddress), model2.groups.end());
+	ASSERT_TRUE(update(model, LeaveBroadcastGroup{someAddress}).isOk());
+	ASSERT_EQ(1U, model.groups().size());
+	ASSERT_TRUE(model.findGroup(someAddress).isNone());
+	ASSERT_TRUE(model.findGroup(groupAddress).isSome());
+}
+
+
+TEST(TestBroadcastModel, broadcastAndUpdateRoundsClampAtZero) {
+	auto const groupAddress = tryParseAddress("239.0.0.1:5670").unwrap();
+	auto       model        = makeBroadcastModel().unwrap();
+
+	ASSERT_TRUE(update(model, JoinBroadcastGroup{groupAddress}).isOk());
+	ASSERT_EQ(BroadcastGroup{}, *model.findGroup(groupAddress));
+
+	ASSERT_TRUE(update(model, Broadcast{groupAddress, 2}).isOk());
+	EXPECT_EQ(1, (*model.findGroup(groupAddress)).ttl);
+
+	// Consuming more rounds than remaining clamps to 0 without underflow.
+	ASSERT_TRUE(update(model, Broadcast{groupAddress, 10}).isOk());
+	EXPECT_EQ(0, (*model.findGroup(groupAddress)).ttl);
+
+	ASSERT_TRUE(update(model, UpdateBroadcastRounds{groupAddress, 5}).isOk());
+	EXPECT_EQ(5, (*model.findGroup(groupAddress)).ttl);
 }

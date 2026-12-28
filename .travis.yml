@@ -21,6 +21,7 @@ addons:
    - "python3-pip"
    - gcc-7
    - g++-7
+   - ninja-build
    - cmake
    - doxygen
    - libc6-dbg  # needed by Valgrind
@@ -53,11 +54,11 @@ install:
   - ld --version
   - conan --version
   - conan profile new default --detect
-  - if [ "${TRAVIS_COMPILER}" != "clang" ]; then conan profile update settings.compiler.libcxx=libstdc++11 default; fi
+  - conan profile update settings.compiler.libcxx=libstdc++11 default
   - conan remote add abbyssoul https://api.bintray.com/conan/abbyssoul/public-conan
 
 script:
-  - ./configure --enable-coverage --enable-sanitizer && make clean;
+  - ./configure --enable-debug --enable-coverage --enable-sanitizer && make clean;
   - if [ "${COVERITY_SCAN_BRANCH}" != 1 ]; then make codecheck; fi
   - if [ "${COVERITY_SCAN_BRANCH}" != 1 ]; then make test; fi
   # Disabled valgrind build as std::random_device causes failure on Valgrind-3.11.0 avaliable in travisCI

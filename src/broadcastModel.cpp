@@ -13,67 +13,157 @@
 *  See the License for the specific language governing permissions and
 *  limitations under the License.
 */
+/*******************************************************************************
+ * libtribe: UDP Broadcast Group Model
+ *	@file		src/broadcastModel.cpp
+ *	@brief		Fixed-capacity UDP discovery broadcast group operations
+ ******************************************************************************/
 #include "tribe/broadcastModel.hpp"
 
-#include <functional>
+#include <solace/utils.hpp>
 
 
 using namespace Solace;
-using namespace tribe;
-
-namespace /* anonymous */ {
-
-BroadcastModel addGroup(BroadcastModel model, JoinBroadcastGroup const& group) {
-	model.groups.emplace(group.groupAddress, BroadcastGroup{});
-
-	return model;
-}
 
 
-BroadcastModel dropGroup(BroadcastModel model, LeaveBroadcastGroup const& group) {
-	model.groups.erase(group.groupAddress);
-	return model;
-}
+namespace tribe {
 
-
-BroadcastModel
-broadcast(BroadcastModel model, Broadcast const& action) {
-	auto it = model.groups.find(action.groupAddress);
-	if (it != model.groups.end()) {
-		if (it->second.ttl > 0) {
-			it->second.ttl -= action.rounds;
+Optional<BroadcastGroup>
+BroadcastModel::findGroup(Address const& address) const noexcept {
+	for (auto const& entry : _groups) {
+		if (entry.address == address) {
+			return entry.group;
 		}
 	}
 
-	return model;
+	return none;
 }
 
 
-BroadcastModel
-updateRounds(BroadcastModel model, UpdateBroadcastRounds const& action) {
-	auto it = model.groups.find(action.groupAddress);
-	if (it != model.groups.end()) {
-		it->second.ttl = action.rounds;
+Optional<BroadcastGroup&>
+BroadcastModel::findGroup(Address const& address) noexcept {
+	for (auto& entry : _groups) {
+		if (entry.address == address) {
+			return entry.group;
+		}
 	}
 
-	return model;
+	return none;
 }
 
-}  // anonymous namespace
 
-BroadcastModel
-tribe::update(BroadcastModel const& state, BroadcastAction&& action) {
+Result<void, Error>
+BroadcastModel::joinGroup(Address const& address) noexcept {
+	if (address.empty()) {
+		return makeError(TribeError::InvalidAddress, "BroadcastModel::joinGroup");
+	}
 
-	struct ActionHandler {
-		BroadcastModel const& state;
+	if (findGroup(address).isSome()) {
+		return Ok();
+	}
 
-		BroadcastModel operator() (JoinBroadcastGroup&& action) const { return addGroup(state, std::move(action)); }
-		BroadcastModel operator() (LeaveBroadcastGroup&& action) const { return dropGroup(state, std::move(action)); }
+	if (_groups.full()) {
+		return makeError(TribeError::CapacityExceeded, "BroadcastModel::joinGroup");
+	}
 
-		BroadcastModel operator() (Broadcast&& action) const { return broadcast(state, action); }
-		BroadcastModel operator() (UpdateBroadcastRounds&& action) const { return updateRounds(state, action); }
+	auto res = _groups.emplace_back(BroadcastGroupEntry{address, BroadcastGroup{}});
+	if (!res) {
+		return makeError(TribeError::CapacityExceeded, "BroadcastModel::joinGroup");
+	}
+
+	return Ok();
+}
+
+
+void
+BroadcastModel::leaveGroup(Address const& address) noexcept {
+	auto const count = _groups.size();
+	for (Vector<BroadcastGroupEntry>::size_type i = 0; i < count; ++i) {
+		if (_groups[i].address == address) {
+			auto const lastIndex = count - 1;
+			if (i != lastIndex) {
+				using std::swap;
+				swap(_groups.view()[i], _groups.view()[lastIndex]);
+			}
+			_groups.pop_back();
+
+			return;
+		}
+	}
+}
+
+
+void
+BroadcastModel::consumeRounds(Address const& address, uint32 rounds) noexcept {
+	auto maybeGroup = findGroup(address);
+	if (!maybeGroup) {
+		return;
+	}
+
+	auto& group = *maybeGroup;
+	if (group.ttl <= 0) {
+		group.ttl = 0;
+
+		return;
+	}
+
+	auto const remaining = static_cast<uint32>(group.ttl);
+	group.ttl            = (rounds >= remaining) ? 0 : static_cast<int32>(remaining - rounds);
+}
+
+
+void
+BroadcastModel::setRounds(Address const& address, int32 rounds) noexcept {
+	auto maybeGroup = findGroup(address);
+	if (maybeGroup) {
+		(*maybeGroup).ttl = (rounds > 0) ? rounds : 0;
+	}
+}
+
+
+Result<BroadcastModel, Error>
+makeBroadcastModel(MemoryManager& memManager, uint32 maxGroups) noexcept {
+	auto maybeGroups = makeVector<BroadcastGroupEntry>(memManager, maxGroups);
+	if (!maybeGroups) {
+		return maybeGroups.moveError();
+	}
+
+	return Ok(BroadcastModel{maybeGroups.moveResult()});
+}
+
+
+Result<BroadcastModel, Error>
+makeBroadcastModel(uint32 maxGroups) noexcept {
+	return makeBroadcastModel(getSystemHeapMemoryManager(), maxGroups);
+}
+
+
+Result<void, Error>
+update(BroadcastModel& state, BroadcastAction const& action) noexcept {
+	struct ActionVisitor {
+		BroadcastModel& model;
+
+		Result<void, Error> operator() (JoinBroadcastGroup const& a) const noexcept {
+			return model.joinGroup(a.groupAddress);
+		}
+		Result<void, Error> operator() (LeaveBroadcastGroup const& a) const noexcept {
+			model.leaveGroup(a.groupAddress);
+
+			return Ok();
+		}
+		Result<void, Error> operator() (Broadcast const& a) const noexcept {
+			model.consumeRounds(a.groupAddress, a.rounds);
+
+			return Ok();
+		}
+		Result<void, Error> operator() (UpdateBroadcastRounds const& a) const noexcept {
+			model.setRounds(a.groupAddress, a.rounds);
+
+			return Ok();
+		}
 	};
 
-	return std::visit(ActionHandler{state}, std::move(action));
-
+	return std::visit(ActionVisitor{state}, action);
 }
+
+}  // End of namespace tribe

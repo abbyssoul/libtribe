@@ -13,114 +13,123 @@
 *  See the License for the specific language governing permissions and
 *  limitations under the License.
 */
+/*******************************************************************************
+ * libtribe: Gossip Protocol Messages
+ *	@file		tribe/protocol/gossip.hpp
+ *	@brief		Wire message types and protocol framing constants
+ ******************************************************************************/
 #pragma once
 #ifndef TRIBE_PROTOCOL_GOSSIP_HPP
 #define TRIBE_PROTOCOL_GOSSIP_HPP
 
-#include "../nodeInfo.hpp"
+#include "tribe/errorDomain.hpp"
+#include "tribe/networkAddress.hpp"
+#include "tribe/nodeInfo.hpp"
+#include "tribe/protocol/broadcast.hpp"
 
-#include <solace/stringView.hpp>
-#include <solace/string.hpp>
-#include <solace/byteReader.hpp>
-#include <solace/byteWriter.hpp>
-
-#include <solace/result.hpp>
 #include <solace/error.hpp>
+#include <solace/memoryView.hpp>
+#include <solace/types.hpp>
 
 #include <variant>
 
 
 namespace tribe {
 
-/// Requrest to connect to a recepient and join it's group
+using Error = Solace::Error;
+
+/// Request to connect to a recipient and join its partial view.
 struct ConnectRequest {
-	NodeInfo			nodeInfo;
-	Solace::MemoryView	token;
-	Solace::MemoryView	auth;
+	NodeInfo		   nodeInfo{};
+	Solace::MemoryView token{};
+	Solace::MemoryView auth{};
 };
 
-/// Response acknowleding a node joining the group of the sender
+/// Response acknowledging a node joining the sender's group.
 struct ConnectResponseAck {
-	NodeInfo			self;  	// The peer you have joined
-	// TODO(abbyssoul): Encoded base state a view of the group this peer is sharing with requestor
+	Solace::MemoryView token{};
+	NodeInfo		   self{};  ///< Identity of the peer that accepted the join.
 };
 
-/// Response when peer cannot accept requestor into a group but someone else in the group may
+/// Response when a peer cannot accept the requester directly but redirects it to another peer.
 struct ConnectResponseRedirect {
-	Address				otherNode;
-	Solace::Error		reason;
+	Address altAddress{};
+	Error	reason{ErrorCategory, 0};
 };
 
-/// Response when peer rejects connection request in a polite manner
+/// Response when a peer rejects a join request without redirection.
 struct ConnectResponseRejected {
-	Solace::Error		reason;
+	Error reason{ErrorCategory, 0};
 };
 
-/// "Are you there?"
+/// Voluntary leave notification informing peers that this node is departing the group.
+struct LeaveMessage {
+	NodeInfo		   nodeInfo{};
+	Solace::MemoryView token{};
+};
+
+/// Liveness probe ("Are you there?"), direct when ttl == 0 or relayed when ttl > 0.
 struct PingMessage {
-	NodeID				origin;
-	NodeID				target;
-	Solace::uint8		ttl;
+	NodeID		  originId{};
+	NodeID		  targetId{};
+	Solace::uint8 ttl{0};
 };
 
-/// "Hey! I am alive" Message
+/// Liveness probe acknowledgement ("I am alive").
 struct PongMessage {
-	NodeID				origin;
-	NodeInfo			nodeDetails;
-	Solace::uint8		ttl;
+	NodeID		  originId{};
+	NodeInfo	  targetInfo{};
+	Solace::uint8 ttl{0};
 };
 
-/// Broadcast message to elicit peer intoduction
-struct BroadcastMessage {
-	NodeInfo			node;
-};
-
+/// Variant holding any supported gossip protocol message.
+/// @note Views inside decoded messages borrow from the input ByteReader buffer and must not outlive it.
 using Message = std::variant<ConnectRequest,
-							ConnectResponseAck,
-							ConnectResponseRedirect,
-							ConnectResponseRejected,
-
-							PingMessage, PongMessage,
-							BroadcastMessage>;
-
+							 ConnectResponseAck,
+							 ConnectResponseRedirect,
+							 ConnectResponseRejected,
+							 LeaveMessage,
+							 PingMessage,
+							 PongMessage,
+							 BroadcastMessage>;
 
 /**
- * Netowork Protocol utils
+ * Gossip wire protocol constants and header metadata.
  */
 struct Gossip {
-
-	/// Network protocol uses fixed width uint16 to represent size of data in bytes
+	/// Wire length fields use fixed-width unsigned 16-bit integers.
 	using size_type = Solace::uint16;
 
-	/// Message types
+	/// Default maximum UDP datagram size for a single gossip message in bytes.
+	static constexpr size_type MaxMessageSize = 1024;
+
+	/// Wire message type codes.
 	enum class MessageType : Solace::byte {
-		JoinReq = 63,
-		JoinAck,
-		JoinRedirect,
-		JoinNak,
-
-		PingDirect,
-		PongDirect,
-
-		Broadcast = 250
+		JoinReq      = 63,
+		JoinAck      = 64,
+		JoinRedirect = 65,
+		JoinNak      = 66,
+		Leave        = 67,
+		PingDirect   = 68,
+		PongDirect   = 69,
+		Broadcast    = 250,
 	};
 
-	/// Mandatory fixed size message header
+	/// Mandatory fixed-size message header.
 	struct MessageHeader {
 		MessageType type;
 	};
 
-	/// Get the size of a buffer in bytes required to store message header
-	constexpr static size_type headerSize() noexcept {
+	/// Size in bytes of the wire message header.
+	[[nodiscard]]
+	static constexpr size_type headerSize() noexcept {
 		return sizeof(MessageHeader::type);
 	}
 
-
 	Gossip() = delete;
-	Gossip(Gossip const& ) = delete;
-	Gossip& operator= (Gossip const& ) = delete;
+	Gossip(Gossip const&) = delete;
+	Gossip& operator= (Gossip const&) = delete;
 };
 
-
-}  // namespace tribe
+}  // End of namespace tribe
 #endif  // TRIBE_PROTOCOL_GOSSIP_HPP

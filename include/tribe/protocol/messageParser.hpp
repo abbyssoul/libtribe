@@ -13,28 +13,39 @@
 *  See the License for the specific language governing permissions and
 *  limitations under the License.
 */
+/*******************************************************************************
+ * libtribe: Gossip Message Parser
+ *	@file		tribe/protocol/messageParser.hpp
+ *	@brief		Zero-allocation decoder for gossip protocol datagrams
+ ******************************************************************************/
 #pragma once
 #ifndef TRIBE_PROTOCOL_MESSAGEPARSER_HPP
 #define TRIBE_PROTOCOL_MESSAGEPARSER_HPP
 
-#include "gossip.hpp"
+#include "tribe/protocol/gossip.hpp"
+
+#include <solace/byteReader.hpp>
+#include <solace/result.hpp>
+
 
 namespace tribe {
 
 /**
- * Gossip message parser
+ * Allocation-free gossip message parser.
+ *
+ * Views returned inside parsed messages (tokens, auth payloads, error tags) borrow
+ * directly from the backing storage of the supplied ByteReader and must not outlive it.
  */
 struct MessageParser {
-	struct Error {};
 
+	/// Parse and validate the leading wire message header.
 	[[nodiscard]]
-	Solace::Result<Gossip::MessageHeader, Error>
-	parseMessageHeader(Solace::ByteReader& src) const;
+	Solace::Result<Gossip::MessageHeader, Error> parseMessageHeader(Solace::ByteReader& src) const noexcept;
 
+	/// Parse a complete gossip message from @p src without allocating memory.
 	[[nodiscard]]
-	Solace::Result<Message, Error>
-	parse(Solace::ByteReader& src) const;
+	Solace::Result<Message, Error> parse(Solace::ByteReader& src) const noexcept;
 };
 
-}  // namespace tribe
+}  // End of namespace tribe
 #endif  // TRIBE_PROTOCOL_MESSAGEPARSER_HPP

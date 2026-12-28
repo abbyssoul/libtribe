@@ -13,46 +13,55 @@
 *  See the License for the specific language governing permissions and
 *  limitations under the License.
 */
+/*******************************************************************************
+ * libtribe: Wire Decoder
+ *	@file		src/protocol/decoder.hpp
+ *	@brief		Internal value-returning binary decoder helpers
+ ******************************************************************************/
 #pragma once
 #ifndef TRIBE_PROTOCOL_DECODER_HPP
 #define TRIBE_PROTOCOL_DECODER_HPP
 
+#include "tribe/networkAddress.hpp"
 #include "tribe/nodeInfo.hpp"
 
 #include <solace/byteReader.hpp>
+#include <solace/error.hpp>
+#include <solace/memoryView.hpp>
+#include <solace/result.hpp>
+#include <solace/stringView.hpp>
 
 
 namespace tribe {
 
+/// Distinct wrapper so Decoder::readError() can return Result<WireError, Error>.
+struct WireError {
+	Solace::Error value;
+};
 
-struct Decoder {
-
-	constexpr Decoder(Solace::ByteReader& src) noexcept
-		: _src(src)
+class Decoder {
+public:
+	constexpr explicit Decoder(Solace::ByteReader& src) noexcept
+		: _src{src}
 	{}
 
 	Decoder(Decoder const&) = delete;
 	Decoder& operator= (Decoder const&) = delete;
 
-	Solace::Result<void, Solace::Error> read(Solace::uint8* dest);
-	Solace::Result<void, Solace::Error> read(Solace::uint16* dest);
-	Solace::Result<void, Solace::Error> read(Solace::uint32* dest);
-	Solace::Result<void, Solace::Error> read(Solace::uint64* dest);
-	Solace::Result<void, Solace::Error> read(Solace::StringView* dest);
-	Solace::Result<void, Solace::Error> read(Solace::MemoryView* dest);
-
-	Solace::Result<void, Solace::Error> read(NodeID* id) { return read(&id->value); }
-
-	Solace::Result<void, Solace::Error> read(Address* addr);
-
-	Solace::Result<void, Solace::Error> read(NodeInfo* node) {
-		return read(&node->id)
-				.then([&]() { return read(&node->gen); });
-	}
+	[[nodiscard]] Solace::Result<Solace::uint8, Solace::Error>		readUInt8() noexcept;
+	[[nodiscard]] Solace::Result<Solace::uint16, Solace::Error>		readUInt16() noexcept;
+	[[nodiscard]] Solace::Result<Solace::uint32, Solace::Error>		readUInt32() noexcept;
+	[[nodiscard]] Solace::Result<Solace::uint64, Solace::Error>		readUInt64() noexcept;
+	[[nodiscard]] Solace::Result<Solace::StringView, Solace::Error> readStringView() noexcept;
+	[[nodiscard]] Solace::Result<Solace::MemoryView, Solace::Error> readMemoryView() noexcept;
+	[[nodiscard]] Solace::Result<NodeID, Solace::Error>				readNodeID() noexcept;
+	[[nodiscard]] Solace::Result<NodeInfo, Solace::Error>			readNodeInfo() noexcept;
+	[[nodiscard]] Solace::Result<Address, Solace::Error>			readAddress() noexcept;
+	[[nodiscard]] Solace::Result<WireError, Solace::Error>			readError() noexcept;
 
 private:
 	Solace::ByteReader& _src;
 };
 
-}  // namespace tribe
+}  // End of namespace tribe
 #endif  // TRIBE_PROTOCOL_DECODER_HPP

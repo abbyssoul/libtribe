@@ -7,27 +7,29 @@ set(TEST_SOURCE_FILES
         test_address.cpp
         test_model.cpp
         test_broadcastModel.cpp
+        test_gossip_messages.cpp
         test_protocol.cpp
+        test_noAllocation.cpp
     )
 
-enable_testing()
+find_package(GTest REQUIRED)
 
 add_executable(test_${PROJECT_NAME} EXCLUDE_FROM_ALL ${TEST_SOURCE_FILES})
 
-if(TRIBE_GTEST_SUPPORT)
-    message(STATUS, "Using local version of GTest")
-
-    add_subdirectory(../${TRIBE_EXTERNAL_DEP_GTEST_DIR} ${CMAKE_BINARY_DIR}/gtest EXCLUDE_FROM_ALL)
-else()
-    message(STATUS, "Using provided version of GTest")
-endif()
-
 target_link_libraries(test_${PROJECT_NAME}
     ${PROJECT_NAME}
-    gtest
-    $<$<NOT:$<PLATFORM_ID:Darwin>>:rt>
+    GTest::gtest
+    $<$<PLATFORM_ID:Linux>:rt>
     )
 
-add_test(NAME test_${PROJECT_NAME}
+get_target_property(LIBRARY_TYPE ${PROJECT_NAME} TYPE)
+if (WIN32 AND LIBRARY_TYPE STREQUAL "SHARED_LIBRARY")
+  add_custom_command(TARGET test_${PROJECT_NAME} POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+      $<TARGET_FILE:${PROJECT_NAME}> $<TARGET_FILE_DIR:test_${PROJECT_NAME}>)
+endif()
+
+add_test(
+    NAME test_${PROJECT_NAME}
     COMMAND test_${PROJECT_NAME}
     )

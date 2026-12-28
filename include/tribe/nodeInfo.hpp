@@ -13,67 +13,75 @@
 *  See the License for the specific language governing permissions and
 *  limitations under the License.
 */
+/*******************************************************************************
+ * libtribe: Node Identity
+ *	@file		tribe/nodeInfo.hpp
+ *	@brief		Cluster participant identity and generation counters
+ ******************************************************************************/
 #pragma once
-#ifndef TRIBE_NODE_INFO_HPP
-#define TRIBE_NODE_INFO_HPP
-
-#include "networkAddress.hpp"
+#ifndef TRIBE_NODEINFO_HPP
+#define TRIBE_NODEINFO_HPP
 
 #include <solace/types.hpp>
+
+#include <cstddef>     // std::size_t
+#include <functional>  // std::hash
 
 
 namespace tribe {
 
 /**
- * @brief Unique identifier of a node in a group / cluster.
- * Note: The Id may not be unique across multiple clusters.
+ * Unique identifier of a node within a cluster / group.
+ * @note The identifier need not be unique across separate clusters.
  */
 struct NodeID {
-	Solace::uint32 value;
+	Solace::uint32 value{};
+
+	constexpr bool operator== (NodeID const&) const noexcept = default;
 };
 
+/// Identifier of a membership group.
 struct GroupID {
-	Solace::uint32 value;
+	Solace::uint32 value{};
+
+	constexpr bool operator== (GroupID const&) const noexcept = default;
 };
-
-
-inline bool operator== (NodeID const& lhs, NodeID const& rhs) noexcept {
-	return (lhs.value == rhs.value);
-}
-
-inline bool operator!= (NodeID const& lhs, NodeID const& rhs) noexcept {
-	return (lhs.value != rhs.value);
-}
-
-
-inline bool operator== (GroupID const& lhs, GroupID const& rhs) noexcept {
-	return (lhs.value == rhs.value);
-}
-
-inline bool operator!= (GroupID const& lhs, GroupID const& rhs) noexcept {
-	return (lhs.value != rhs.value);
-}
-
 
 /**
- * Node is a member of a cluster that provides services to the cluster.
- * NodeInfo represents info about any cluster participant, including self.
+ * Identity and incarnation generation of any cluster participant, including self.
  */
 struct NodeInfo {
-	NodeID          id;         //!< Id of the node in the cluster.
-	Solace::uint32  gen;        //!< Generation of the node / individual node 'token'
+	NodeID		   id{};   ///< Node identifier within the cluster.
+	Solace::uint32 gen{};  ///< Monotonically increasing generation / incarnation counter.
+
+	constexpr bool operator== (NodeInfo const&) const noexcept = default;
 };
 
-
-}  // namespace tribe
-
-namespace std {
-template <>
-struct hash<tribe::NodeID> {
-	size_t operator()(tribe::NodeID const& value) const noexcept {
-		return std::hash<decltype (tribe::NodeID::value)>{}(value.value);
-	}
-};
+/// Return a copy of @p info with generation incremented by one.
+[[nodiscard]]
+constexpr NodeInfo
+nextGeneration(NodeInfo info) noexcept {
+	return {info.id, info.gen + 1U};
 }
 
-#endif  // TRIBE_NODE_INFO_HPP
+/// Return a copy of @p info with generation decremented by one, saturating at zero.
+[[nodiscard]]
+constexpr NodeInfo
+prevGeneration(NodeInfo info) noexcept {
+	return {info.id, (info.gen > 0U) ? (info.gen - 1U) : 0U};
+}
+
+}  // End of namespace tribe
+
+
+namespace std {
+
+template <>
+struct hash<tribe::NodeID> {
+	size_t operator() (tribe::NodeID const& value) const noexcept {
+		return std::hash<Solace::uint32>{}(value.value);
+	}
+};
+
+}  // End of namespace std
+#endif  // TRIBE_NODEINFO_HPP

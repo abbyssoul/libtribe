@@ -13,16 +13,16 @@
 *  See the License for the specific language governing permissions and
 *  limitations under the License.
 */
+/*******************************************************************************
+ * libtribe: Network Address
+ *	@file		src/networkAddress.cpp
+ *	@brief		Parsing and hashing for tribe::Address
+ ******************************************************************************/
 #include "tribe/networkAddress.hpp"
 
-#include <solace/posixErrorDomain.hpp>
+#include "tribe/errorDomain.hpp"
 
-#include <algorithm>  // std::min
-#include <cstring>
-#include <variant>
-
-#include <netinet/in.h>
-#include <arpa/inet.h>
+#include <textparse/parse.hpp>
 
 
 using namespace Solace;
@@ -30,201 +30,296 @@ using namespace Solace;
 
 namespace tribe {
 
+namespace /* anonymous */ {
 
-bool operator== (Address const& lhs, Address const& rhs) noexcept {
-	return (lhs.size == rhs.size) &&
-			(lhs.addr.ss_family == rhs.addr.ss_family) &&
-			(std::memcmp(&lhs.addr, &rhs.addr, lhs.size) == 0);
+constexpr bool
+isAsciiDigit(char ch) noexcept {
+	return ch >= '0' && ch <= '9';
 }
 
-bool operator!= (Address const& lhs, Address const& rhs) noexcept {
-	return (lhs.size != rhs.size) || (std::memcmp(&lhs.addr, &rhs.addr, lhs.size) != 0);
-}
-
-
-size_t hashAddress(Address const& address) noexcept {
-	switch (address.addr.ss_family) {
-	case AF_INET: {
-		sockaddr_in const* so_addr = reinterpret_cast<sockaddr_in const*>(&address.addr);
-		return std::hash<in_addr_t>{}(so_addr->sin_addr.s_addr);
+constexpr bool
+isAllDigits(StringView text) noexcept {
+	if (text.empty()) {
+		return false;
 	}
-	case AF_INET6: {
-		sockaddr_in6 const* so_addr = reinterpret_cast<sockaddr_in6 const*>(&address.addr);
 
-		// FIXME: Need a proper hash function for ip6 AND port
-		size_t hashValue = std::hash<uint32_t>{}(so_addr->sin6_port);
-		for (auto value : so_addr->sin6_addr.__in6_u.__u6_addr8) {
-			hashValue ^= ((hashValue << 5) + value + (hashValue >> 2));
+	for (auto const ch : text) {
+		if (!isAsciiDigit(ch)) {
+			return false;
+		}
+	}
+
+	return true;
+}
+
+constexpr int
+hexDigitValue(char ch) noexcept {
+	if (ch >= '0' && ch <= '9') {
+		return ch - '0';
+	}
+	if (ch >= 'a' && ch <= 'f') {
+		return 10 + (ch - 'a');
+	}
+	if (ch >= 'A' && ch <= 'F') {
+		return 10 + (ch - 'A');
+	}
+
+	return -1;
+}
+
+Result<uint16, Error>
+parsePort(StringView text) noexcept {
+	// Reject signs and 0x hex prefixes that textparse::parseUInt16 accepts for general integers.
+	if (!isAllDigits(text)) {
+		return makeError(TribeError::InvalidAddress, "tryParseAddress:port");
+	}
+
+	auto maybePort = textparse::parseUInt16(text);
+	if (!maybePort) {
+		return makeError(TribeError::InvalidAddress, "tryParseAddress:port");
+	}
+
+	return Ok(*maybePort);
+}
+
+bool
+parseIPv4Octets(StringView text, byte (&out)[Address::IPv4Length]) noexcept {
+	auto rest = text;
+	for (size_t i = 0; i < Address::IPv4Length; ++i) {
+		StringView part;
+		if (i + 1 < Address::IPv4Length) {
+			auto const maybeSplit = textparse::splitFirst(rest, ".");
+			if (!maybeSplit) {
+				return false;
+			}
+			part = (*maybeSplit).head;
+			rest = (*maybeSplit).tail;
+		} else {
+			part = rest;
 		}
 
-		return hashValue;
-	}
-	default:
-		// TODO(abbyssoul): Error handling required
-		break;
-	}
-
-	return std::hash<size_t>{}(address.size);
-}
-
-
-Address::Address(size_t addrSize, sockaddr_storage const& soAddr) noexcept
-	: size{addrSize}
-{
-	memcpy(&addr, &soAddr, addrSize);
-}
-
-
-Result<in6_addr, int>
-tryParseIP6(StringView str) {
-	if (str.empty())
-		return Err(0);
-
-	if (str.size() >= INET6_ADDRSTRLEN)
-		return Err(1);
-
-	char presentationString[INET6_ADDRSTRLEN] = {0};	 // FFFF:FFFF:FFFF:FFFF:FFFF:FFFF:255.255.255.255
-	memset(presentationString, 0, sizeof(presentationString));
-	strncpy(presentationString, str.data(), str.size());
-
-	in6_addr result;
-	if (inet_pton(AF_INET6, presentationString, &result) <= 0) {
-		return Err(1);
-	}
-
-	return Ok(result);
-}
-
-Result<in_addr, int>
-tryParseIP4(StringView str) {
-	if (str.empty())
-		return Err(0);
-
-	if (str.size() >= INET_ADDRSTRLEN)
-		return Err(1);
-
-	char presentationString[INET_ADDRSTRLEN] = {0};	 // 255.255.255.255
-	memset(presentationString, 0, sizeof(presentationString));
-	strncpy(presentationString, str.data(), str.size());
-
-	in_addr result;
-	if (inet_pton(AF_INET, presentationString, &result) <= 0) {
-		return Err(1);
-	}
-
-	return Ok(result);
-}
-
-using IPAddress = std::variant<in_addr, in6_addr>;
-
-Result<IPAddress, Error>
-parseIPAddress(StringView str) {
-	if (auto r1 = tryParseIP4(str))
-		return Ok(r1.moveResult());
-
-	if (auto r2 = tryParseIP6(str))
-		return Ok(r2.moveResult());
-
-	return makeError(BasicError::InvalidInput, "parseIPAddress");
-}
-
-Address
-asAddress(IPAddress const& address, uint16 port) noexcept {
-
-	struct IPHandler {
-
-		Address operator() (in_addr const& addr) noexcept {
-			sockaddr_in so_addr;
-			memset(&so_addr, 0, sizeof(so_addr));
-			so_addr.sin_family = AF_INET;
-			so_addr.sin_port = htons(port);
-			so_addr.sin_addr = addr;
-
-			return Address {
-				sizeof(so_addr),
-				*reinterpret_cast<sockaddr_storage*>(&so_addr)
-			};
+		// Reject empty octets, signs, hex, or redundant leading zeros like "01".
+		if (!isAllDigits(part) || (part.size() > 1 && part[0] == '0')) {
+			return false;
 		}
 
-		Address operator() (in6_addr const& addr) noexcept {
-			sockaddr_in6 so_addr;
-			memset(&so_addr, 0, sizeof(so_addr));
-			so_addr.sin6_family = AF_INET6;
-			so_addr.sin6_port = htons(port);
-			so_addr.sin6_addr = addr;
-
-			return Address {
-				sizeof(so_addr),
-				*reinterpret_cast<sockaddr_storage*>(&so_addr)
-			};
+		auto const maybeOctet = textparse::parseUInt8(part);
+		if (!maybeOctet) {
+			return false;
 		}
 
-		uint16 port;
+		out[i] = *maybeOctet;
+	}
+
+	return true;
+}
+
+bool
+parseHexGroup(StringView text, uint16& dest) noexcept {
+	if (text.empty() || text.size() > 4) {
+		return false;
+	}
+
+	uint16 value = 0;
+	for (auto const ch : text) {
+		auto const digit = hexDigitValue(ch);
+		if (digit < 0) {
+			return false;
+		}
+		value = static_cast<uint16>((value << 4U) | static_cast<uint16>(digit));
+	}
+
+	dest = value;
+
+	return true;
+}
+
+/// Parse a sequence of colon-separated 16-bit hex groups (and optional trailing IPv4 dotted-quad).
+bool
+parseIPv6Segment(StringView text, uint16 (&groups)[8], size_t& count, size_t maxGroups, bool allowIPv4Tail) noexcept {
+	count = 0;
+	if (text.empty()) {
+		return true;
+	}
+
+	auto rest = text;
+	while (true) {
+		auto const maybeSplit = textparse::splitFirst(rest, ":");
+		auto const token      = maybeSplit ? (*maybeSplit).head : rest;
+
+		if (!maybeSplit && allowIPv4Tail && token.indexOf('.').isSome()) {
+			if (count + 2 > maxGroups) {
+				return false;
+			}
+
+			byte ipv4[Address::IPv4Length]{};
+			if (!parseIPv4Octets(token, ipv4)) {
+				return false;
+			}
+
+			groups[count++] = static_cast<uint16>((static_cast<uint16>(ipv4[0]) << 8U) | ipv4[1]);
+			groups[count++] = static_cast<uint16>((static_cast<uint16>(ipv4[2]) << 8U) | ipv4[3]);
+
+			return true;
+		}
+
+		if (count >= maxGroups) {
+			return false;
+		}
+
+		uint16 groupValue = 0;
+		if (!parseHexGroup(token, groupValue)) {
+			return false;
+		}
+		groups[count++] = groupValue;
+
+		if (!maybeSplit) {
+			return true;
+		}
+		rest = (*maybeSplit).tail;
+		if (rest.empty()) {
+			// Trailing single ':' is invalid.
+			return false;
+		}
+	}
+}
+
+bool
+parseIPv6Bytes(StringView text, byte (&out)[Address::IPv6Length]) noexcept {
+	if (text.empty()) {
+		return false;
+	}
+
+	uint16 headGroups[8]{};
+	uint16 tailGroups[8]{};
+	size_t headCount = 0;
+	size_t tailCount = 0;
+
+	auto const maybeDoubleColon = textparse::splitFirst(text, "::");
+	if (maybeDoubleColon) {
+		auto const head = (*maybeDoubleColon).head;
+		auto const tail = (*maybeDoubleColon).tail;
+
+		// At most one "::" compression is valid in IPv6.
+		if (textparse::splitFirst(tail, "::").isSome()) {
+			return false;
+		}
+		// Reject triple colons like ":::1" or "1:::".
+		if ((!head.empty() && head[head.size() - 1] == ':') || (!tail.empty() && tail[0] == ':')) {
+			return false;
+		}
+
+		if (!parseIPv6Segment(head, headGroups, headCount, 7, false)) {
+			return false;
+		}
+		if (!parseIPv6Segment(tail, tailGroups, tailCount, 7, true)) {
+			return false;
+		}
+		if (headCount + tailCount >= 8) {
+			return false;
+		}
+
+		uint16 combined[8]{};
+		for (size_t i = 0; i < headCount; ++i) {
+			combined[i] = headGroups[i];
+		}
+		auto const zeroCount = 8 - headCount - tailCount;
+		for (size_t i = 0; i < tailCount; ++i) {
+			combined[headCount + zeroCount + i] = tailGroups[i];
+		}
+
+		for (size_t i = 0; i < 8; ++i) {
+			out[2 * i]     = static_cast<byte>((combined[i] >> 8U) & 0xFFU);
+			out[2 * i + 1] = static_cast<byte>(combined[i] & 0xFFU);
+		}
+
+		return true;
+	}
+
+	if (!parseIPv6Segment(text, headGroups, headCount, 8, true) || headCount != 8) {
+		return false;
+	}
+
+	for (size_t i = 0; i < 8; ++i) {
+		out[2 * i]     = static_cast<byte>((headGroups[i] >> 8U) & 0xFFU);
+		out[2 * i + 1] = static_cast<byte>(headGroups[i] & 0xFFU);
+	}
+
+	return true;
+}
+
+}  // anonymous namespace
+
+
+std::size_t
+hashAddress(Address const& address) noexcept {
+	// 64-bit / 32-bit FNV-1a over family, port and active address bytes.
+	constexpr std::size_t FnvOffset = (sizeof(std::size_t) >= 8) ? static_cast<std::size_t>(14695981039346656037ULL)
+																 : static_cast<std::size_t>(2166136261UL);
+	constexpr std::size_t FnvPrime  = (sizeof(std::size_t) >= 8) ? static_cast<std::size_t>(1099511628211ULL)
+																 : static_cast<std::size_t>(16777619UL);
+
+	auto hash = FnvOffset;
+	auto mix  = [&hash](byte value) noexcept {
+		hash ^= static_cast<std::size_t>(value);
+		hash *= FnvPrime;
 	};
 
-	return std::visit(IPHandler{port}, address);
-}
+	mix(static_cast<byte>(address.family));
+	mix(static_cast<byte>((address.port >> 8U) & 0xFFU));
+	mix(static_cast<byte>(address.port & 0xFFU));
 
-Address
-anyAddress(uint16 port) noexcept {
-	return asAddress(in_addr{INADDR_ANY}, port);
+	auto const count = address.byteCount();
+	for (size_t i = 0; i < count; ++i) {
+		mix(address.bytes[i]);
+	}
+
+	return hash;
 }
 
 
 Result<Address, Error>
-tryParseAddress(StringView src) {
-	StringView input = src.trim();
-	StringView portValue;
-	StringView ipString;
-
-	if (input.startsWith('[')) {  // IPv6 address
-		input.split("]:", [&portValue, &ipString](StringView split, StringView::size_type i, StringView::size_type count) {
-			if (count == 1)  {
-				ipString = split;  // No split - single stirng starting with '[' ???
-				return;
-			}
-
-			if (i + 1 == count) {  // Last element
-				portValue = split;
-			} else {
-				ipString = split.substring(1);  // Skip initial '['
-			}
-		});
-	} else {
-		input.split(":", [&portValue, &ipString](StringView split, StringView::size_type i, StringView::size_type count) {
-			if (count == 1) {
-				ipString = split;  // No splitting - string does not contain ':'
-				return;
-			}
-
-			if (i + 1 == count) {
-				portValue = split;  // Last element
-			} else {
-				ipString = split;
-			}
-		});
+tryParseAddress(StringView src) noexcept {
+	auto const input = src.trim();
+	if (input.empty()) {
+		return makeError(TribeError::InvalidAddress, "tryParseAddress");
 	}
 
-	if (portValue.empty()) {
-		return makeError(BasicError::InvalidInput, "tryParseAddress");
+	if (input.startsWith('[')) {
+		auto const maybeSplit = textparse::splitFirst(input.substring(1), "]:");
+		if (!maybeSplit) {
+			return makeError(TribeError::InvalidAddress, "tryParseAddress:ipv6");
+		}
+
+		auto maybePort = parsePort((*maybeSplit).tail);
+		if (!maybePort) {
+			return maybePort.moveError();
+		}
+
+		byte octets[Address::IPv6Length]{};
+		if (!parseIPv6Bytes((*maybeSplit).head, octets)) {
+			return makeError(TribeError::InvalidAddress, "tryParseAddress:ipv6");
+		}
+
+		return Ok(makeIPv6Address(octets, *maybePort));
 	}
 
-	auto address = parseIPAddress(ipString);
-	if (!address) {
-		return address.moveError();
+	auto const maybeSplit = textparse::splitFirst(input, ":");
+	if (!maybeSplit) {
+		return makeError(TribeError::InvalidAddress, "tryParseAddress:ipv4");
 	}
 
-	// FIXME: Use uint16 parser to catch uint16 overflow
-	auto const maybePort = (portValue.empty())
-			? 0
-			: std::strtoul(portValue.data(), nullptr, 10);
-
-	if (maybePort > std::numeric_limits<uint16>::max()) {
-		return makeError(BasicError::Overflow, "tryParseAddress:port");
+	auto maybePort = parsePort((*maybeSplit).tail);
+	if (!maybePort) {
+		return maybePort.moveError();
 	}
 
-	auto const port = narrow_cast<uint16>(maybePort);
-	return Ok(asAddress(*address, port));
+	byte octets[Address::IPv4Length]{};
+	if (!parseIPv4Octets((*maybeSplit).head, octets)) {
+		return makeError(TribeError::InvalidAddress, "tryParseAddress:ipv4");
+	}
+
+	return Ok(makeIPv4Address(octets[0], octets[1], octets[2], octets[3], *maybePort));
 }
 
-}  // namespace tribe
+}  // End of namespace tribe
