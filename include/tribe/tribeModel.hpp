@@ -71,6 +71,7 @@ struct SeedPeer {
 	Solace::uint16         age{0};           ///< Cyclon-style sample age (fresher entries preferred).
 	TimestampMs            retryAfterMs{0};  ///< Earliest timestamp for the next JoinReq attempt.
 	bool                   rejected{false};  ///< True if rejected and eligible for immediate eviction.
+	bool                   asked{false};     ///< True while the answer to a ConnectRequest is due, until retryAfterMs.
 };
 
 

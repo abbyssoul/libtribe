@@ -710,3 +710,67 @@ TEST_F(TestProtocol, deadRumorForgetsSeedAndGossipSuspectPreservesAccuser) {
 	}
 	EXPECT_TRUE(foundSuspect);
 }
+
+
+TEST_F(TestProtocol, requestsUnderWayCountAgainstTheTarget) {
+	auto engine = makeEngine(MembershipSettings{.maxPeers = 8, .targetPeers = 4, .seedRetryMs = 1000, .samplingRate = 3});
+	auto const addSeeds = [&engine](uint8 first, uint8 count, TimestampMs nowMs) {
+		for (uint8 i = 0; i < count; ++i) {
+			ASSERT_TRUE(engine.addSeed(makeIPv4Address(10, 0, 1, static_cast<uint8>(first + i), 5670), nowMs).isOk());
+		}
+	};
+	auto const requestsAt = [&engine](TimestampMs nowMs) {
+		uint32     requests = 0;
+		auto const out      = engine.onTick(nowMs).unwrap();
+		for (auto const& directive : out.directives) {
+			requests += std::holds_alternative<ConnectRequest>(std::get<SendDatagram>(directive).message) ? 1U : 0U;
+		}
+		auto const next = engine.nextDeadlineMs();
+		EXPECT_TRUE(next.isSome() && *next > nowMs) << "at " << nowMs;
+
+		return requests;
+	};
+
+	addSeeds(1, 3, 0);
+	EXPECT_EQ(3U, requestsAt(0));
+
+	// Seeds that arrive before the answers: only one place is not spoken for.
+	addSeeds(11, 3, 10);
+	EXPECT_EQ(1U, requestsAt(10));
+	addSeeds(21, 3, 20);
+	EXPECT_EQ(0U, requestsAt(20));
+
+	// Nobody answered in time. Those places are free again.
+	EXPECT_GT(requestsAt(1020), 0U);
+}
+
+
+TEST_F(TestProtocol, disconnectCanBeSentWithoutAnotherPeerToOffer) {
+	auto engine = makeEngine();
+
+	SampleList sample{};
+	ASSERT_TRUE(sample.push_back(PeerSample{.node = otherNodeInfo, .address = otherAddr, .age = 0}).isOk());
+	auto const out = engine.onMessage(0, remoteAddr, PingMessage{
+			.seqNo    = 1,
+			.origin   = peerNodeInfo,
+			.targetId = selfNodeInfo.id,
+			.sample   = sample,
+	}, SenderTrust::ClusterMember).unwrap();
+	ASSERT_TRUE(engine.model().members().empty());
+	ASSERT_EQ(2U, out.directives.size());
+	auto const& message = std::get<SendDatagram>(out.directives[1]).message;
+	ASSERT_TRUE(std::holds_alternative<DisconnectMessage>(message));
+
+	ByteBuffer<Gossip::MaxMessageSize> buffer{};
+	ByteWriter                         writer{buffer};
+	MessageWriter                      messageWriter{writer, GroupID{1}};
+	EXPECT_TRUE(messageWriter.write(message).isOk());
+
+	// The receiver lets go of us, and does not ask us again.
+	auto receiver = makeTribeEngine(peerNodeInfo, remoteAddr, MembershipSettings{}, 43).unwrap();
+	ASSERT_TRUE(receiver.onMessage(0, selfAddr, ConnectRequest{.nodeInfo = selfNodeInfo}).isOk());
+	ASSERT_EQ(1U, receiver.model().members().size());
+	ASSERT_TRUE(receiver.onMessage(10, selfAddr, message).isOk());
+	EXPECT_TRUE(receiver.model().members().empty());
+	EXPECT_TRUE(receiver.model().findSeed(selfAddr).isNone());
+}

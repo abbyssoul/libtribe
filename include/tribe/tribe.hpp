@@ -346,6 +346,8 @@ private:
 	void advancePendingProbe(TimestampMs nowMs, StepOutput& out) noexcept;
 	void advancePendingRelays(TimestampMs nowMs, StepOutput& out) noexcept;
 	void advanceSuspicions(TimestampMs nowMs, StepOutput& out) noexcept;
+	/// Number of ConnectRequests whose answer can still arrive in time.
+	Solace::uint32 countRequestsUnderWay(TimestampMs nowMs) const noexcept;
 	void advanceSeedJoins(TimestampMs nowMs, StepOutput& out) noexcept;
 	void startNextProbe(TimestampMs nowMs, StepOutput& out) noexcept;
 

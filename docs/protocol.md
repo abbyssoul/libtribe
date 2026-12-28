@@ -39,7 +39,8 @@ To prevent the overlay from saturating all nodes at `maxPeers` and causing join 
 `MembershipSettings` distinguishes **`targetPeers`** from **`maxPeers`** (`targetPeers <= maxPeers`):
 
 - A node **proactively initiates outbound `ConnectRequest`s** from its passive view only while
-  `members.size() < targetPeers`.
+  `members.size() < targetPeers`. Requests whose answer is still due count as members here, or a node asks for far more
+  peers than it can take during one round trip.
 - The remaining `maxPeers - targetPeers` slots are preserved as **headroom for incoming `ConnectRequest`s** from
   newly joining or healing peers.
 - Once a node reaches `maxPeers`, it [splits an edge](#14-joining-a-full-node) for the newcomer. Without headroom

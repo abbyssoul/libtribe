@@ -154,3 +154,42 @@ TEST(TestScale, slowNodesDropWhatDoesNotFitIntoTheirQueue) {
 	simulation.runUntil(20);
 	EXPECT_EQ(0U, simulation.report().dropped);
 }
+
+
+TEST(TestScale, delaysLeaveNoOneSidedLinksAndNoStorm) {
+	struct Delays {
+		TimestampMs shortest;
+		TimestampMs longest;
+	};
+
+	// With 10 ms, few answers find a full table. With 50 ms, 37% of the links were one-sided once.
+	for (auto const delays : {Delays{50, 50}, Delays{10, 100}}) {
+		ScaleSimulation simulation{SimulationSettings{
+				.nodes      = 300,
+				.threads    = 4,
+				.joinMs     = 2000,
+				.minDelayMs = delays.shortest,
+				.maxDelayMs = delays.longest,
+				.membership = {.probeIntervalMs = 500, .ackTimeoutMs = 300},
+		}};
+
+		simulation.runUntil(10000);
+		auto const joining = simulation.report();
+		EXPECT_EQ(300U, joining.joined);
+		EXPECT_EQ(300U, joining.largestComponent);
+		EXPECT_LE(joining.oneSidedLinks, joining.links / 100U) << "up to " << delays.longest << " ms";
+		EXPECT_LT(joining.joinMessages, 300U * 60U);
+
+		// A ping finds the last ones: one round of up to 16 peers takes 8 s.
+		simulation.runUntil(20000);
+		static_cast<void>(simulation.report());
+
+		// Only one probe and one answer for each interval are left.
+		simulation.runUntil(23000);
+		auto const settled = simulation.report();
+		EXPECT_EQ(0U, settled.oneSidedLinks) << "up to " << delays.longest << " ms";
+		EXPECT_EQ(0U, settled.joinMessages);
+		EXPECT_LE(settled.messages, 300U * 13U);
+		EXPECT_EQ(0U, settled.falseDeaths);
+	}
+}

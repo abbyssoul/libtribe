@@ -1487,6 +1487,19 @@ TribeEngine::advanceSuspicions(TimestampMs nowMs, StepOutput& out) noexcept {
 }
 
 
+uint32
+TribeEngine::countRequestsUnderWay(TimestampMs nowMs) const noexcept {
+	uint32 count = 0;
+	for (auto const& entry : _model.seeds()) {
+		if (entry.seed.asked && !entry.seed.rejected && nowMs < entry.seed.retryAfterMs) {
+			++count;
+		}
+	}
+
+	return count;
+}
+
+
 void
 TribeEngine::advanceSeedJoins(TimestampMs nowMs, StepOutput& out) noexcept {
 	// Proactively connect from passive seeds only up to targetPeers (preserving headroom up to maxPeers).
@@ -1545,11 +1558,20 @@ TribeEngine::advanceSeedJoins(TimestampMs nowMs, StepOutput& out) noexcept {
 	auto const sampleLimit = (_model.params().samplingRate > 0U) ? _model.params().samplingRate : 1U;
 	uint32     sent        = 0;
 
+	// Each request can add a peer. Without counting those under way, a node asks for more in every tick until the first
+	// answers arrive, and then has to refuse most of them.
+	auto const members  = static_cast<uint32>(_model.members().size());
+	auto const expected = members + countRequestsUnderWay(nowMs);
+	auto const target   = _model.params().effectiveTargetPeers();
+	auto const wanted   = (expected < target) ? target - expected : 0U;
+	auto const limit    = (wanted < sampleLimit) ? wanted : sampleLimit;
+
 	for (auto& entry : _model.seeds()) {
 		if (entry.seed.rejected || entry.seed.ttl == 0 || nowMs < entry.seed.retryAfterMs) {
 			continue;
 		}
-		if (sent >= sampleLimit || out.directives.full()) {
+		if (sent >= limit || out.directives.full()) {
+			entry.seed.asked        = false;
 			entry.seed.retryAfterMs = nowMs + jitterDelayMs(_model.params().seedRetryMs);
 			continue;
 		}
@@ -1560,6 +1582,7 @@ TribeEngine::advanceSeedJoins(TimestampMs nowMs, StepOutput& out) noexcept {
 				.auth     = {},
 		});
 
+		entry.seed.asked        = true;
 		entry.seed.ttl         -= 1U;
 		entry.seed.retryAfterMs = nowMs + jitterDelayMs(_model.params().seedRetryMs);
 		++sent;

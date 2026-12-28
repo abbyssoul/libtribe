@@ -66,6 +66,8 @@ build/Release/bin/tribe_sim --nodes 100000 --seconds 90 --kill 0.01
 - **Cyclon-style sample exchange:** steady-state `Ping`/`Ack` samples mix 1 active peer with passive-view seeds and swap
   sent passive slots in-place (`TribeModel::replaceSeed()`) upon `Ack`.
 - **Prevent and repair [one-sided links](#why-links-are-one-sided):**
+  - `advanceSeedJoins` counts the `ConnectRequest`s under way against `targetPeers` (`countRequestsUnderWay()`), so a node
+    does not ask for more peers than it can take.
   - `handleConnectAck` answers an unusable `Ack` (local view filled while in flight) with `Disconnect`.
   - `splitEdgeFor` prefers releasing established peers (`lastHeardMs < nowMs`) to avoid `ConnectAck`/`Disconnect` races.
   - Direct member `Ping`s (non-empty sample) from authenticated non-members receive `Ack` + `Disconnect` without mutating
@@ -114,8 +116,8 @@ Key takeaways confirmed on real hardware:
 
 #### Why links are one-sided
 
-A node holds a peer that does not hold it. Nothing repairs that today: a `Ping` from a stranger gets a normal `Ack`. It gets
-much worse with the delay, and the baseline only has 10 ms. 10,000 nodes, nothing lost:
+A node holds a peer that does not hold it. Before step 3 nothing repaired that: a `Ping` from a stranger got a normal `Ack`.
+It got much worse with the delay, and the baseline only has 10 ms. 10,000 nodes, nothing lost:
 
 | Delay | 10 ms | 20 ms | 30 ms | 50 ms | 100 ms | 10 to 100 ms |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -154,6 +156,19 @@ Never refuse or repair without counting the requests under way: with random dela
 of more than 200 messages/s for each node. And `Disconnect` can not be encoded without `altAddress`: a node with no other
 peer to offer has to send something else, such as the address of the receiver.
 With all three, views are smaller, 13.1 instead of 15.1 peers with 50 ms, because all links now count on both sides.
+
+The first version of step 3 did not count requests. It put off the seeds that did not fit into a tick, which prevents the
+storm as well. Counting was added after a comparison with 10,000 nodes, one run each:
+
+| | Without counting | With counting |
+| --- | --- | --- |
+| 300 ms delay: one-sided links after 20 s | 2.8% | 0.03% |
+| 300 ms delay: bytes/s for a node in these 20 s | 586 | 449 |
+| 10 to 100 ms: join messages/s for a node in the first 20 s | 2.23 | 1.15 |
+| 10 to 100 ms, 0.2% of the nodes fail or return each second: one-sided links | 0.21% | 0.06% |
+| 50 ms: peers in a view | 14.5 | 14.2 |
+
+With 100,000 nodes, 0.00% of the links were one-sided 20 s after joining, with 10 ms and with 50 ms.
 
 ### 4. Entry points that survive a storm
 
