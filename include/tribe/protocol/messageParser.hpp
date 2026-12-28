@@ -16,7 +16,7 @@
 /*******************************************************************************
  * libtribe: Gossip Message Parser
  *	@file		tribe/protocol/messageParser.hpp
- *	@brief		Zero-allocation decoder for gossip protocol datagrams
+ *	@brief		Zero-allocation decoder for versioned gossip protocol datagrams
  ******************************************************************************/
 #pragma once
 #ifndef TRIBE_PROTOCOL_MESSAGEPARSER_HPP
@@ -38,13 +38,17 @@ namespace tribe {
  */
 struct MessageParser {
 
-	/// Parse and validate the leading wire message header.
+	/// Parse and validate the leading wire message header (version, type, clusterId).
 	[[nodiscard]]
 	Solace::Result<Gossip::MessageHeader, Error> parseMessageHeader(Solace::ByteReader& src) const noexcept;
 
-	/// Parse a complete gossip message from @p src without allocating memory.
+	/// Parse a complete gossip datagram into an Envelope without allocating memory.
 	[[nodiscard]]
-	Solace::Result<Message, Error> parse(Solace::ByteReader& src) const noexcept;
+	Solace::Result<Envelope, Error> parseEnvelope(Solace::ByteReader& src) const noexcept;
+
+	/// Parse a gossip datagram verifying it belongs to @p expectedCluster.
+	[[nodiscard]]
+	Solace::Result<Message, Error> parse(Solace::ByteReader& src, GroupID expectedCluster = {}) const noexcept;
 };
 
 }  // End of namespace tribe

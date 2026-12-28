@@ -34,14 +34,16 @@ inline constexpr Solace::AtomValue ErrorCategory = Solace::atom("tribe");
 
 /// Error codes for protocol codec, addressing, capacity and join rejections.
 enum class TribeError : int {
-	InvalidMessage   = 1,    ///< Malformed message header or unknown message type.
-	TruncatedMessage = 2,    ///< Input buffer ended before a complete message could be decoded.
-	InvalidAddress   = 3,    ///< Invalid network address representation or unsupported family.
-	BufferOverflow   = 4,    ///< Output buffer lacks capacity to encode the message.
-	CapacityExceeded = 5,    ///< Fixed-capacity table or effect queue is full.
-	Unauthorized     = 401,  ///< Join request failed authentication.
-	Forbidden        = 403,  ///< Node is configured not to accept new peers.
-	Overloaded       = 529,  ///< Node is at peer capacity and cannot accept another peer.
+	InvalidMessage     = 1,    ///< Malformed message header or unknown message type.
+	TruncatedMessage   = 2,    ///< Input buffer ended before a complete message could be decoded.
+	InvalidAddress     = 3,    ///< Invalid network address representation or unsupported family.
+	BufferOverflow     = 4,    ///< Output buffer lacks capacity to encode the message.
+	CapacityExceeded   = 5,    ///< Fixed-capacity table or effect queue is full.
+	UnsupportedVersion = 6,    ///< Wire protocol version is not supported by this parser.
+	ClusterMismatch    = 7,    ///< Datagram carries a different cluster / group identifier.
+	Unauthorized       = 401,  ///< Join request failed authentication.
+	Forbidden          = 403,  ///< Node is configured not to accept new peers.
+	Overloaded         = 529,  ///< Node is at peer capacity and cannot accept another peer.
 };
 
 /**

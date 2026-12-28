@@ -16,7 +16,7 @@
 /*******************************************************************************
  * libtribe: Gossip Protocol Messages
  *	@file		tribe/protocol/gossip.hpp
- *	@brief		Wire message types and protocol framing constants
+ *	@brief		Versioned SWIM + Lifeguard + partial-view wire message types
  ******************************************************************************/
 #pragma once
 #ifndef TRIBE_PROTOCOL_GOSSIP_HPP
@@ -28,70 +28,17 @@
 #include "tribe/protocol/broadcast.hpp"
 
 #include <solace/error.hpp>
+#include <solace/inplaceVector.hpp>
 #include <solace/memoryView.hpp>
 #include <solace/types.hpp>
 
+#include <cstddef>  // std::size_t
 #include <variant>
 
 
 namespace tribe {
 
 using Error = Solace::Error;
-
-/// Request to connect to a recipient and join its partial view.
-struct ConnectRequest {
-	NodeInfo		   nodeInfo{};
-	Solace::MemoryView token{};
-	Solace::MemoryView auth{};
-};
-
-/// Response acknowledging a node joining the sender's group.
-struct ConnectResponseAck {
-	Solace::MemoryView token{};
-	NodeInfo		   self{};  ///< Identity of the peer that accepted the join.
-};
-
-/// Response when a peer cannot accept the requester directly but redirects it to another peer.
-struct ConnectResponseRedirect {
-	Address altAddress{};
-	Error	reason{ErrorCategory, 0};
-};
-
-/// Response when a peer rejects a join request without redirection.
-struct ConnectResponseRejected {
-	Error reason{ErrorCategory, 0};
-};
-
-/// Voluntary leave notification informing peers that this node is departing the group.
-struct LeaveMessage {
-	NodeInfo		   nodeInfo{};
-	Solace::MemoryView token{};
-};
-
-/// Liveness probe ("Are you there?"), direct when ttl == 0 or relayed when ttl > 0.
-struct PingMessage {
-	NodeID		  originId{};
-	NodeID		  targetId{};
-	Solace::uint8 ttl{0};
-};
-
-/// Liveness probe acknowledgement ("I am alive").
-struct PongMessage {
-	NodeID		  originId{};
-	NodeInfo	  targetInfo{};
-	Solace::uint8 ttl{0};
-};
-
-/// Variant holding any supported gossip protocol message.
-/// @note Views inside decoded messages borrow from the input ByteReader buffer and must not outlive it.
-using Message = std::variant<ConnectRequest,
-							 ConnectResponseAck,
-							 ConnectResponseRedirect,
-							 ConnectResponseRejected,
-							 LeaveMessage,
-							 PingMessage,
-							 PongMessage,
-							 BroadcastMessage>;
 
 /**
  * Gossip wire protocol constants and header metadata.
@@ -100,35 +47,170 @@ struct Gossip {
 	/// Wire length fields use fixed-width unsigned 16-bit integers.
 	using size_type = Solace::uint16;
 
-	/// Default maximum UDP datagram size for a single gossip message in bytes.
-	static constexpr size_type MaxMessageSize = 1024;
+	/// Current binary wire protocol version.
+	static constexpr Solace::uint8 ProtocolVersion = 1;
+
+	/// Safe UDP datagram payload budget (IPv6 minimum MTU without fragmentation).
+	static constexpr size_type MaxMessageSize = 1200;
+
+	/// Maximum number of piggybacked gossip state rumors per datagram.
+	static constexpr std::size_t MaxGossipPerPacket = 8;
+
+	/// Maximum number of Cyclon-style partial-view peer samples per datagram.
+	static constexpr std::size_t MaxSamplesPerPacket = 4;
 
 	/// Wire message type codes.
 	enum class MessageType : Solace::byte {
-		JoinReq      = 63,
-		JoinAck      = 64,
-		JoinRedirect = 65,
-		JoinNak      = 66,
-		Leave        = 67,
-		PingDirect   = 68,
-		PongDirect   = 69,
+		JoinReq      = 1,
+		JoinAck      = 2,
+		JoinRedirect = 3,
+		JoinNak      = 4,
+		Ping         = 5,
+		PingReq      = 6,
+		Ack          = 7,
+		Nack         = 8,
+		Leave        = 9,
 		Broadcast    = 250,
 	};
 
-	/// Mandatory fixed-size message header.
+	/// Mandatory fixed-size message header: version (1B) + type (1B) + clusterId (4B).
 	struct MessageHeader {
-		MessageType type;
+		Solace::uint8 version{ProtocolVersion};
+		MessageType   type{MessageType::Ping};
+		GroupID       clusterId{};
+
+		constexpr bool operator== (MessageHeader const&) const noexcept = default;
 	};
 
 	/// Size in bytes of the wire message header.
 	[[nodiscard]]
 	static constexpr size_type headerSize() noexcept {
-		return sizeof(MessageHeader::type);
+		return sizeof(Solace::uint8) + sizeof(MessageType) + sizeof(Solace::uint32);
 	}
 
 	Gossip() = delete;
 	Gossip(Gossip const&) = delete;
 	Gossip& operator= (Gossip const&) = delete;
+};
+
+
+/// Kind of piggybacked SWIM membership rumor.
+enum class GossipKind : Solace::uint8 {
+	Alive   = 1,
+	Suspect = 2,
+	Dead    = 3,
+	Left    = 4,
+};
+
+/// Piggybacked SWIM membership state update disseminated infection-style.
+struct GossipItem {
+	GossipKind kind{GossipKind::Alive};
+	NodeInfo   node{};     ///< Subject node identity and incarnation.
+	NodeID     from{};     ///< Reporting/accusing node identifier (used by Lifeguard Dogpile).
+	Address    address{};  ///< Endpoint of the subject (populated for Alive; optional otherwise).
+
+	constexpr bool operator== (GossipItem const&) const noexcept = default;
+};
+
+/// Partial-view peer sample entry exchanged for Cyclon-style overlay mixing and self-healing.
+struct PeerSample {
+	NodeInfo       node{};
+	Address        address{};
+	Solace::uint16 age{0};  ///< Sample age in rounds; fresher entries are preferred when evicting passive seeds.
+
+	constexpr bool operator== (PeerSample const&) const noexcept = default;
+};
+
+/// Fixed inline list of piggybacked gossip items carried by a single datagram.
+using GossipList = Solace::InplaceVector<GossipItem, Gossip::MaxGossipPerPacket>;
+
+/// Fixed inline list of peer samples carried by a single datagram.
+using SampleList = Solace::InplaceVector<PeerSample, Gossip::MaxSamplesPerPacket>;
+
+
+/// Request to connect to a recipient and join its active partial view.
+struct ConnectRequest {
+	NodeInfo           nodeInfo{};
+	Solace::MemoryView token{};
+	Solace::MemoryView auth{};
+};
+
+/// Response acknowledging a node joining the sender's partial view, with load metrics and peer samples.
+struct ConnectResponseAck {
+	Solace::MemoryView token{};
+	NodeInfo           self{};          ///< Identity of the peer that accepted the join.
+	Solace::uint32     peerCount{0};    ///< Sender's current active peer count (for redirect load hints).
+	Solace::uint32     capacity{0};     ///< Sender's configured maxPeers capacity.
+	SampleList         sample{};        ///< Random sample of fellow cluster peers for passive seed discovery.
+};
+
+/// Response when a peer cannot accept the requester directly but redirects it to another peer.
+struct ConnectResponseRedirect {
+	Address altAddress{};
+	Error   reason{ErrorCategory, 0};
+};
+
+/// Response when a peer rejects a join request without redirection.
+struct ConnectResponseRejected {
+	Error reason{ErrorCategory, 0};
+};
+
+/// Direct liveness probe carrying piggybacked gossip and optional peer samples.
+struct PingMessage {
+	Solace::uint32 seqNo{0};
+	NodeInfo       origin{};
+	NodeID         targetId{};
+	GossipList     gossip{};
+	SampleList     sample{};
+};
+
+/// Indirect probe request asking a healthy relay peer to probe @c targetId at @c targetAddress.
+/// Carrying @c targetAddress enables indirect probing even in sparse partial-view overlays.
+struct PingRequestMessage {
+	Solace::uint32 seqNo{0};
+	NodeInfo       origin{};
+	NodeID         targetId{};
+	Address        targetAddress{};
+	GossipList     gossip{};
+};
+
+/// Positive liveness acknowledgement for a direct or indirect probe.
+struct AckMessage {
+	Solace::uint32 seqNo{0};
+	NodeInfo       responder{};
+	GossipList     gossip{};
+	SampleList     sample{};
+};
+
+/// Lifeguard negative acknowledgement from an indirect probe helper whose probe to @c targetId timed out.
+struct NackMessage {
+	Solace::uint32 seqNo{0};
+	NodeID         targetId{};
+};
+
+/// Voluntary leave notification informing peers that this node is departing the group.
+struct LeaveMessage {
+	NodeInfo           nodeInfo{};
+	Solace::MemoryView token{};
+};
+
+/// Variant holding any supported gossip protocol message.
+/// @note Views inside decoded messages borrow from the input ByteReader buffer and must not outlive it.
+using Message = std::variant<ConnectRequest,
+							 ConnectResponseAck,
+							 ConnectResponseRedirect,
+							 ConnectResponseRejected,
+							 PingMessage,
+							 PingRequestMessage,
+							 AckMessage,
+							 NackMessage,
+							 LeaveMessage,
+							 BroadcastMessage>;
+
+/// Decoded datagram pairing the wire header's clusterId with the message payload.
+struct Envelope {
+	GroupID clusterId{};
+	Message message{};
 };
 
 }  // End of namespace tribe

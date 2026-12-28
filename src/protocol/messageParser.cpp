@@ -16,7 +16,7 @@
 /*******************************************************************************
  * libtribe: Gossip Message Parser
  *	@file		src/protocol/messageParser.cpp
- *	@brief		Zero-allocation gossip wire decoder implementation
+ *	@brief		Zero-allocation versioned gossip wire decoder implementation
  ******************************************************************************/
 #include "tribe/protocol/messageParser.hpp"
 
@@ -69,7 +69,28 @@ parseJoinAck(ByteReader& reader) noexcept {
 		return maybeSelf.moveError();
 	}
 
-	return Ok(Message{ConnectResponseAck{.token = *maybeToken, .self = *maybeSelf}});
+	auto maybePeerCount = decoder.readUInt32();
+	if (!maybePeerCount) {
+		return maybePeerCount.moveError();
+	}
+
+	auto maybeCapacity = decoder.readUInt32();
+	if (!maybeCapacity) {
+		return maybeCapacity.moveError();
+	}
+
+	auto maybeSample = decoder.readSampleList();
+	if (!maybeSample) {
+		return maybeSample.moveError();
+	}
+
+	return Ok(Message{ConnectResponseAck{
+			.token     = *maybeToken,
+			.self      = *maybeSelf,
+			.peerCount = *maybePeerCount,
+			.capacity  = *maybeCapacity,
+			.sample    = maybeSample.moveResult(),
+	}});
 }
 
 
@@ -105,6 +126,138 @@ parseConnectRejected(ByteReader& reader) noexcept {
 
 
 Result<Message, Error>
+parsePingMessage(ByteReader& reader) noexcept {
+	Decoder decoder{reader};
+
+	auto maybeSeq = decoder.readUInt32();
+	if (!maybeSeq) {
+		return maybeSeq.moveError();
+	}
+
+	auto maybeOrigin = decoder.readNodeInfo();
+	if (!maybeOrigin) {
+		return maybeOrigin.moveError();
+	}
+
+	auto maybeTarget = decoder.readNodeID();
+	if (!maybeTarget) {
+		return maybeTarget.moveError();
+	}
+
+	auto maybeGossip = decoder.readGossipList();
+	if (!maybeGossip) {
+		return maybeGossip.moveError();
+	}
+
+	auto maybeSample = decoder.readSampleList();
+	if (!maybeSample) {
+		return maybeSample.moveError();
+	}
+
+	return Ok(Message{PingMessage{
+			.seqNo    = *maybeSeq,
+			.origin   = *maybeOrigin,
+			.targetId = *maybeTarget,
+			.gossip   = maybeGossip.moveResult(),
+			.sample   = maybeSample.moveResult(),
+	}});
+}
+
+
+Result<Message, Error>
+parsePingRequestMessage(ByteReader& reader) noexcept {
+	Decoder decoder{reader};
+
+	auto maybeSeq = decoder.readUInt32();
+	if (!maybeSeq) {
+		return maybeSeq.moveError();
+	}
+
+	auto maybeOrigin = decoder.readNodeInfo();
+	if (!maybeOrigin) {
+		return maybeOrigin.moveError();
+	}
+
+	auto maybeTargetId = decoder.readNodeID();
+	if (!maybeTargetId) {
+		return maybeTargetId.moveError();
+	}
+
+	auto maybeTargetAddr = decoder.readAddress();
+	if (!maybeTargetAddr) {
+		return maybeTargetAddr.moveError();
+	}
+
+	auto maybeGossip = decoder.readGossipList();
+	if (!maybeGossip) {
+		return maybeGossip.moveError();
+	}
+
+	return Ok(Message{PingRequestMessage{
+			.seqNo         = *maybeSeq,
+			.origin        = *maybeOrigin,
+			.targetId      = *maybeTargetId,
+			.targetAddress = *maybeTargetAddr,
+			.gossip        = maybeGossip.moveResult(),
+	}});
+}
+
+
+Result<Message, Error>
+parseAckMessage(ByteReader& reader) noexcept {
+	Decoder decoder{reader};
+
+	auto maybeSeq = decoder.readUInt32();
+	if (!maybeSeq) {
+		return maybeSeq.moveError();
+	}
+
+	auto maybeResponder = decoder.readNodeInfo();
+	if (!maybeResponder) {
+		return maybeResponder.moveError();
+	}
+
+	auto maybeGossip = decoder.readGossipList();
+	if (!maybeGossip) {
+		return maybeGossip.moveError();
+	}
+
+	auto maybeSample = decoder.readSampleList();
+	if (!maybeSample) {
+		return maybeSample.moveError();
+	}
+
+	return Ok(Message{AckMessage{
+			.seqNo     = *maybeSeq,
+			.responder = *maybeResponder,
+			.gossip    = maybeGossip.moveResult(),
+			.sample    = maybeSample.moveResult(),
+	}});
+}
+
+
+Result<Message, Error>
+parseNackMessage(ByteReader& reader) noexcept {
+	Decoder decoder{reader};
+
+	auto maybeSeq = decoder.readUInt32();
+	if (!maybeSeq) {
+		return maybeSeq.moveError();
+	}
+
+	auto maybeTarget = decoder.readNodeID();
+	if (!maybeTarget) {
+		return maybeTarget.moveError();
+	}
+
+	return Ok(Message{NackMessage{
+			.seqNo    = *maybeSeq,
+			.targetId = *maybeTarget,
+	}});
+}
+
+
+Result<Message, Error>
 parseLeaveMessage(ByteReader& reader) noexcept {
 	Decoder decoder{reader};
 
@@ -136,48 +289,21 @@ parseBroadcastMessage(ByteReader& reader) noexcept {
 
 
 Result<Message, Error>
-parsePingMessage(ByteReader& reader) noexcept {
-	Decoder decoder{reader};
-
-	auto maybeOrigin = decoder.readNodeID();
-	if (!maybeOrigin) {
-		return maybeOrigin.moveError();
+parseBody(Gossip::MessageType type, ByteReader& src) noexcept {
+	switch (type) {
+	case Gossip::MessageType::JoinReq:      return parseJoinRequest(src);
+	case Gossip::MessageType::JoinAck:      return parseJoinAck(src);
+	case Gossip::MessageType::JoinRedirect: return parseJoinRedirect(src);
+	case Gossip::MessageType::JoinNak:      return parseConnectRejected(src);
+	case Gossip::MessageType::Ping:         return parsePingMessage(src);
+	case Gossip::MessageType::PingReq:      return parsePingRequestMessage(src);
+	case Gossip::MessageType::Ack:          return parseAckMessage(src);
+	case Gossip::MessageType::Nack:         return parseNackMessage(src);
+	case Gossip::MessageType::Leave:        return parseLeaveMessage(src);
+	case Gossip::MessageType::Broadcast:    return parseBroadcastMessage(src);
 	}
 
-	auto maybeTarget = decoder.readNodeID();
-	if (!maybeTarget) {
-		return maybeTarget.moveError();
-	}
-
-	auto maybeTtl = decoder.readUInt8();
-	if (!maybeTtl) {
-		return maybeTtl.moveError();
-	}
-
-	return Ok(Message{PingMessage{.originId = *maybeOrigin, .targetId = *maybeTarget, .ttl = *maybeTtl}});
-}
-
-
-Result<Message, Error>
-parsePongMessage(ByteReader& reader) noexcept {
-	Decoder decoder{reader};
-
-	auto maybeOrigin = decoder.readNodeID();
-	if (!maybeOrigin) {
-		return maybeOrigin.moveError();
-	}
-
-	auto maybeTarget = decoder.readNodeInfo();
-	if (!maybeTarget) {
-		return maybeTarget.moveError();
-	}
-
-	auto maybeTtl = decoder.readUInt8();
-	if (!maybeTtl) {
-		return maybeTtl.moveError();
-	}
-
-	return Ok(Message{PongMessage{.originId = *maybeOrigin, .targetInfo = *maybeTarget, .ttl = *maybeTtl}});
+	return makeError(TribeError::InvalidMessage, "MessageParser::parse");
 }
 
 }  // anonymous namespace
@@ -189,45 +315,78 @@ MessageParser::parseMessageHeader(ByteReader& src) const noexcept {
 		return makeError(TribeError::TruncatedMessage, "MessageParser::parseMessageHeader");
 	}
 
-	byte messageBytecode = 0;
-	if (auto const res = src.readLE(messageBytecode); !res) {
-		return makeError(TribeError::TruncatedMessage, "MessageParser::parseMessageHeader");
+	Decoder decoder{src};
+
+	auto maybeVersion = decoder.readUInt8();
+	if (!maybeVersion) {
+		return maybeVersion.moveError();
+	}
+	if (*maybeVersion != Gossip::ProtocolVersion) {
+		return makeError(TribeError::UnsupportedVersion, "MessageParser::parseMessageHeader");
 	}
 
-	auto const type = static_cast<Gossip::MessageType>(messageBytecode);
+	auto maybeBytecode = decoder.readUInt8();
+	if (!maybeBytecode) {
+		return maybeBytecode.moveError();
+	}
+
+	auto maybeClusterId = decoder.readUInt32();
+	if (!maybeClusterId) {
+		return maybeClusterId.moveError();
+	}
+
+	auto const type = static_cast<Gossip::MessageType>(*maybeBytecode);
 	switch (type) {
 	case Gossip::MessageType::JoinReq:
 	case Gossip::MessageType::JoinAck:
 	case Gossip::MessageType::JoinRedirect:
 	case Gossip::MessageType::JoinNak:
+	case Gossip::MessageType::Ping:
+	case Gossip::MessageType::PingReq:
+	case Gossip::MessageType::Ack:
+	case Gossip::MessageType::Nack:
 	case Gossip::MessageType::Leave:
-	case Gossip::MessageType::PingDirect:
-	case Gossip::MessageType::PongDirect:
 	case Gossip::MessageType::Broadcast:
-		return Ok(Gossip::MessageHeader{type});
+		return Ok(Gossip::MessageHeader{
+				.version   = *maybeVersion,
+				.type      = type,
+				.clusterId = GroupID{.value = *maybeClusterId},
+		});
 	}
 
 	return makeError(TribeError::InvalidMessage, "MessageParser::parseMessageHeader");
 }
 
 
-Result<Message, Error>
-MessageParser::parse(ByteReader& src) const noexcept {
+Result<Envelope, Error>
+MessageParser::parseEnvelope(ByteReader& src) const noexcept {
 	auto maybeHeader = parseMessageHeader(src);
 	if (!maybeHeader) {
 		return maybeHeader.moveError();
 	}
 
-	switch ((*maybeHeader).type) {
-	case Gossip::MessageType::JoinReq:      return parseJoinRequest(src);
-	case Gossip::MessageType::JoinAck:      return parseJoinAck(src);
-	case Gossip::MessageType::JoinRedirect: return parseJoinRedirect(src);
-	case Gossip::MessageType::JoinNak:      return parseConnectRejected(src);
-	case Gossip::MessageType::Leave:        return parseLeaveMessage(src);
-	case Gossip::MessageType::PingDirect:   return parsePingMessage(src);
-	case Gossip::MessageType::PongDirect:   return parsePongMessage(src);
-	case Gossip::MessageType::Broadcast:    return parseBroadcastMessage(src);
+	auto maybeMsg = parseBody((*maybeHeader).type, src);
+	if (!maybeMsg) {
+		return maybeMsg.moveError();
 	}
 
-	return makeError(TribeError::InvalidMessage, "MessageParser::parse");
+	return Ok(Envelope{
+			.clusterId = (*maybeHeader).clusterId,
+			.message   = maybeMsg.moveResult(),
+	});
+}
+
+
+Result<Message, Error>
+MessageParser::parse(ByteReader& src, GroupID expectedCluster) const noexcept {
+	auto maybeEnv = parseEnvelope(src);
+	if (!maybeEnv) {
+		return maybeEnv.moveError();
+	}
+
+	if ((*maybeEnv).clusterId != expectedCluster) {
+		return makeError(TribeError::ClusterMismatch, "MessageParser::parse");
+	}
+
+	return Ok(mv((*maybeEnv).message));
 }

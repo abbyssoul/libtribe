@@ -16,7 +16,7 @@
 /*******************************************************************************
  * libtribe: Gossip Message Writer
  *	@file		src/protocol/messageWriter.cpp
- *	@brief		Zero-allocation gossip wire encoder implementation
+ *	@brief		Zero-allocation versioned gossip wire encoder implementation
  ******************************************************************************/
 #include "tribe/protocol/messageWriter.hpp"
 
@@ -30,8 +30,15 @@ using namespace tribe;
 namespace /* anonymous */ {
 
 Result<void, Error>
-writeHeader(Encoder& encoder, Gossip::MessageType messageType) noexcept {
-	return encoder.write(static_cast<byte>(messageType));
+writeHeader(Encoder& encoder, Gossip::MessageType messageType, GroupID clusterId) noexcept {
+	if (auto res = encoder.write(Gossip::ProtocolVersion); !res) {
+		return res;
+	}
+	if (auto res = encoder.write(static_cast<byte>(messageType)); !res) {
+		return res;
+	}
+
+	return encoder.write(clusterId.value);
 }
 
 }  // anonymous namespace
@@ -41,7 +48,7 @@ Result<void, Error>
 MessageWriter::write(BroadcastMessage const& message) noexcept {
 	Encoder encode{_writer};
 
-	if (auto res = writeHeader(encode, Gossip::MessageType::Broadcast); !res) {
+	if (auto res = writeHeader(encode, Gossip::MessageType::Broadcast, _clusterId); !res) {
 		return res;
 	}
 
@@ -53,7 +60,7 @@ Result<void, Error>
 MessageWriter::write(ConnectRequest const& message) noexcept {
 	Encoder encode{_writer};
 
-	if (auto res = writeHeader(encode, Gossip::MessageType::JoinReq); !res) {
+	if (auto res = writeHeader(encode, Gossip::MessageType::JoinReq, _clusterId); !res) {
 		return res;
 	}
 	if (auto res = encode.write(message.nodeInfo); !res) {
@@ -71,14 +78,23 @@ Result<void, Error>
 MessageWriter::write(ConnectResponseAck const& message) noexcept {
 	Encoder encode{_writer};
 
-	if (auto res = writeHeader(encode, Gossip::MessageType::JoinAck); !res) {
+	if (auto res = writeHeader(encode, Gossip::MessageType::JoinAck, _clusterId); !res) {
 		return res;
 	}
 	if (auto res = encode.write(message.token); !res) {
 		return res;
 	}
+	if (auto res = encode.write(message.self); !res) {
+		return res;
+	}
+	if (auto res = encode.write(message.peerCount); !res) {
+		return res;
+	}
+	if (auto res = encode.write(message.capacity); !res) {
+		return res;
+	}
 
-	return encode.write(message.self);
+	return encode.write(message.sample);
 }
 
 
@@ -86,7 +102,7 @@ Result<void, Error>
 MessageWriter::write(ConnectResponseRedirect const& message) noexcept {
 	Encoder encode{_writer};
 
-	if (auto res = writeHeader(encode, Gossip::MessageType::JoinRedirect); !res) {
+	if (auto res = writeHeader(encode, Gossip::MessageType::JoinRedirect, _clusterId); !res) {
 		return res;
 	}
 	if (auto res = encode.write(message.altAddress); !res) {
@@ -101,7 +117,7 @@ Result<void, Error>
 MessageWriter::write(ConnectResponseRejected const& message) noexcept {
 	Encoder encode{_writer};
 
-	if (auto res = writeHeader(encode, Gossip::MessageType::JoinNak); !res) {
+	if (auto res = writeHeader(encode, Gossip::MessageType::JoinNak, _clusterId); !res) {
 		return res;
 	}
 
@@ -110,10 +126,94 @@ MessageWriter::write(ConnectResponseRejected const& message) noexcept {
 
 
 Result<void, Error>
+MessageWriter::write(PingMessage const& message) noexcept {
+	Encoder encode{_writer};
+
+	if (auto res = writeHeader(encode, Gossip::MessageType::Ping, _clusterId); !res) {
+		return res;
+	}
+	if (auto res = encode.write(message.seqNo); !res) {
+		return res;
+	}
+	if (auto res = encode.write(message.origin); !res) {
+		return res;
+	}
+	if (auto res = encode.write(message.targetId); !res) {
+		return res;
+	}
+	if (auto res = encode.write(message.gossip); !res) {
+		return res;
+	}
+
+	return encode.write(message.sample);
+}
+
+
+Result<void, Error>
+MessageWriter::write(PingRequestMessage const& message) noexcept {
+	Encoder encode{_writer};
+
+	if (auto res = writeHeader(encode, Gossip::MessageType::PingReq, _clusterId); !res) {
+		return res;
+	}
+	if (auto res = encode.write(message.seqNo); !res) {
+		return res;
+	}
+	if (auto res = encode.write(message.origin); !res) {
+		return res;
+	}
+	if (auto res = encode.write(message.targetId); !res) {
+		return res;
+	}
+	if (auto res = encode.write(message.targetAddress); !res) {
+		return res;
+	}
+
+	return encode.write(message.gossip);
+}
+
+
+Result<void, Error>
+MessageWriter::write(AckMessage const& message) noexcept {
+	Encoder encode{_writer};
+
+	if (auto res = writeHeader(encode, Gossip::MessageType::Ack, _clusterId); !res) {
+		return res;
+	}
+	if (auto res = encode.write(message.seqNo); !res) {
+		return res;
+	}
+	if (auto res = encode.write(message.responder); !res) {
+		return res;
+	}
+	if (auto res = encode.write(message.gossip); !res) {
+		return res;
+	}
+
+	return encode.write(message.sample);
+}
+
+
+Result<void, Error>
+MessageWriter::write(NackMessage const& message) noexcept {
+	Encoder encode{_writer};
+
+	if (auto res = writeHeader(encode, Gossip::MessageType::Nack, _clusterId); !res) {
+		return res;
+	}
+	if (auto res = encode.write(message.seqNo); !res) {
+		return res;
+	}
+
+	return encode.write(message.targetId);
+}
+
+
+Result<void, Error>
 MessageWriter::write(LeaveMessage const& message) noexcept {
 	Encoder encode{_writer};
 
-	if (auto res = writeHeader(encode, Gossip::MessageType::Leave); !res) {
+	if (auto res = writeHeader(encode, Gossip::MessageType::Leave, _clusterId); !res) {
 		return res;
 	}
 	if (auto res = encode.write(message.nodeInfo); !res) {
@@ -121,42 +221,6 @@ MessageWriter::write(LeaveMessage const& message) noexcept {
 	}
 
 	return encode.write(message.token);
-}
-
-
-Result<void, Error>
-MessageWriter::write(PingMessage const& message) noexcept {
-	Encoder encode{_writer};
-
-	if (auto res = writeHeader(encode, Gossip::MessageType::PingDirect); !res) {
-		return res;
-	}
-	if (auto res = encode.write(message.originId); !res) {
-		return res;
-	}
-	if (auto res = encode.write(message.targetId); !res) {
-		return res;
-	}
-
-	return encode.write(message.ttl);
-}
-
-
-Result<void, Error>
-MessageWriter::write(PongMessage const& message) noexcept {
-	Encoder encode{_writer};
-
-	if (auto res = writeHeader(encode, Gossip::MessageType::PongDirect); !res) {
-		return res;
-	}
-	if (auto res = encode.write(message.originId); !res) {
-		return res;
-	}
-	if (auto res = encode.write(message.targetInfo); !res) {
-		return res;
-	}
-
-	return encode.write(message.ttl);
 }
 
 

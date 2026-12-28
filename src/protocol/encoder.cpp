@@ -163,4 +163,75 @@ Encoder::write(Error error) noexcept {
 	return write(error.tag());
 }
 
+
+Result<void, Error>
+Encoder::write(GossipItem const& item) noexcept {
+	if (auto res = write(static_cast<uint8>(item.kind)); !res) {
+		return res;
+	}
+	if (auto res = write(item.node); !res) {
+		return res;
+	}
+	if (auto res = write(item.from); !res) {
+		return res;
+	}
+
+	auto const hasAddr = !item.address.empty();
+	if (auto res = write(static_cast<uint8>(hasAddr ? 1U : 0U)); !res) {
+		return res;
+	}
+	if (hasAddr) {
+		return write(item.address);
+	}
+
+	return Ok();
+}
+
+
+Result<void, Error>
+Encoder::write(GossipList const& list) noexcept {
+	auto const count = narrow_cast<uint8>(list.size());
+	if (auto res = write(count); !res) {
+		return res;
+	}
+
+	for (auto const& item : list) {
+		if (auto res = write(item); !res) {
+			return res;
+		}
+	}
+
+	return Ok();
+}
+
+
+Result<void, Error>
+Encoder::write(PeerSample const& sample) noexcept {
+	if (auto res = write(sample.node); !res) {
+		return res;
+	}
+	if (auto res = write(sample.age); !res) {
+		return res;
+	}
+
+	return write(sample.address);
+}
+
+
+Result<void, Error>
+Encoder::write(SampleList const& list) noexcept {
+	auto const count = narrow_cast<uint8>(list.size());
+	if (auto res = write(count); !res) {
+		return res;
+	}
+
+	for (auto const& sample : list) {
+		if (auto res = write(sample); !res) {
+			return res;
+		}
+	}
+
+	return Ok();
+}
+
 }  // End of namespace tribe

@@ -34,14 +34,16 @@ namespace /* anonymous */ {
 constexpr StringView
 errorDescription(int code) noexcept {
 	switch (static_cast<TribeError>(code)) {
-	case TribeError::InvalidMessage:   return "Invalid gossip message";
-	case TribeError::TruncatedMessage: return "Truncated gossip message";
-	case TribeError::InvalidAddress:   return "Invalid network address";
-	case TribeError::BufferOverflow:   return "Output buffer overflow";
-	case TribeError::CapacityExceeded: return "Fixed table capacity exceeded";
-	case TribeError::Unauthorized:     return "Unauthorized join request";
-	case TribeError::Forbidden:        return "Joining is forbidden";
-	case TribeError::Overloaded:       return "Node peer capacity is full";
+	case TribeError::InvalidMessage:     return "Invalid gossip message";
+	case TribeError::TruncatedMessage:   return "Truncated gossip message";
+	case TribeError::InvalidAddress:     return "Invalid network address";
+	case TribeError::BufferOverflow:     return "Output buffer overflow";
+	case TribeError::CapacityExceeded:   return "Fixed table capacity exceeded";
+	case TribeError::UnsupportedVersion: return "Unsupported wire protocol version";
+	case TribeError::ClusterMismatch:    return "Cluster identifier mismatch";
+	case TribeError::Unauthorized:       return "Unauthorized join request";
+	case TribeError::Forbidden:          return "Joining is forbidden";
+	case TribeError::Overloaded:         return "Node peer capacity is full";
 	}
 
 	return "Unknown tribe error";
@@ -61,7 +63,7 @@ struct TribeErrorDomain final : ErrorDomain {
 };
 
 TribeErrorDomain tribeErrorDomain;
-auto const		 tribeErrorDomainId = registerErrorDomain(ErrorCategory, tribeErrorDomain);
+auto const       tribeErrorDomainId = registerErrorDomain(ErrorCategory, tribeErrorDomain);
 
 }  // anonymous namespace
 

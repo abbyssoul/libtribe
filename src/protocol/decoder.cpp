@@ -21,7 +21,6 @@
 #include "decoder.hpp"
 
 #include "tribe/errorDomain.hpp"
-#include "tribe/protocol/gossip.hpp"
 
 #include <solace/utils.hpp>
 
@@ -124,7 +123,7 @@ Decoder::readNodeID() noexcept {
 		return maybeId.moveError();
 	}
 
-	return Ok(NodeID{*maybeId});
+	return Ok(NodeID{.value = *maybeId});
 }
 
 
@@ -140,7 +139,7 @@ Decoder::readNodeInfo() noexcept {
 		return maybeGen.moveError();
 	}
 
-	return Ok(NodeInfo{*maybeId, *maybeGen});
+	return Ok(NodeInfo{.id = *maybeId, .gen = *maybeGen});
 }
 
 
@@ -205,6 +204,138 @@ Decoder::readError() noexcept {
 	}
 
 	return Ok(WireError{Error{static_cast<AtomValue>(*maybeDomain), static_cast<int>(*maybeCode), *maybeTag}});
+}
+
+
+Result<GossipItem, Error>
+Decoder::readGossipItem() noexcept {
+	auto maybeKind = readUInt8();
+	if (!maybeKind) {
+		return maybeKind.moveError();
+	}
+
+	auto const kind = static_cast<GossipKind>(*maybeKind);
+	switch (kind) {
+	case GossipKind::Alive:
+	case GossipKind::Suspect:
+	case GossipKind::Dead:
+	case GossipKind::Left:
+		break;
+	default:
+		return makeError(TribeError::InvalidMessage, "Decoder::readGossipItem");
+	}
+
+	auto maybeNode = readNodeInfo();
+	if (!maybeNode) {
+		return maybeNode.moveError();
+	}
+
+	auto maybeFrom = readNodeID();
+	if (!maybeFrom) {
+		return maybeFrom.moveError();
+	}
+
+	auto maybeHasAddr = readUInt8();
+	if (!maybeHasAddr) {
+		return maybeHasAddr.moveError();
+	}
+
+	Address addr{};
+	if (*maybeHasAddr == 1) {
+		auto maybeAddr = readAddress();
+		if (!maybeAddr) {
+			return maybeAddr.moveError();
+		}
+		addr = *maybeAddr;
+	} else if (*maybeHasAddr != 0) {
+		return makeError(TribeError::InvalidMessage, "Decoder::readGossipItem");
+	}
+
+	return Ok(GossipItem{
+			.kind    = kind,
+			.node    = *maybeNode,
+			.from    = *maybeFrom,
+			.address = addr,
+	});
+}
+
+
+Result<GossipList, Error>
+Decoder::readGossipList() noexcept {
+	auto maybeCount = readUInt8();
+	if (!maybeCount) {
+		return maybeCount.moveError();
+	}
+
+	auto const count = *maybeCount;
+	if (count > Gossip::MaxGossipPerPacket) {
+		return makeError(TribeError::InvalidMessage, "Decoder::readGossipList");
+	}
+
+	GossipList list{};
+	for (uint8 i = 0; i < count; ++i) {
+		auto maybeItem = readGossipItem();
+		if (!maybeItem) {
+			return maybeItem.moveError();
+		}
+		if (auto res = list.push_back(*maybeItem); !res) {
+			return makeError(TribeError::CapacityExceeded, "Decoder::readGossipList");
+		}
+	}
+
+	return Ok(mv(list));
+}
+
+
+Result<PeerSample, Error>
+Decoder::readPeerSample() noexcept {
+	auto maybeNode = readNodeInfo();
+	if (!maybeNode) {
+		return maybeNode.moveError();
+	}
+
+	auto maybeAge = readUInt16();
+	if (!maybeAge) {
+		return maybeAge.moveError();
+	}
+
+	auto maybeAddr = readAddress();
+	if (!maybeAddr) {
+		return maybeAddr.moveError();
+	}
+
+	return Ok(PeerSample{
+			.node    = *maybeNode,
+			.address = *maybeAddr,
+			.age     = *maybeAge,
+	});
+}
+
+
+Result<SampleList, Error>
+Decoder::readSampleList() noexcept {
+	auto maybeCount = readUInt8();
+	if (!maybeCount) {
+		return maybeCount.moveError();
+	}
+
+	auto const count = *maybeCount;
+	if (count > Gossip::MaxSamplesPerPacket) {
+		return makeError(TribeError::InvalidMessage, "Decoder::readSampleList");
+	}
+
+	SampleList list{};
+	for (uint8 i = 0; i < count; ++i) {
+		auto maybeSample = readPeerSample();
+		if (!maybeSample) {
+			return maybeSample.moveError();
+		}
+		if (auto res = list.push_back(*maybeSample); !res) {
+			return makeError(TribeError::CapacityExceeded, "Decoder::readSampleList");
+		}
+	}
+
+	return Ok(mv(list));
 }
 
 }  // End of namespace tribe

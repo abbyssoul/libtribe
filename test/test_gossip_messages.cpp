@@ -16,11 +16,12 @@
 /*******************************************************************************
  * libtribe Unit Test Suite
  *	@file		test/test_gossip_messages.cpp
- *	@brief		Test suite for tribe::MessageWriter and tribe::MessageParser
+ *	@brief		Test suite for versioned MessageWriter and MessageParser
  ******************************************************************************/
 #include "tribe/protocol/messageParser.hpp"  // Class being tested.
 #include "tribe/protocol/messageWriter.hpp"
 
+#include <solace/byteBuffer.hpp>
 #include <solace/posixErrorDomain.hpp>
 #include <solace/uuid.hpp>
 
@@ -33,11 +34,11 @@ using namespace Solace;
 
 struct TestGossipMessage : public ::testing::Test {
 	template <typename MessageType>
-	Result<MessageType, Error> expectMessage() {
+	Result<MessageType, Error> expectMessage(GroupID cluster = GroupID{.value = 42}) {
 		MessageParser parser{};
-		ByteReader    reader{messageWriter.writer().viewWritten()};
+		ByteReader    reader{buffer};
 
-		auto maybeMessage = parser.parse(reader);
+		auto maybeMessage = parser.parse(reader, cluster);
 		if (!maybeMessage) {
 			ADD_FAILURE() << "Failed to parse message from buffer";
 			return maybeMessage.moveError();
@@ -54,17 +55,12 @@ struct TestGossipMessage : public ::testing::Test {
 		return Ok(std::get<MessageType>(mv(msg)));
 	}
 
-	void SetUp() override {
-		wrapMemory(buffer).fill(0xFF);
-	}
-
 protected:
-	NodeInfo selfNodeInfo{{321}, 19};
-	NodeInfo otherNodeInfo{{7177}, 7};
+	GroupID  clusterId{.value = 42};
+	NodeInfo selfNodeInfo{.id = {321}, .gen = 19};
+	NodeInfo otherNodeInfo{.id = {7177}, .gen = 7};
 
-	byte          buffer[128]{};
-	ByteWriter    writer{wrapMemory(buffer)};
-	MessageWriter messageWriter{writer};
+	ByteBuffer<Gossip::MaxMessageSize> buffer{};
 };
 
 
@@ -72,9 +68,15 @@ TEST_F(TestGossipMessage, connectRequestRoundTrip) {
 	auto const token = makeRandomUUID();
 	byte const authBytes[]{'s', 'e', 'c', 'r', 'e', 't'};
 
-	ASSERT_TRUE(messageWriter.write(ConnectRequest{otherNodeInfo, token.view(), wrapMemory(authBytes)}).isOk());
+	ByteWriter    writer{buffer};
+	MessageWriter msgWriter{writer, clusterId};
+	ASSERT_TRUE(msgWriter.write(ConnectRequest{
+			.nodeInfo = otherNodeInfo,
+			.token    = token.view(),
+			.auth     = wrapMemory(authBytes),
+	}).isOk());
 
-	auto const r = expectMessage<ConnectRequest>();
+	auto const r = expectMessage<ConnectRequest>(clusterId);
 	ASSERT_TRUE(r.isOk());
 	EXPECT_EQ(otherNodeInfo, (*r).nodeInfo);
 	EXPECT_EQ(token.view(), (*r).token);
@@ -82,125 +84,268 @@ TEST_F(TestGossipMessage, connectRequestRoundTrip) {
 }
 
 
-TEST_F(TestGossipMessage, connectResponseAckRoundTrip) {
-	auto const uuid = makeRandomUUID();
-	ASSERT_TRUE(messageWriter.write(ConnectResponseAck{uuid.view(), selfNodeInfo}).isOk());
+TEST_F(TestGossipMessage, connectResponseAckWithSamplesRoundTrip) {
+	auto const token = makeRandomUUID();
+	SampleList samples{};
+	ASSERT_TRUE(samples.push_back(PeerSample{
+			.node    = otherNodeInfo,
+			.address = makeIPv4Address(10, 0, 0, 5, 5670),
+			.age     = 2,
+	}).isOk());
 
-	auto const r = expectMessage<ConnectResponseAck>();
+	ByteWriter    writer{buffer};
+	MessageWriter msgWriter{writer, clusterId};
+	ASSERT_TRUE(msgWriter.write(ConnectResponseAck{
+			.token     = token.view(),
+			.self      = selfNodeInfo,
+			.peerCount = 4,
+			.capacity  = 16,
+			.sample    = samples,
+	}).isOk());
+
+	auto const r = expectMessage<ConnectResponseAck>(clusterId);
 	ASSERT_TRUE(r.isOk());
-	EXPECT_EQ(uuid.view(), (*r).token);
+	EXPECT_EQ(token.view(), (*r).token);
 	EXPECT_EQ(selfNodeInfo, (*r).self);
+	EXPECT_EQ(4U, (*r).peerCount);
+	EXPECT_EQ(16U, (*r).capacity);
+	ASSERT_EQ(1U, (*r).sample.size());
+	EXPECT_EQ(samples[0], (*r).sample[0]);
 }
 
 
-TEST_F(TestGossipMessage, connectResponseRedirectIPv4AndIPv6RoundTrip) {
+TEST_F(TestGossipMessage, connectResponseRedirectAndRejectedRoundTrip) {
 	auto const altIPv4 = tryParseAddress("10.1.1.3:12483").unwrap();
 	auto const reason  = Solace::makeError(BasicError::Overflow, "server full");
 
-	ASSERT_TRUE(messageWriter.write(ConnectResponseRedirect{altIPv4, reason}).isOk());
+	{
+		ByteWriter    writer{buffer};
+		MessageWriter msgWriter{writer, clusterId};
+		ASSERT_TRUE(msgWriter.write(ConnectResponseRedirect{.altAddress = altIPv4, .reason = reason}).isOk());
 
-	auto const r = expectMessage<ConnectResponseRedirect>();
-	ASSERT_TRUE(r.isOk());
-	EXPECT_EQ(altIPv4, (*r).altAddress);
-	EXPECT_EQ(reason, (*r).reason);
-	EXPECT_EQ(StringView{"server full"}, (*r).reason.tag());
+		auto const r = expectMessage<ConnectResponseRedirect>(clusterId);
+		ASSERT_TRUE(r.isOk());
+		EXPECT_EQ(altIPv4, (*r).altAddress);
+		EXPECT_EQ(reason, (*r).reason);
+		EXPECT_EQ(StringView{"server full"}, (*r).reason.tag());
+	}
 
-	writer.clear();
-	auto const altIPv6 = tryParseAddress("[2001:db8::42]:9000").unwrap();
-	ASSERT_TRUE(messageWriter.write(ConnectResponseRedirect{altIPv6, reason}).isOk());
+	{
+		auto const    altIPv6 = tryParseAddress("[2001:db8::42]:9000").unwrap();
+		ByteWriter    writer{buffer};
+		MessageWriter msgWriter{writer, clusterId};
+		ASSERT_TRUE(msgWriter.write(ConnectResponseRedirect{.altAddress = altIPv6, .reason = reason}).isOk());
 
-	auto const r6 = expectMessage<ConnectResponseRedirect>();
-	ASSERT_TRUE(r6.isOk());
-	EXPECT_EQ(altIPv6, (*r6).altAddress);
-	EXPECT_EQ(reason, (*r6).reason);
+		auto const r = expectMessage<ConnectResponseRedirect>(clusterId);
+		ASSERT_TRUE(r.isOk());
+		EXPECT_EQ(altIPv6, (*r).altAddress);
+	}
+
+	{
+		auto const    nakReason = tribe::makeError(TribeError::Forbidden, "closed");
+		ByteWriter    writer{buffer};
+		MessageWriter msgWriter{writer, clusterId};
+		ASSERT_TRUE(msgWriter.write(ConnectResponseRejected{.reason = nakReason}).isOk());
+
+		auto const r = expectMessage<ConnectResponseRejected>(clusterId);
+		ASSERT_TRUE(r.isOk());
+		EXPECT_EQ(nakReason, (*r).reason);
+		EXPECT_EQ(StringView{"closed"}, (*r).reason.tag());
+	}
 }
 
 
-TEST_F(TestGossipMessage, connectResponseRejectedRoundTrip) {
-	auto const reason = tribe::makeError(TribeError::Forbidden, "closed");
-	ASSERT_TRUE(messageWriter.write(ConnectResponseRejected{reason}).isOk());
+TEST_F(TestGossipMessage, pingPingReqAckNackWithPiggybackRoundTrip) {
+	GossipList gossip{};
+	ASSERT_TRUE(gossip.push_back(GossipItem{
+			.kind    = GossipKind::Alive,
+			.node    = otherNodeInfo,
+			.from    = selfNodeInfo.id,
+			.address = makeIPv4Address(10, 0, 0, 9, 5670),
+	}).isOk());
+	ASSERT_TRUE(gossip.push_back(GossipItem{
+			.kind = GossipKind::Suspect,
+			.node = NodeInfo{.id = {99}, .gen = 3},
+			.from = selfNodeInfo.id,
+	}).isOk());
 
-	auto const r = expectMessage<ConnectResponseRejected>();
-	ASSERT_TRUE(r.isOk());
-	EXPECT_EQ(reason, (*r).reason);
-	EXPECT_EQ(StringView{"closed"}, (*r).reason.tag());
+	SampleList samples{};
+	ASSERT_TRUE(samples.push_back(PeerSample{
+			.node    = NodeInfo{.id = {55}, .gen = 2},
+			.address = makeIPv4Address(10, 0, 0, 55, 5670),
+			.age     = 1,
+	}).isOk());
+
+	{
+		ByteWriter    writer{buffer};
+		MessageWriter msgWriter{writer, clusterId};
+		ASSERT_TRUE(msgWriter.write(PingMessage{
+				.seqNo    = 101,
+				.origin   = selfNodeInfo,
+				.targetId = otherNodeInfo.id,
+				.gossip   = gossip,
+				.sample   = samples,
+		}).isOk());
+
+		auto const r = expectMessage<PingMessage>(clusterId);
+		ASSERT_TRUE(r.isOk());
+		EXPECT_EQ(101U, (*r).seqNo);
+		EXPECT_EQ(selfNodeInfo, (*r).origin);
+		EXPECT_EQ(otherNodeInfo.id, (*r).targetId);
+		EXPECT_EQ(gossip, (*r).gossip);
+		EXPECT_EQ(samples, (*r).sample);
+	}
+
+	{
+		auto const    targetAddr = makeIPv4Address(10, 0, 0, 77, 5670);
+		ByteWriter    writer{buffer};
+		MessageWriter msgWriter{writer, clusterId};
+		ASSERT_TRUE(msgWriter.write(PingRequestMessage{
+				.seqNo         = 202,
+				.origin        = selfNodeInfo,
+				.targetId      = otherNodeInfo.id,
+				.targetAddress = targetAddr,
+				.gossip        = gossip,
+		}).isOk());
+
+		auto const r = expectMessage<PingRequestMessage>(clusterId);
+		ASSERT_TRUE(r.isOk());
+		EXPECT_EQ(202U, (*r).seqNo);
+		EXPECT_EQ(targetAddr, (*r).targetAddress);
+		EXPECT_EQ(gossip, (*r).gossip);
+	}
+
+	{
+		ByteWriter    writer{buffer};
+		MessageWriter msgWriter{writer, clusterId};
+		ASSERT_TRUE(msgWriter.write(AckMessage{
+				.seqNo     = 101,
+				.responder = otherNodeInfo,
+				.gossip    = gossip,
+				.sample    = samples,
+		}).isOk());
+
+		auto const r = expectMessage<AckMessage>(clusterId);
+		ASSERT_TRUE(r.isOk());
+		EXPECT_EQ(101U, (*r).seqNo);
+		EXPECT_EQ(otherNodeInfo, (*r).responder);
+		EXPECT_EQ(gossip, (*r).gossip);
+		EXPECT_EQ(samples, (*r).sample);
+	}
+
+	{
+		ByteWriter    writer{buffer};
+		MessageWriter msgWriter{writer, clusterId};
+		ASSERT_TRUE(msgWriter.write(NackMessage{.seqNo = 202, .targetId = otherNodeInfo.id}).isOk());
+
+		auto const r = expectMessage<NackMessage>(clusterId);
+		ASSERT_TRUE(r.isOk());
+		EXPECT_EQ(202U, (*r).seqNo);
+		EXPECT_EQ(otherNodeInfo.id, (*r).targetId);
+	}
 }
 
 
-TEST_F(TestGossipMessage, leaveMessageRoundTrip) {
+TEST_F(TestGossipMessage, leaveAndBroadcastRoundTrip) {
 	auto const token = makeRandomUUID();
-	ASSERT_TRUE(messageWriter.write(LeaveMessage{otherNodeInfo, token.view()}).isOk());
+	{
+		ByteWriter    writer{buffer};
+		MessageWriter msgWriter{writer, clusterId};
+		ASSERT_TRUE(msgWriter.write(LeaveMessage{.nodeInfo = otherNodeInfo, .token = token.view()}).isOk());
 
-	auto const r = expectMessage<LeaveMessage>();
-	ASSERT_TRUE(r.isOk());
-	EXPECT_EQ(otherNodeInfo, (*r).nodeInfo);
-	EXPECT_EQ(token.view(), (*r).token);
+		auto const r = expectMessage<LeaveMessage>(clusterId);
+		ASSERT_TRUE(r.isOk());
+		EXPECT_EQ(otherNodeInfo, (*r).nodeInfo);
+		EXPECT_EQ(token.view(), (*r).token);
+	}
+
+	{
+		ByteWriter    writer{buffer};
+		MessageWriter msgWriter{writer, clusterId};
+		ASSERT_TRUE(msgWriter.write(BroadcastMessage{.nodeInfo = selfNodeInfo}).isOk());
+
+		auto const r = expectMessage<BroadcastMessage>(clusterId);
+		ASSERT_TRUE(r.isOk());
+		EXPECT_EQ(selfNodeInfo, (*r).nodeInfo);
+	}
 }
 
 
-TEST_F(TestGossipMessage, pingAndPongRoundTrip) {
-	ASSERT_TRUE(messageWriter.write(PingMessage{selfNodeInfo.id, otherNodeInfo.id, 3}).isOk());
-	auto const ping = expectMessage<PingMessage>();
-	ASSERT_TRUE(ping.isOk());
-	EXPECT_EQ(selfNodeInfo.id, (*ping).originId);
-	EXPECT_EQ(otherNodeInfo.id, (*ping).targetId);
-	EXPECT_EQ(3U, (*ping).ttl);
-
-	writer.clear();
-	ASSERT_TRUE(messageWriter.write(PongMessage{selfNodeInfo.id, otherNodeInfo, 2}).isOk());
-	auto const pong = expectMessage<PongMessage>();
-	ASSERT_TRUE(pong.isOk());
-	EXPECT_EQ(selfNodeInfo.id, (*pong).originId);
-	EXPECT_EQ(otherNodeInfo, (*pong).targetInfo);
-	EXPECT_EQ(2U, (*pong).ttl);
-}
-
-
-TEST_F(TestGossipMessage, broadcastMessageRoundTrip) {
-	ASSERT_TRUE(messageWriter.write(BroadcastMessage{selfNodeInfo}).isOk());
-
-	auto const r = expectMessage<BroadcastMessage>();
-	ASSERT_TRUE(r.isOk());
-	EXPECT_EQ(selfNodeInfo, (*r).nodeInfo);
-}
-
-
-TEST_F(TestGossipMessage, rejectsUndefinedHeaderBytecodesAndTruncatedPayloads) {
+TEST_F(TestGossipMessage, rejectsBadVersionClusterBytecodeAndTruncation) {
 	MessageParser parser{};
 
-	// Undefined bytecode in the gap between PongDirect (69) and Broadcast (250) must be rejected.
-	byte const    gapBytes[]{100, 0, 0, 0};
-	ByteReader    gapReader{wrapMemory(gapBytes)};
-	auto const    gapRes = parser.parse(gapReader);
-	ASSERT_TRUE(gapRes.isError());
-	EXPECT_EQ(static_cast<int>(TribeError::InvalidMessage), gapRes.getError().value());
+	// Wrong protocol version.
+	{
+		byte const badVer[]{99, static_cast<byte>(Gossip::MessageType::Broadcast), 0, 0, 0, 0, 0, 0, 0, 0};
+		ByteReader reader{wrapMemory(badVer)};
+		auto const res = parser.parse(reader);
+		ASSERT_TRUE(res.isError());
+		EXPECT_EQ(static_cast<int>(TribeError::UnsupportedVersion), res.getError().value());
+	}
 
-	// Truncated ConnectResponseRedirect must fail cleanly.
-	auto const altIPv4 = tryParseAddress("10.1.1.3:12483").unwrap();
-	auto const reason  = tribe::makeError(TribeError::Overloaded, "full");
-	ASSERT_TRUE(messageWriter.write(ConnectResponseRedirect{altIPv4, reason}).isOk());
+	// Wrong cluster ID.
+	{
+		ByteWriter    writer{buffer};
+		MessageWriter msgWriter{writer, GroupID{.value = 7}};
+		ASSERT_TRUE(msgWriter.write(BroadcastMessage{.nodeInfo = selfNodeInfo}).isOk());
 
-	auto const fullView = writer.viewWritten();
-	for (MemoryView::size_type truncatedLen = 0; truncatedLen < fullView.size(); ++truncatedLen) {
-		ByteReader truncatedReader{fullView.slice(0, truncatedLen)};
-		auto const res = parser.parse(truncatedReader);
-		EXPECT_TRUE(res.isError()) << "Expected failure for truncated length " << truncatedLen;
+		ByteReader reader{buffer};
+		auto const res = parser.parse(reader, GroupID{.value = 99});
+		ASSERT_TRUE(res.isError());
+		EXPECT_EQ(static_cast<int>(TribeError::ClusterMismatch), res.getError().value());
+	}
+
+	// Undefined message type bytecode.
+	{
+		byte const badType[]{Gossip::ProtocolVersion, 100, 0, 0, 0, 0, 0, 0};
+		ByteReader reader{wrapMemory(badType)};
+		auto const res = parser.parse(reader);
+		ASSERT_TRUE(res.isError());
+		EXPECT_EQ(static_cast<int>(TribeError::InvalidMessage), res.getError().value());
+	}
+
+	// Every truncated prefix of a PingRequestMessage must fail cleanly.
+	{
+		GossipList gossip{};
+		ASSERT_TRUE(gossip.push_back(GossipItem{
+				.kind    = GossipKind::Alive,
+				.node    = otherNodeInfo,
+				.from    = selfNodeInfo.id,
+				.address = makeIPv4Address(10, 0, 0, 1, 5670),
+		}).isOk());
+
+		ByteWriter    writer{buffer};
+		MessageWriter msgWriter{writer, clusterId};
+		ASSERT_TRUE(msgWriter.write(PingRequestMessage{
+				.seqNo         = 5,
+				.origin        = selfNodeInfo,
+				.targetId      = otherNodeInfo.id,
+				.targetAddress = makeIPv4Address(10, 0, 0, 2, 5670),
+				.gossip        = gossip,
+		}).isOk());
+
+		auto const fullView = buffer.data();
+		for (MemoryView::size_type len = 0; len < fullView.size(); ++len) {
+			ByteReader reader{fullView.slice(0, len)};
+			EXPECT_TRUE(parser.parse(reader, clusterId).isError()) << "Expected failure at len=" << len;
+		}
 	}
 }
 
 
 TEST_F(TestGossipMessage, writerReportsBufferOverflowAndInvalidAddress) {
-	byte          tinyBuf[4]{};
-	ByteWriter    tinyWriter{wrapMemory(tinyBuf)};
-	MessageWriter tinyMsgWriter{tinyWriter};
+	ByteBuffer<4> tinyBuf{};
+	ByteWriter    tinyWriter{tinyBuf};
+	MessageWriter tinyMsgWriter{tinyWriter, clusterId};
 
-	auto const overflowRes = tinyMsgWriter.write(ConnectRequest{otherNodeInfo});
+	auto const overflowRes = tinyMsgWriter.write(ConnectRequest{.nodeInfo = otherNodeInfo});
 	ASSERT_TRUE(overflowRes.isError());
 	EXPECT_EQ(static_cast<int>(TribeError::BufferOverflow), overflowRes.getError().value());
 
-	// Writing an Unspecified address must fail with InvalidAddress.
-	auto const badAddrRes = messageWriter.write(
-			ConnectResponseRedirect{Address{}, tribe::makeError(TribeError::Overloaded, "x")});
+	ByteWriter    writer{buffer};
+	MessageWriter msgWriter{writer, clusterId};
+	auto const    badAddrRes = msgWriter.write(
+			ConnectResponseRedirect{.altAddress = Address{}, .reason = tribe::makeError(TribeError::Overloaded, "x")});
 	ASSERT_TRUE(badAddrRes.isError());
 	EXPECT_EQ(static_cast<int>(TribeError::InvalidAddress), badAddrRes.getError().value());
 }

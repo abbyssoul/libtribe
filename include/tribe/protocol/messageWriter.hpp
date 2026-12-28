@@ -16,7 +16,7 @@
 /*******************************************************************************
  * libtribe: Gossip Message Writer
  *	@file		tribe/protocol/messageWriter.hpp
- *	@brief		Zero-allocation encoder for gossip protocol datagrams
+ *	@brief		Zero-allocation encoder for versioned gossip protocol datagrams
  ******************************************************************************/
 #pragma once
 #ifndef TRIBE_PROTOCOL_MESSAGEWRITER_HPP
@@ -36,25 +36,30 @@ namespace tribe {
  */
 class MessageWriter {
 public:
-	constexpr explicit MessageWriter(Solace::ByteWriter& dest) noexcept
+	constexpr explicit MessageWriter(Solace::ByteWriter& dest, GroupID clusterId = {}) noexcept
 		: _writer{dest}
+		, _clusterId{clusterId}
 	{}
 
-	constexpr Solace::ByteWriter& writer() noexcept { return _writer; }
+	constexpr Solace::ByteWriter&       writer() noexcept { return _writer; }
 	constexpr Solace::ByteWriter const& writer() const noexcept { return _writer; }
+	constexpr GroupID                   clusterId() const noexcept { return _clusterId; }
 
 	[[nodiscard]] Solace::Result<void, Error> write(BroadcastMessage const& message) noexcept;
 	[[nodiscard]] Solace::Result<void, Error> write(ConnectRequest const& message) noexcept;
 	[[nodiscard]] Solace::Result<void, Error> write(ConnectResponseAck const& message) noexcept;
 	[[nodiscard]] Solace::Result<void, Error> write(ConnectResponseRedirect const& message) noexcept;
 	[[nodiscard]] Solace::Result<void, Error> write(ConnectResponseRejected const& message) noexcept;
-	[[nodiscard]] Solace::Result<void, Error> write(LeaveMessage const& message) noexcept;
 	[[nodiscard]] Solace::Result<void, Error> write(PingMessage const& message) noexcept;
-	[[nodiscard]] Solace::Result<void, Error> write(PongMessage const& message) noexcept;
+	[[nodiscard]] Solace::Result<void, Error> write(PingRequestMessage const& message) noexcept;
+	[[nodiscard]] Solace::Result<void, Error> write(AckMessage const& message) noexcept;
+	[[nodiscard]] Solace::Result<void, Error> write(NackMessage const& message) noexcept;
+	[[nodiscard]] Solace::Result<void, Error> write(LeaveMessage const& message) noexcept;
 	[[nodiscard]] Solace::Result<void, Error> write(Message const& message) noexcept;
 
 private:
 	Solace::ByteWriter& _writer;
+	GroupID             _clusterId{};
 };
 
 }  // End of namespace tribe

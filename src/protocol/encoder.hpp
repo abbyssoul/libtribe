@@ -51,6 +51,10 @@ public:
 	[[nodiscard]] Solace::Result<void, Solace::Error> write(NodeInfo node) noexcept;
 	[[nodiscard]] Solace::Result<void, Solace::Error> write(Address const& addr) noexcept;
 	[[nodiscard]] Solace::Result<void, Solace::Error> write(Error error) noexcept;
+	[[nodiscard]] Solace::Result<void, Solace::Error> write(GossipItem const& item) noexcept;
+	[[nodiscard]] Solace::Result<void, Solace::Error> write(GossipList const& list) noexcept;
+	[[nodiscard]] Solace::Result<void, Solace::Error> write(PeerSample const& sample) noexcept;
+	[[nodiscard]] Solace::Result<void, Solace::Error> write(SampleList const& list) noexcept;
 
 private:
 	Solace::ByteWriter& _dest;

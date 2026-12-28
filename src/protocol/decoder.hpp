@@ -22,8 +22,7 @@
 #ifndef TRIBE_PROTOCOL_DECODER_HPP
 #define TRIBE_PROTOCOL_DECODER_HPP
 
-#include "tribe/networkAddress.hpp"
-#include "tribe/nodeInfo.hpp"
+#include "tribe/protocol/gossip.hpp"
 
 #include <solace/byteReader.hpp>
 #include <solace/error.hpp>
@@ -48,16 +47,20 @@ public:
 	Decoder(Decoder const&) = delete;
 	Decoder& operator= (Decoder const&) = delete;
 
-	[[nodiscard]] Solace::Result<Solace::uint8, Solace::Error>		readUInt8() noexcept;
-	[[nodiscard]] Solace::Result<Solace::uint16, Solace::Error>		readUInt16() noexcept;
-	[[nodiscard]] Solace::Result<Solace::uint32, Solace::Error>		readUInt32() noexcept;
-	[[nodiscard]] Solace::Result<Solace::uint64, Solace::Error>		readUInt64() noexcept;
+	[[nodiscard]] Solace::Result<Solace::uint8, Solace::Error>      readUInt8() noexcept;
+	[[nodiscard]] Solace::Result<Solace::uint16, Solace::Error>     readUInt16() noexcept;
+	[[nodiscard]] Solace::Result<Solace::uint32, Solace::Error>     readUInt32() noexcept;
+	[[nodiscard]] Solace::Result<Solace::uint64, Solace::Error>     readUInt64() noexcept;
 	[[nodiscard]] Solace::Result<Solace::StringView, Solace::Error> readStringView() noexcept;
 	[[nodiscard]] Solace::Result<Solace::MemoryView, Solace::Error> readMemoryView() noexcept;
-	[[nodiscard]] Solace::Result<NodeID, Solace::Error>				readNodeID() noexcept;
-	[[nodiscard]] Solace::Result<NodeInfo, Solace::Error>			readNodeInfo() noexcept;
-	[[nodiscard]] Solace::Result<Address, Solace::Error>			readAddress() noexcept;
-	[[nodiscard]] Solace::Result<WireError, Solace::Error>			readError() noexcept;
+	[[nodiscard]] Solace::Result<NodeID, Solace::Error>             readNodeID() noexcept;
+	[[nodiscard]] Solace::Result<NodeInfo, Solace::Error>           readNodeInfo() noexcept;
+	[[nodiscard]] Solace::Result<Address, Solace::Error>            readAddress() noexcept;
+	[[nodiscard]] Solace::Result<WireError, Solace::Error>          readError() noexcept;
+	[[nodiscard]] Solace::Result<GossipItem, Solace::Error>         readGossipItem() noexcept;
+	[[nodiscard]] Solace::Result<GossipList, Solace::Error>         readGossipList() noexcept;
+	[[nodiscard]] Solace::Result<PeerSample, Solace::Error>         readPeerSample() noexcept;
+	[[nodiscard]] Solace::Result<SampleList, Solace::Error>         readSampleList() noexcept;
 
 private:
 	Solace::ByteReader& _src;
