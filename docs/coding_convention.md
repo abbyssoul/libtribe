@@ -36,6 +36,9 @@ Project specifics:
    call `exit`, `abort` or `std::terminate` from library code.
 4. **Let the driver choose where output goes.** Library code never writes to `stdout`, `stderr` or `std::clog`.
    Formatting helpers in `tribe/ostream.hpp` write only to the stream provided by the caller.
+5. **Let the driver own configuration.** Library code never reads configuration files, environment variables,
+   or command-line flags directly. The calling application parses configuration (for example with `libkvic` and
+   `libclime`) and passes plain settings structs into library factories. No hidden file I/O.
 
 ## Formatting
 

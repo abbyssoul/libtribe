@@ -35,7 +35,7 @@ jobs:
         run: bash ci/export-deps.sh
 
       - name: Cppcheck
-        run: make cppcheck CPPCHECK=tools/cppcheck/cppcheck CONAN_FLAGS='-c "libsolace/*:tools.build:skip_test=True" -c "libtextparse/*:tools.build:skip_test=True" -c "libclime/*:tools.build:skip_test=True"'
+        run: make cppcheck CPPCHECK=tools/cppcheck/cppcheck CONAN_FLAGS='-c "libsolace/*:tools.build:skip_test=True" -c "libtextparse/*:tools.build:skip_test=True" -c "libclime/*:tools.build:skip_test=True" -c "libkvic/*:tools.build:skip_test=True"'
 
       - name: Check API documentation
         run: |
