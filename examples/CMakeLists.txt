@@ -1,12 +1,13 @@
 # Build examples
 find_package(libclime CONFIG REQUIRED)
+find_package(libkvic CONFIG REQUIRED)
 find_package(asio CONFIG REQUIRED)
 
 add_executable(message_decoder EXCLUDE_FROM_ALL message_decoder.cpp)
 target_link_libraries(message_decoder PRIVATE ${PROJECT_NAME} libclime::libclime)
 
 add_executable(tribe_peer EXCLUDE_FROM_ALL tribe_peer.cpp)
-target_link_libraries(tribe_peer PRIVATE ${PROJECT_NAME} libclime::libclime asio::asio)
+target_link_libraries(tribe_peer PRIVATE ${PROJECT_NAME} libclime::libclime libkvic::libkvic asio::asio)
 if(WIN32)
     target_link_libraries(tribe_peer PRIVATE ws2_32)
 endif()

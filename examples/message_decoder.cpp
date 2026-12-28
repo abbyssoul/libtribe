@@ -56,6 +56,9 @@ struct GossipMessagePrinter {
 
 	void operator() (ConnectResponseAck const& msg) const {
 		std::cout << "ConnectResponseAck { \"self\": " << msg.self
+				  << ", \"peerCount\": " << msg.peerCount
+				  << ", \"capacity\": " << msg.capacity
+				  << ", \"samples\": " << msg.sample.size()
 				  << ", \"token\": " << msg.token << " }\n";
 	}
 
@@ -68,21 +71,37 @@ struct GossipMessagePrinter {
 		std::cout << "ConnectResponseRejected { \"reason\": " << msg.reason << " }\n";
 	}
 
+	void operator() (PingMessage const& msg) const {
+		std::cout << "PingMessage { \"seqNo\": " << msg.seqNo
+				  << ", \"origin\": " << msg.origin
+				  << ", \"targetId\": " << msg.targetId
+				  << ", \"gossip\": " << msg.gossip.size()
+				  << ", \"samples\": " << msg.sample.size() << " }\n";
+	}
+
+	void operator() (PingRequestMessage const& msg) const {
+		std::cout << "PingRequestMessage { \"seqNo\": " << msg.seqNo
+				  << ", \"origin\": " << msg.origin
+				  << ", \"targetId\": " << msg.targetId
+				  << ", \"targetAddress\": " << msg.targetAddress
+				  << ", \"gossip\": " << msg.gossip.size() << " }\n";
+	}
+
+	void operator() (AckMessage const& msg) const {
+		std::cout << "AckMessage { \"seqNo\": " << msg.seqNo
+				  << ", \"responder\": " << msg.responder
+				  << ", \"gossip\": " << msg.gossip.size()
+				  << ", \"samples\": " << msg.sample.size() << " }\n";
+	}
+
+	void operator() (NackMessage const& msg) const {
+		std::cout << "NackMessage { \"seqNo\": " << msg.seqNo
+				  << ", \"targetId\": " << msg.targetId << " }\n";
+	}
+
 	void operator() (LeaveMessage const& msg) const {
 		std::cout << "LeaveMessage { \"nodeInfo\": " << msg.nodeInfo
 				  << ", \"token\": " << msg.token << " }\n";
-	}
-
-	void operator() (PingMessage const& msg) const {
-		std::cout << "PingMessage { \"originId\": " << msg.originId
-				  << ", \"targetId\": " << msg.targetId
-				  << ", \"ttl\": " << static_cast<uint32>(msg.ttl) << " }\n";
-	}
-
-	void operator() (PongMessage const& msg) const {
-		std::cout << "PongMessage { \"originId\": " << msg.originId
-				  << ", \"targetInfo\": " << msg.targetInfo
-				  << ", \"ttl\": " << static_cast<uint32>(msg.ttl) << " }\n";
 	}
 
 	void operator() (BroadcastMessage const& msg) const {
@@ -105,14 +124,15 @@ readAndPrintMessage(std::istream& input, MemoryResource& memBuffer, MessageParse
 	}
 
 	ByteReader reader{memBuffer.view().slice(0, static_cast<MemoryView::size_type>(bytesRead))};
-	auto const maybeMessage = parser.parse(reader);
-	if (!maybeMessage) {
-		std::cerr << "Error: Failed to parse message: " << maybeMessage.getError() << '\n';
+	auto const maybeEnvelope = parser.parseEnvelope(reader);
+	if (!maybeEnvelope) {
+		std::cerr << "Error: Failed to parse message: " << maybeEnvelope.getError() << '\n';
 
 		return false;
 	}
 
-	std::visit(GossipMessagePrinter{}, *maybeMessage);
+	std::cout << "[cluster=" << (*maybeEnvelope).clusterId.value << "] ";
+	std::visit(GossipMessagePrinter{}, (*maybeEnvelope).message);
 
 	return true;
 }

@@ -14,9 +14,9 @@
 *  limitations under the License.
 */
 /*******************************************************************************
- * libtribe Example: Asio UDP Peer Node
+ * libtribe Example: Asio UDP Partial-View SWIM Peer Node
  *	@file		examples/tribe_peer.cpp
- *	@brief		Live partial-view SWIM peer using standalone Asio and libclime
+ *	@brief		Driver combining TribeEngine, standalone Asio, libclime, libkvic and HMAC-SHA256
  ******************************************************************************/
 #include "tribe/ostream.hpp"
 #include "tribe/protocol/messageParser.hpp"
@@ -24,10 +24,11 @@
 #include "tribe/tribe.hpp"
 
 #include <clime/parser.hpp>
+#include <kvic/kvic.hpp>
 #include <solace/byteBuffer.hpp>
+#include <solace/hashing/sha2.hpp>
 #include <solace/inplaceVector.hpp>
 #include <solace/output_utils.hpp>
-#include <solace/uuid.hpp>
 #include <solace/version.hpp>
 
 #include <asio/io_context.hpp>
@@ -35,11 +36,12 @@
 #include <asio/signal_set.hpp>
 #include <asio/steady_timer.hpp>
 
-#include <array>
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
+#include <string>
 
 
 using namespace Solace;
@@ -49,46 +51,87 @@ using namespace tribe;
 namespace /* anonymous */ {
 
 Version const         AppVersion{0, 1, 0};
-constexpr std::size_t MaxCliSeeds      = 16;
-constexpr std::size_t MaxTrackedPeers  = 128;
+constexpr std::size_t MaxCliSeeds       = 16;
+constexpr std::size_t HmacTagSize       = 32;
+constexpr std::size_t MaxWireDatagram   = Gossip::MaxMessageSize + HmacTagSize;
 
-/// All CLI configuration options for tribe_peer.
+/// Driver-owned configuration loaded from optional libkvic .cfg file and overridden by libclime CLI flags.
 struct PeerConfig {
-	uint32                               nodeId{1};
-	StringView                           bindText{"127.0.0.1:0"};
-	uint32                               maxPeers{8};
-	uint32                               maxSeeds{16};
-	uint32                               samplingRate{3};
-	uint32                               intervalMs{1000};
-	float32                              decayRate{0.3f};
-	uint16                               peerTtl{5};
-	uint16                               seedTtl{10};
-	uint32                               durationMs{0};
-	bool                                 allowRedirect{false};
-	bool                                 promiscuous{false};
-	bool                                 allowJoin{true};
-	bool                                 noLeave{false};
-	InplaceVector<Address, MaxCliSeeds>  seeds{};
+	StringView                          configFile{};
+	uint32                              clusterId{1};
+	uint32                              nodeId{1};
+	StringView                          bindText{"127.0.0.1:0"};
+	StringView                          clusterSecret{};
+	uint32                              maxPeers{8};
+	uint32                              targetPeers{6};
+	uint32                              maxSeeds{16};
+	uint32                              probeIntervalMs{500};
+	uint32                              ackTimeoutMs{200};
+	uint32                              suspicionMult{2};
+	uint32                              suspicionMaxMult{3};
+	uint32                              indirectProbes{2};
+	uint32                              samplingRate{3};
+	uint32                              seedRetryMs{500};
+	uint32                              durationMs{0};
+	bool                                allowRedirect{true};
+	bool                                promiscuous{true};
+	bool                                allowJoin{true};
+	bool                                noLeave{false};
+	InplaceVector<Address, MaxCliSeeds> seeds{};
 };
 
-struct MemberSnapshot {
-	NodeID      id{};
-	Address     address{};
-	Peer::State state{Peer::State::Alive};
-};
 
-using SnapshotList = InplaceVector<MemberSnapshot, MaxTrackedPeers>;
+/// Compute RFC 2104 HMAC-SHA256 over @p payload using @p key (using libsolace's built-in Sha256).
+ByteBuffer<HmacTagSize>
+computeHmacSha256(MemoryView key, MemoryView payload) {
+	constexpr std::size_t BlockSize = 64;
+	byte                  keyBlock[BlockSize]{};
 
-
-char const*
-stateName(Peer::State state) noexcept {
-	switch (state) {
-	case Peer::State::Alive:     return "Alive";
-	case Peer::State::Suspected: return "Suspected";
-	case Peer::State::Dead:      return "Dead";
+	if (key.size() > BlockSize) {
+		hashing::Sha256 kh;
+		kh.update(key);
+		auto const digest = kh.digest();
+		for (std::size_t i = 0; i < HmacTagSize; ++i) {
+			keyBlock[i] = digest.view()[i];
+		}
+	} else {
+		for (std::size_t i = 0; i < key.size(); ++i) {
+			keyBlock[i] = key[i];
+		}
 	}
 
-	return "Unknown";
+	byte ipad[BlockSize]{};
+	byte opad[BlockSize]{};
+	for (std::size_t i = 0; i < BlockSize; ++i) {
+		ipad[i] = static_cast<byte>(keyBlock[i] ^ 0x36U);
+		opad[i] = static_cast<byte>(keyBlock[i] ^ 0x5CU);
+	}
+
+	hashing::Sha256 inner;
+	inner.update(wrapMemory(ipad, BlockSize));
+	inner.update(payload);
+	auto const innerDigest = inner.digest();
+
+	hashing::Sha256 outer;
+	outer.update(wrapMemory(opad, BlockSize));
+	outer.update(innerDigest.view());
+	auto const outerDigest = outer.digest();
+
+	return ByteBuffer<HmacTagSize>{outerDigest.view()};
+}
+
+
+bool
+constantTimeEquals(MemoryView lhs, MemoryView rhs) noexcept {
+	if (lhs.size() != rhs.size()) {
+		return false;
+	}
+	byte diff = 0;
+	for (MemoryView::size_type i = 0; i < lhs.size(); ++i) {
+		diff |= static_cast<byte>(lhs[i] ^ rhs[i]);
+	}
+
+	return diff == 0;
 }
 
 
@@ -131,38 +174,113 @@ fromAsioEndpoint(asio::ip::udp::endpoint const& ep) noexcept {
 }
 
 
+/// Load base defaults from a libkvic config file; backing storage is returned in @p storage so views stay alive.
+bool
+loadConfigFile(StringView path, std::string& storage, PeerConfig& config) {
+	std::string const pathStr{path.data(), path.size()};
+	std::ifstream     file{pathStr, std::ios::binary};
+	if (!file) {
+		std::cerr << "Failed to open config file: " << pathStr << '\n';
+
+		return false;
+	}
+
+	storage.assign(std::istreambuf_iterator<char>{file}, std::istreambuf_iterator<char>{});
+	auto const maybeParsed = kvic::parseConfig(StringView{storage.data(), storage.size()});
+	if (!maybeParsed) {
+		std::cerr << "Failed to parse config file '" << pathStr << "': " << maybeParsed.getError() << '\n';
+
+		return false;
+	}
+
+	auto const& cfg = *maybeParsed;
+	if (auto v = cfg.getAs<uint32>("cluster-id"); v)       { config.clusterId = *v; }
+	if (auto v = cfg.getAs<uint32>("node-id"); v)          { config.nodeId = *v; }
+	if (auto v = cfg.get("bind"); v)                       { config.bindText = *v; }
+	if (auto v = cfg.get("cluster-secret"); v)             { config.clusterSecret = *v; }
+	if (auto v = cfg.getAs<uint32>("max-peers"); v)        { config.maxPeers = *v; }
+	if (auto v = cfg.getAs<uint32>("target-peers"); v)     { config.targetPeers = *v; }
+	if (auto v = cfg.getAs<uint32>("max-seeds"); v)        { config.maxSeeds = *v; }
+	if (auto v = cfg.getAs<uint32>("probe-interval-ms"); v) { config.probeIntervalMs = *v; }
+	if (auto v = cfg.getAs<uint32>("ack-timeout-ms"); v)   { config.ackTimeoutMs = *v; }
+	if (auto v = cfg.getAs<uint32>("suspicion-mult"); v)   { config.suspicionMult = *v; }
+	if (auto v = cfg.getAs<uint32>("suspicion-max-mult"); v) { config.suspicionMaxMult = *v; }
+	if (auto v = cfg.getAs<uint32>("indirect-probes"); v)  { config.indirectProbes = *v; }
+	if (auto v = cfg.getAs<uint32>("sample"); v)           { config.samplingRate = *v; }
+	if (auto v = cfg.getAs<uint32>("seed-retry-ms"); v)    { config.seedRetryMs = *v; }
+	if (auto v = cfg.getAs<uint32>("duration-ms"); v)      { config.durationMs = *v; }
+	if (auto v = cfg.getAs<bool>("allow-redirect"); v)     { config.allowRedirect = *v; }
+	if (auto v = cfg.getAs<bool>("promiscuous"); v)        { config.promiscuous = *v; }
+	if (auto v = cfg.getAs<bool>("allow-join"); v)         { config.allowJoin = *v; }
+	if (auto v = cfg.getAs<bool>("no-leave"); v)           { config.noLeave = *v; }
+
+	for (auto const& entry : cfg) {
+		if (entry.key == StringView{"seed"}) {
+			auto const maybeSeed = tryParseAddress(entry.value);
+			if (!maybeSeed) {
+				std::cerr << "Invalid seed in config file: '" << entry.value << "'\n";
+
+				return false;
+			}
+			static_cast<void>(config.seeds.push_back(*maybeSeed));
+		}
+	}
+
+	return true;
+}
+
+
 class AsioTribeNode {
 public:
 	AsioTribeNode(asio::io_context& io,
 				  Address const& bindAddr,
-				  TribeModel&& model,
-				  uint32 intervalMs,
-				  bool sendLeaveOnStop)
+				  MembershipSettings const& settings,
+				  NodeInfo selfInfo,
+				  StringView clusterSecret,
+				  bool sendLeaveOnStop,
+				  InplaceVector<Address, MaxCliSeeds> const& initialSeeds)
 		: _socket{io}
-		, _tickTimer{io}
-		, _model{mv(model)}
-		, _intervalMs{intervalMs}
+		, _deadlineTimer{io}
+		, _startTime{std::chrono::steady_clock::now()}
+		, _clusterId{settings.clusterId}
+		, _clusterSecret{clusterSecret}
 		, _sendLeaveOnStop{sendLeaveOnStop} {
 		auto const ep = toAsioEndpoint(bindAddr);
 		_socket.open(ep.protocol());
 		_socket.set_option(asio::ip::udp::socket::reuse_address(true));
 		_socket.bind(ep);
 		_boundAddress = fromAsioEndpoint(_socket.local_endpoint());
+
+		auto const rngSeed = (static_cast<uint64>(selfInfo.id.value) << 32U) ^ _boundAddress.port ^ 0x517CC1B727220A95ULL;
+		auto maybeEngine = makeTribeEngine(selfInfo, _boundAddress, settings, rngSeed);
+		if (!maybeEngine) {
+			throw std::runtime_error{"Failed to allocate TribeEngine"};
+		}
+		_engine = maybeEngine.moveResult();
+
+		for (auto const& seedAddr : initialSeeds) {
+			static_cast<void>(_engine.addSeed(seedAddr, nowMs()));
+		}
 	}
 
 	Address boundAddress() const noexcept { return _boundAddress; }
 
 	void start() {
-		std::cout << "[START] node=" << _model.self().id.value
+		std::cout << "[START] node=" << _engine.self().id.value
+				  << " cluster=" << _clusterId.value
 				  << " bind=" << _boundAddress
-				  << " maxPeers=" << _model.params().maxPeers
-				  << " seeds=" << _model.seeds().size()
-				  << " redirect=" << (_model.params().allowedRedirect ? "on" : "off")
-				  << " promiscuous=" << (_model.params().isPromiscuous ? "on" : "off")
+				  << " maxPeers=" << _engine.model().params().maxPeers
+				  << " targetPeers=" << _engine.model().params().effectiveTargetPeers()
+				  << " seeds=" << _engine.model().seeds().size()
+				  << " auth=" << (_clusterSecret.empty() ? "open" : "hmac-sha256")
 				  << std::endl;
 
 		startReceive();
-		scheduleTick(true);
+		auto const out = _engine.onTick(nowMs());
+		if (out) {
+			executeStep(*out);
+		}
+		armTimer();
 	}
 
 	void stop() {
@@ -170,18 +288,17 @@ public:
 			return;
 		}
 		_stopping = true;
-		_tickTimer.cancel();
+		_deadlineTimer.cancel();
 
 		if (_sendLeaveOnStop) {
-			std::array<UpdateEffect::Reply, MaxTrackedPeers> leaveBuf{};
-			auto const count = buildLeaveMessages(_model, arrayView(leaveBuf.data(), leaveBuf.size()));
-			for (std::size_t i = 0; i < count; ++i) {
-				sendReply(leaveBuf[i]);
+			auto const out = _engine.leave(nowMs());
+			if (out) {
+				executeStep(*out);
+				std::cout << "[LEAVE] node=" << _engine.self().id.value
+						  << " notified=" << (*out).directives.size() << std::endl;
 			}
-			std::cout << "[LEAVE] node=" << _model.self().id.value
-					  << " notified=" << count << std::endl;
 		} else {
-			std::cout << "[CRASH] node=" << _model.self().id.value
+			std::cout << "[CRASH] node=" << _engine.self().id.value
 					  << " exiting without LeaveMessage" << std::endl;
 		}
 
@@ -190,80 +307,114 @@ public:
 	}
 
 private:
-	void sendReply(UpdateEffect::Reply const& reply) {
-		if (reply.address.empty()) {
+	TimestampMs nowMs() const noexcept {
+		auto const elapsed = std::chrono::steady_clock::now() - _startTime;
+
+		return static_cast<TimestampMs>(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count());
+	}
+
+	void sendDatagram(SendDatagram const& dir) {
+		if (dir.destination.empty()) {
 			return;
 		}
 
-		ByteBuffer<Gossip::MaxMessageSize> outBuf{};
-		ByteWriter                         writer{outBuf};
-		MessageWriter                      msgWriter{writer};
-		if (auto const res = msgWriter.write(reply.message); !res) {
-			std::cerr << "[WARN] Failed to encode outbound message: " << res.getError() << '\n';
+		ByteBuffer<MaxWireDatagram> outBuf{};
+		ByteWriter                  writer{outBuf};
+		MessageWriter               msgWriter{writer, _clusterId};
+		if (auto const res = msgWriter.write(dir.message); !res) {
+			std::cerr << "[WARN] Encode failed: " << res.getError() << '\n';
 
 			return;
+		}
+
+		if (!_clusterSecret.empty()) {
+			auto const tag = computeHmacSha256(_clusterSecret.view(), outBuf.data());
+			if (auto const res = writer.write(tag.data()); !res) {
+				std::cerr << "[WARN] Failed to append HMAC tag: " << res.getError() << '\n';
+
+				return;
+			}
 		}
 
 		auto const       written = outBuf.data();
 		asio::error_code ec;
-		_socket.send_to(asio::buffer(written.dataAddress(), written.size()), toAsioEndpoint(reply.address), 0, ec);
+		_socket.send_to(asio::buffer(written.dataAddress(), written.size()),
+						toAsioEndpoint(dir.destination), 0, ec);
 		if (ec) {
-			std::cerr << "[WARN] send_to(" << reply.address << ") failed: " << ec.message() << '\n';
+			std::cerr << "[WARN] send_to(" << dir.destination << ") failed: " << ec.message() << '\n';
 		}
 	}
 
-	SnapshotList captureSnapshot() const noexcept {
-		SnapshotList snap{};
-		for (auto const& entry : _model.members()) {
-			if (snap.full()) {
-				break;
-			}
-			static_cast<void>(snap.emplace_back(MemberSnapshot{
-					.id      = entry.id,
-					.address = entry.peer.address,
-					.state   = entry.peer.liveness.state,
-			}));
-		}
-
-		return snap;
-	}
-
-	void reportDiff(SnapshotList const& before) const {
-		auto const findIn = [](SnapshotList const& list, NodeID id) noexcept -> MemberSnapshot const* {
-			for (auto const& item : list) {
-				if (item.id == id) {
-					return &item;
+	void logEvents(StepOutput const& out) const {
+		auto const selfId = _engine.self().id.value;
+		for (auto const& ev : out.events) {
+			std::visit([selfId, this](auto const& e) {
+				using T = std::decay_t<decltype(e)>;
+				if constexpr (std::is_same_v<T, PeerJoined>) {
+					std::cout << "[MEMBER+] node=" << selfId
+							  << " peer=" << e.node.id.value
+							  << " addr=" << e.address
+							  << " members=" << _engine.model().members().size() << std::endl;
+				} else if constexpr (std::is_same_v<T, PeerSuspected>) {
+					std::cout << "[STATE] node=" << selfId
+							  << " peer=" << e.node.id.value
+							  << " Alive->Suspected confirmations=" << e.confirmations << std::endl;
+				} else if constexpr (std::is_same_v<T, PeerRefuted>) {
+					std::cout << "[STATE] node=" << selfId
+							  << " peer=" << e.node.id.value
+							  << " Suspected->Alive gen=" << e.node.gen << std::endl;
+				} else if constexpr (std::is_same_v<T, PeerDead>) {
+					std::cout << "[STATE] node=" << selfId
+							  << " peer=" << e.node.id.value
+							  << " Suspected->Dead" << std::endl;
+				} else if constexpr (std::is_same_v<T, PeerLeft>) {
+					std::cout << "[STATE] node=" << selfId
+							  << " peer=" << e.node.id.value
+							  << " Alive->Left" << std::endl;
+				} else if constexpr (std::is_same_v<T, PeerRemoved>) {
+					std::cout << "[MEMBER-] node=" << selfId
+							  << " peer=" << e.id.value
+							  << " members=" << _engine.model().members().size() << std::endl;
+				} else if constexpr (std::is_same_v<T, SelfRefuted>) {
+					std::cout << "[REFUTE] node=" << selfId
+							  << " newGen=" << e.newIncarnation << std::endl;
 				}
-			}
+			}, ev);
+		}
+	}
 
-			return nullptr;
-		};
+	void executeStep(StepOutput const& out) {
+		logEvents(out);
+		for (auto const& dir : out.directives) {
+			sendDatagram(std::get<SendDatagram>(dir));
+		}
+	}
 
-		// Added or transitioned members.
-		for (auto const& entry : _model.members()) {
-			auto const* prev = findIn(before, entry.id);
-			if (!prev) {
-				std::cout << "[MEMBER+] node=" << _model.self().id.value
-						  << " peer=" << entry.id.value
-						  << " addr=" << entry.peer.address
-						  << " members=" << _model.members().size() << std::endl;
-			} else if (prev->state != entry.peer.liveness.state) {
-				std::cout << "[STATE] node=" << _model.self().id.value
-						  << " peer=" << entry.id.value
-						  << " " << stateName(prev->state) << "->" << stateName(entry.peer.liveness.state)
-						  << std::endl;
-			}
+	void armTimer() {
+		if (_stopping) {
+			return;
 		}
 
-		// Removed / expired members.
-		for (auto const& prev : before) {
-			if (_model.findMember(prev.id).isNone()) {
-				std::cout << "[MEMBER-] node=" << _model.self().id.value
-						  << " peer=" << prev.id.value
-						  << " addr=" << prev.address
-						  << " members=" << _model.members().size() << std::endl;
-			}
+		auto const maybeDeadline = _engine.nextDeadlineMs();
+		if (!maybeDeadline) {
+			_deadlineTimer.cancel();
+
+			return;
 		}
+
+		auto const targetTime = _startTime + std::chrono::milliseconds{*maybeDeadline};
+		_deadlineTimer.expires_at(targetTime);
+		_deadlineTimer.async_wait([this](asio::error_code const& ec) {
+			if (ec || _stopping) {
+				return;
+			}
+
+			auto const out = _engine.onTick(nowMs());
+			if (out) {
+				executeStep(*out);
+			}
+			armTimer();
+		});
 	}
 
 	void startReceive() {
@@ -290,74 +441,57 @@ private:
 
 	void onDatagram(Address const& srcAddr, std::size_t bytesReceived) {
 		_rxBuf.resetSize(bytesReceived);
-		ByteReader reader{_rxBuf};
-		auto const maybeMsg = _parser.parse(reader);
-		if (!maybeMsg) {
-			std::cerr << "[WARN] Dropped invalid datagram from " << srcAddr << ": " << maybeMsg.getError() << '\n';
+		auto        payload = _rxBuf.data();
+		SenderTrust trust   = SenderTrust::ClusterMember;
 
+		if (!_clusterSecret.empty()) {
+			if (payload.size() <= HmacTagSize) {
+				trust = SenderTrust::Untrusted;
+			} else {
+				auto const bodyLen  = payload.size() - HmacTagSize;
+				auto const bodyView = payload.slice(0, bodyLen);
+				auto const recvTag  = payload.slice(bodyLen, payload.size());
+				auto const expected = computeHmacSha256(_clusterSecret.view(), bodyView);
+				trust               = constantTimeEquals(recvTag, expected.data())
+						? SenderTrust::ClusterMember
+						: SenderTrust::Untrusted;
+				payload             = bodyView;
+			}
+		}
+
+		ByteReader reader{payload};
+		auto const maybeMsg = _parser.parse(reader, _clusterId);
+		if (!maybeMsg) {
 			return;
 		}
 
 		if (std::holds_alternative<ConnectResponseRedirect>(*maybeMsg)) {
 			auto const& redir = std::get<ConnectResponseRedirect>(*maybeMsg);
-			std::cout << "[REDIRECT] node=" << _model.self().id.value
+			std::cout << "[REDIRECT] node=" << _engine.self().id.value
 					  << " from=" << srcAddr
 					  << " alt=" << redir.altAddress << std::endl;
 		}
 
-		auto const before      = captureSnapshot();
-		auto const nextToken   = makeSeedToken(makeRandomUUID());
-		auto const maybeEffect = handleMessage(_model, *maybeMsg, srcAddr, nextToken);
-		if (!maybeEffect) {
-			std::cerr << "[WARN] handleMessage failed: " << maybeEffect.getError() << '\n';
-
-			return;
+		auto const out = _engine.onMessage(nowMs(), srcAddr, *maybeMsg, trust);
+		if (out) {
+			executeStep(*out);
 		}
-
-		reportDiff(before);
-
-		for (auto const& reply : (*maybeEffect).messages) {
-			sendReply(reply);
-		}
-	}
-
-	void scheduleTick(bool immediate) {
-		if (_stopping) {
-			return;
-		}
-
-		auto const delay = immediate ? std::chrono::milliseconds{10} : std::chrono::milliseconds{_intervalMs};
-		_tickTimer.expires_after(delay);
-		_tickTimer.async_wait([this](asio::error_code const& ec) {
-			if (ec || _stopping) {
-				return;
-			}
-
-			auto const before      = captureSnapshot();
-			auto const maybeEffect = tick(_model, _intervalMs, _tickIndex++);
-			if (maybeEffect) {
-				reportDiff(before);
-				for (auto const& reply : (*maybeEffect).messages) {
-					sendReply(reply);
-				}
-			}
-
-			scheduleTick(false);
-		});
+		armTimer();
 	}
 
 private:
-	asio::ip::udp::socket              _socket;
-	asio::steady_timer                 _tickTimer;
-	TribeModel                         _model;
-	MessageParser                      _parser{};
-	Address                            _boundAddress{};
-	ByteBuffer<Gossip::MaxMessageSize> _rxBuf{};
-	asio::ip::udp::endpoint            _rxSender{};
-	uint32                             _intervalMs{1000};
-	uint64                             _tickIndex{0};
-	bool                               _sendLeaveOnStop{true};
-	bool                               _stopping{false};
+	asio::ip::udp::socket                 _socket;
+	asio::steady_timer                    _deadlineTimer;
+	std::chrono::steady_clock::time_point _startTime;
+	GroupID                               _clusterId{};
+	StringView                            _clusterSecret{};
+	TribeEngine                           _engine;
+	MessageParser                         _parser{};
+	Address                               _boundAddress{};
+	ByteBuffer<MaxWireDatagram>           _rxBuf{};
+	asio::ip::udp::endpoint               _rxSender{};
+	bool                                  _sendLeaveOnStop{true};
+	bool                                  _stopping{false};
 };
 
 }  // anonymous namespace
@@ -367,7 +501,20 @@ int
 main(int argc, char const* argv[]) {
 	using clime::Parser;
 
-	PeerConfig config{};
+	PeerConfig  config{};
+	std::string configStorage;
+
+	// Pre-scan --config so CLI flags always override config file values.
+	for (int i = 1; i + 1 < argc; ++i) {
+		StringView const arg{argv[i]};
+		if (arg == StringView{"-c"} || arg == StringView{"--config"}) {
+			config.configFile = StringView{argv[i + 1]};
+			if (!loadConfigFile(config.configFile, configStorage, config)) {
+				return EXIT_FAILURE;
+			}
+			break;
+		}
+	}
 
 	auto addSeedOption = [&config](Optional<StringView> const& val, Parser::Context const&) -> Optional<Error> {
 		if (!val) {
@@ -384,31 +531,38 @@ main(int argc, char const* argv[]) {
 		return none;
 	};
 
-	auto const action = Parser{"Run a partial-view SWIM tribe peer over Asio UDP"}
+	auto const action = Parser{"Run a partial-view SWIM + Lifeguard tribe peer over Asio UDP"}
 								.options({
 										Parser::printHelp(),
 										Parser::printVersion("tribe_peer", AppVersion),
+										{{"c", "config"}, "Optional libkvic .cfg file (CLI flags override)",
+										 &config.configFile},
+										{{"g", "cluster-id"}, "Cluster / group identifier (default: 1)",
+										 &config.clusterId},
 										{{"i", "id"}, "Numeric node identifier (default: 1)", &config.nodeId},
 										{{"b", "bind"}, "Local UDP bind endpoint ip:port (default: 127.0.0.1:0)",
 										 &config.bindText},
+										{{"K", "cluster-secret"}, "Optional shared HMAC-SHA256 cluster secret",
+										 &config.clusterSecret},
 										{{"s", "seed"}, "Seed peer endpoint ip:port (repeatable)",
 										 Parser::ArgumentValue::Required, addSeedOption},
-										{{"p", "max-peers"}, "Partial-view peer table capacity (default: 8)",
+										{{"p", "max-peers"}, "Partial-view max peers capacity (default: 8)",
 										 &config.maxPeers},
-										{{"m", "max-seeds"}, "Seed table capacity (default: 16)", &config.maxSeeds},
-										{{"k", "sample"}, "Peers sampled per tick (default: 3)", &config.samplingRate},
-										{{"t", "interval-ms"}, "Protocol tick interval in ms (default: 1000)",
-										 &config.intervalMs},
-										{{"D", "decay-rate"}, "Liveness decay rate per second (default: 0.3)",
-										 &config.decayRate},
-										{{"l", "ttl"}, "Peer liveness TTL ticks (default: 5)", &config.peerTtl},
-										{{"S", "seed-ttl"}, "Seed retry TTL ticks (default: 10)", &config.seedTtl},
+										{{"T", "target-peers"}, "Proactive outbound join target <= max-peers (default: 6)",
+										 &config.targetPeers},
+										{{"m", "max-seeds"}, "Passive seed table capacity (default: 16)",
+										 &config.maxSeeds},
+										{{"t", "probe-interval-ms"}, "Base SWIM probe period in ms (default: 500)",
+										 &config.probeIntervalMs},
+										{{"a", "ack-timeout-ms"}, "Base probe ACK timeout in ms (default: 200)",
+										 &config.ackTimeoutMs},
+										{{"k", "sample"}, "Peer samples piggybacked per message (default: 3)",
+										 &config.samplingRate},
 										{{"r", "allow-redirect"}, "Redirect joins when at peer capacity",
 										 &config.allowRedirect},
-										{{"P", "promiscuous"}, "Accept discovered and redirected seeds",
+										{{"P", "promiscuous"}, "Accept discovered/redirected/sampled seeds",
 										 &config.promiscuous},
-										{{"j", "allow-join"}, "Accept incoming join requests (default: true)",
-										 &config.allowJoin},
+										{{"j", "allow-join"}, "Accept incoming join requests", &config.allowJoin},
 										{{"d", "duration-ms"}, "Auto-exit after N ms (0 = until signal)",
 										 &config.durationMs},
 										{{"C", "no-leave"}, "Exit without sending LeaveMessage (simulate crash)",
@@ -434,37 +588,33 @@ main(int argc, char const* argv[]) {
 	}
 
 	auto const settings = MembershipSettings{
-			.peerInfoDecayTimeMs = config.intervalMs,
-			.peerInfoDecayRate   = config.decayRate,
-			.seedTtl             = config.seedTtl,
-			.ttl                 = config.peerTtl,
-			.isPromiscuous       = config.promiscuous,
-			.allowedToJoin       = config.allowJoin,
-			.allowedRedirect     = config.allowRedirect,
-			.maxPeers            = config.maxPeers,
-			.maxSeeds            = config.maxSeeds,
-			.samplingRate        = config.samplingRate,
+			.clusterId        = GroupID{.value = config.clusterId},
+			.maxPeers         = config.maxPeers,
+			.targetPeers      = config.targetPeers,
+			.maxSeeds         = config.maxSeeds,
+			.probeIntervalMs  = config.probeIntervalMs,
+			.ackTimeoutMs     = config.ackTimeoutMs,
+			.suspicionMult    = config.suspicionMult,
+			.suspicionMaxMult = config.suspicionMaxMult,
+			.indirectProbeCount = config.indirectProbes,
+			.seedRetryMs      = config.seedRetryMs,
+			.samplingRate     = config.samplingRate,
+			.isPromiscuous    = config.promiscuous,
+			.allowedToJoin    = config.allowJoin,
+			.allowedRedirect  = config.allowRedirect,
 	};
-
-	auto maybeModel = makeTribeModel(NodeInfo{.id = NodeID{.value = config.nodeId}, .gen = 1}, settings);
-	if (!maybeModel) {
-		std::cerr << "Failed to allocate TribeModel: " << maybeModel.getError() << '\n';
-
-		return EXIT_FAILURE;
-	}
-
-	auto model = maybeModel.moveResult();
-	for (auto const& seedAddr : config.seeds) {
-		if (auto const res = model.addSeed(seedAddr, makeSeedToken(makeRandomUUID())); !res) {
-			std::cerr << "Failed to add seed " << seedAddr << ": " << res.getError() << '\n';
-
-			return EXIT_FAILURE;
-		}
-	}
 
 	try {
 		asio::io_context io{};
-		AsioTribeNode    node{io, *maybeBind, mv(model), config.intervalMs, !config.noLeave};
+		AsioTribeNode    node{
+				io,
+				*maybeBind,
+				settings,
+				NodeInfo{.id = {.value = config.nodeId}, .gen = 1},
+				config.clusterSecret,
+				!config.noLeave,
+				config.seeds,
+		};
 
 		asio::signal_set signals{io, SIGINT, SIGTERM};
 		signals.async_wait([&node](asio::error_code const& ec, int) {

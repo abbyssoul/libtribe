@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
-"""End-to-end multi-process UDP cluster test for the Asio tribe_peer example.
+"""End-to-end multi-process UDP cluster test for the Asio + libkvic + HMAC tribe_peer example.
 
 Verifies:
-1. Peer 2 joins Peer 1 over UDP.
-2. Peer 1 is at maxPeers=1 with redirects enabled; Peer 3 contacts Peer 1, receives a
+1. Peer 1 loads its configuration via libkvic (.cfg file) with HMAC-SHA256 cluster authentication.
+2. Peer 2 joins Peer 1 over authenticated UDP.
+3. Peer 1 is at maxPeers=1 with redirects enabled; Peer 3 contacts Peer 1, receives a
    ConnectResponseRedirect to Peer 2, and joins Peer 2 automatically.
-3. Peer 3 exits without LeaveMessage (--no-leave), and Peer 2 detects the crash
+4. Peer 3 exits without LeaveMessage (--no-leave), and Peer 2 detects the crash via SWIM + Lifeguard
    (Alive -> Suspected -> Dead -> removed).
-4. Peer 2 exits gracefully with LeaveMessage, and Peer 1 marks Peer 2 Dead immediately.
+5. Peer 2 exits gracefully with LeaveMessage, and Peer 1 records PeerLeft + PeerRemoved immediately.
 """
+import os
 import re
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 
 
@@ -31,72 +34,86 @@ def main() -> int:
     p1 = pick_free_udp_port()
     p2 = pick_free_udp_port()
     p3 = pick_free_udp_port()
+    secret = "tribe-ci-shared-secret"
 
-    # Peer 1: seed with maxPeers=1 and redirects enabled.
-    proc1 = subprocess.Popen(
-        [
-            exe,
-            "--id", "1",
-            "--bind", f"127.0.0.1:{p1}",
-            "--max-peers", "1",
-            "--allow-redirect",
-            "--promiscuous",
-            "--interval-ms", "150",
-            "--decay-rate", "1.5",
-            "--ttl", "4",
-            "--duration-ms", "4500",
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
+    with tempfile.NamedTemporaryFile("w", suffix=".cfg", delete=False) as cfg_file:
+        cfg_path = cfg_file.name
+        cfg_file.write(
+            f"; Peer 1 config loaded via libkvic\n"
+            f"cluster-id: 7\n"
+            f"node-id: 1\n"
+            f"bind: 127.0.0.1:{p1}\n"
+            f"cluster-secret: {secret}\n"
+            f"max-peers: 1\n"
+            f"target-peers: 1\n"
+            f"probe-interval-ms: 150\n"
+            f"ack-timeout-ms: 60\n"
+            f"suspicion-mult: 2\n"
+            f"suspicion-max-mult: 2\n"
+            f"allow-redirect: true\n"
+            f"promiscuous: true\n"
+            f"duration-ms: 4800\n"
+        )
 
-    time.sleep(0.15)
+    try:
+        # Peer 1: configured from libkvic .cfg file.
+        proc1 = subprocess.Popen(
+            [exe, "--config", cfg_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
 
-    # Peer 2: joins Peer 1, has capacity for Peer 3, exits gracefully at 3.5s.
-    proc2 = subprocess.Popen(
-        [
-            exe,
-            "--id", "2",
-            "--bind", f"127.0.0.1:{p2}",
-            "--seed", f"127.0.0.1:{p1}",
-            "--max-peers", "4",
-            "--promiscuous",
-            "--interval-ms", "150",
-            "--decay-rate", "1.5",
-            "--ttl", "4",
-            "--duration-ms", "3500",
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
+        time.sleep(0.15)
 
-    time.sleep(0.45)
+        # Peer 2: joins Peer 1, has capacity for Peer 3, exits gracefully at 3.8s.
+        proc2 = subprocess.Popen(
+            [
+                exe,
+                "--cluster-id", "7",
+                "--id", "2",
+                "--bind", f"127.0.0.1:{p2}",
+                "--cluster-secret", secret,
+                "--seed", f"127.0.0.1:{p1}",
+                "--max-peers", "4",
+                "--target-peers", "3",
+                "--probe-interval-ms", "150",
+                "--ack-timeout-ms", "60",
+                "--duration-ms", "3800",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
 
-    # Peer 3: contacts Peer 1 (full -> redirected to Peer 2), joins Peer 2, crashes at 0.9s.
-    proc3 = subprocess.Popen(
-        [
-            exe,
-            "--id", "3",
-            "--bind", f"127.0.0.1:{p3}",
-            "--seed", f"127.0.0.1:{p1}",
-            "--max-peers", "4",
-            "--promiscuous",
-            "--interval-ms", "150",
-            "--decay-rate", "1.5",
-            "--ttl", "4",
-            "--duration-ms", "900",
-            "--no-leave",
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
+        time.sleep(0.4)
 
-    out3, err3 = proc3.communicate(timeout=15)
-    out2, err2 = proc2.communicate(timeout=15)
-    out1, err1 = proc1.communicate(timeout=15)
+        # Peer 3: contacts Peer 1 (full -> redirected to Peer 2), joins Peer 2, crashes at 0.8s.
+        proc3 = subprocess.Popen(
+            [
+                exe,
+                "--cluster-id", "7",
+                "--id", "3",
+                "--bind", f"127.0.0.1:{p3}",
+                "--cluster-secret", secret,
+                "--seed", f"127.0.0.1:{p1}",
+                "--max-peers", "4",
+                "--target-peers", "3",
+                "--probe-interval-ms", "150",
+                "--ack-timeout-ms", "60",
+                "--duration-ms", "800",
+                "--no-leave",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+        out3, err3 = proc3.communicate(timeout=15)
+        out2, err2 = proc2.communicate(timeout=15)
+        out1, err1 = proc1.communicate(timeout=15)
+    finally:
+        os.unlink(cfg_path)
 
     all_ok = True
 
@@ -110,7 +127,8 @@ def main() -> int:
     check(proc2.returncode == 0, f"peer2 exited with {proc2.returncode}: {err2}")
     check(proc3.returncode == 0, f"peer3 exited with {proc3.returncode}: {err3}")
 
-    # 1. Peer 1 and Peer 2 joined each other.
+    # 1. Peer 1 loaded libkvic config with HMAC auth and accepted Peer 2.
+    check("cluster=7" in out1 and "auth=hmac-sha256" in out1, "Peer 1 loaded libkvic config & HMAC auth")
     check("[MEMBER+] node=1 peer=2" in out1, "Peer 1 accepted Peer 2")
     check("[MEMBER+] node=2 peer=1" in out2, "Peer 2 joined Peer 1")
 
@@ -120,14 +138,15 @@ def main() -> int:
     check("[MEMBER+] node=3 peer=2" in out3, "Peer 3 joined Peer 2 after redirect")
     check("[MEMBER+] node=2 peer=3" in out2, "Peer 2 accepted redirected Peer 3")
 
-    # 3. Peer 3 crashed without Leave -> Peer 2 detected Suspected and pruned it once Dead/expired.
+    # 3. Peer 3 crashed without Leave -> Peer 2 suspected, declared Dead, and removed it.
     check("[STATE] node=2 peer=3 Alive->Suspected" in out2, "Peer 2 suspected crashed Peer 3")
-    check("[MEMBER-] node=2 peer=3" in out2, "Peer 2 pronounced crashed Peer 3 dead and pruned it")
+    check("[STATE] node=2 peer=3 Suspected->Dead" in out2, "Peer 2 pronounced crashed Peer 3 dead")
+    check("[MEMBER-] node=2 peer=3" in out2, "Peer 2 removed crashed Peer 3")
 
-    # 4. Peer 2 left gracefully -> Peer 1 marked Peer 2 Dead.
+    # 4. Peer 2 left gracefully -> Peer 1 marked Peer 2 Left and removed it immediately.
     check("[LEAVE] node=2" in out2, "Peer 2 sent graceful Leave")
-    check("[STATE] node=1 peer=2 Alive->Dead" in out1 or "[MEMBER-] node=1 peer=2" in out1,
-          "Peer 1 marked gracefully departed Peer 2 dead")
+    check("[STATE] node=1 peer=2 Alive->Left" in out1, "Peer 1 received graceful Leave from Peer 2")
+    check("[MEMBER-] node=1 peer=2" in out1, "Peer 1 removed gracefully departed Peer 2")
 
     if not all_ok:
         print("--- peer1 stdout ---\n" + out1, file=sys.stderr)
@@ -135,7 +154,7 @@ def main() -> int:
         print("--- peer3 stdout ---\n" + out3, file=sys.stderr)
         return 1
 
-    print("PASS: 3-node Asio UDP cluster verified (join, redirect, crash detection, graceful leave)")
+    print("PASS: 3-node Asio + libkvic + HMAC-SHA256 SWIM cluster verified")
     return 0
 
 
