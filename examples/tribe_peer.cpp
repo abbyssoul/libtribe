@@ -60,6 +60,7 @@ struct PeerConfig {
 	StringView                          configFile{};
 	uint32                              clusterId{1};
 	uint32                              nodeId{1};
+	uint32                              generation{0};  ///< 0 => seed from Unix wall-clock seconds.
 	StringView                          bindText{"127.0.0.1:0"};
 	StringView                          clusterSecret{};
 	uint32                              maxPeers{8};
@@ -72,6 +73,7 @@ struct PeerConfig {
 	uint32                              indirectProbes{2};
 	uint32                              samplingRate{3};
 	uint32                              seedRetryMs{500};
+	uint32                              maxBootstrapBackoffMs{10000};
 	uint32                              durationMs{0};
 	bool                                allowRedirect{true};
 	bool                                promiscuous{true};
@@ -259,7 +261,7 @@ public:
 		_engine = maybeEngine.moveResult();
 
 		for (auto const& seedAddr : initialSeeds) {
-			static_cast<void>(_engine.addSeed(seedAddr, nowMs()));
+			static_cast<void>(_engine.addBootstrap(seedAddr, nowMs()));
 		}
 	}
 
@@ -267,11 +269,12 @@ public:
 
 	void start() {
 		std::cout << "[START] node=" << _engine.self().id.value
+				  << " gen=" << _engine.self().gen
 				  << " cluster=" << _clusterId.value
 				  << " bind=" << _boundAddress
 				  << " maxPeers=" << _engine.model().params().maxPeers
 				  << " targetPeers=" << _engine.model().params().effectiveTargetPeers()
-				  << " seeds=" << _engine.model().seeds().size()
+				  << " bootstraps=" << _engine.bootstraps().size()
 				  << " auth=" << (_clusterSecret.empty() ? "open" : "hmac-sha256")
 				  << std::endl;
 
@@ -540,6 +543,8 @@ main(int argc, char const* argv[]) {
 										{{"g", "cluster-id"}, "Cluster / group identifier (default: 1)",
 										 &config.clusterId},
 										{{"i", "id"}, "Numeric node identifier (default: 1)", &config.nodeId},
+										{{"G", "gen"}, "Starting incarnation (0 = Unix epoch seconds, default: 0)",
+										 &config.generation},
 										{{"b", "bind"}, "Local UDP bind endpoint ip:port (default: 127.0.0.1:0)",
 										 &config.bindText},
 										{{"K", "cluster-secret"}, "Optional shared HMAC-SHA256 cluster secret",
@@ -588,21 +593,32 @@ main(int argc, char const* argv[]) {
 	}
 
 	auto const settings = MembershipSettings{
-			.clusterId        = GroupID{.value = config.clusterId},
-			.maxPeers         = config.maxPeers,
-			.targetPeers      = config.targetPeers,
-			.maxSeeds         = config.maxSeeds,
-			.probeIntervalMs  = config.probeIntervalMs,
-			.ackTimeoutMs     = config.ackTimeoutMs,
-			.suspicionMult    = config.suspicionMult,
-			.suspicionMaxMult = config.suspicionMaxMult,
-			.indirectProbeCount = config.indirectProbes,
-			.seedRetryMs      = config.seedRetryMs,
-			.samplingRate     = config.samplingRate,
-			.isPromiscuous    = config.promiscuous,
-			.allowedToJoin    = config.allowJoin,
-			.allowedRedirect  = config.allowRedirect,
+			.clusterId             = GroupID{.value = config.clusterId},
+			.maxPeers              = config.maxPeers,
+			.targetPeers           = config.targetPeers,
+			.maxSeeds              = config.maxSeeds,
+			.probeIntervalMs       = config.probeIntervalMs,
+			.ackTimeoutMs          = config.ackTimeoutMs,
+			.suspicionMult         = config.suspicionMult,
+			.suspicionMaxMult      = config.suspicionMaxMult,
+			.indirectProbeCount    = config.indirectProbes,
+			.seedRetryMs           = config.seedRetryMs,
+			.maxBootstrapBackoffMs = config.maxBootstrapBackoffMs,
+			.samplingRate          = config.samplingRate,
+			.isPromiscuous         = config.promiscuous,
+			.allowedToJoin         = config.allowJoin,
+			.allowedRedirect       = config.allowRedirect,
 	};
+
+	auto const startGen = [&config]() noexcept -> uint32 {
+		if (config.generation > 0U) {
+			return config.generation;
+		}
+		auto const nowSec = std::chrono::duration_cast<std::chrono::seconds>(
+				std::chrono::system_clock::now().time_since_epoch()).count();
+
+		return (nowSec > 0) ? static_cast<uint32>(nowSec) : 1U;
+	}();
 
 	try {
 		asio::io_context io{};
@@ -610,7 +626,7 @@ main(int argc, char const* argv[]) {
 				io,
 				*maybeBind,
 				settings,
-				NodeInfo{.id = {.value = config.nodeId}, .gen = 1},
+				NodeInfo{.id = {.value = config.nodeId}, .gen = startGen},
 				config.clusterSecret,
 				!config.noLeave,
 				config.seeds,

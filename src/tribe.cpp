@@ -106,6 +106,7 @@ TribeEngine::swap(TribeEngine& rhs) noexcept {
 	swap(_gossipQueue, rhs._gossipQueue);
 	swap(_probeRing, rhs._probeRing);
 	swap(_relays, rhs._relays);
+	swap(_bootstraps, rhs._bootstraps);
 	swap(_pendingProbe, rhs._pendingProbe);
 	swap(_selfAddress, rhs._selfAddress);
 	swap(_rngState, rhs._rngState);
@@ -203,15 +204,23 @@ TribeEngine::adjustLhm(int delta) noexcept {
 }
 
 
-bool
-TribeEngine::isTombstoned(NodeID id, uint32 gen) const noexcept {
+Optional<uint32>
+TribeEngine::findTombstoneGeneration(NodeID id) const noexcept {
 	for (auto const& entry : _tombstones) {
-		if (entry.id == id && entry.incarnation >= gen) {
-			return true;
+		if (entry.id == id) {
+			return entry.incarnation;
 		}
 	}
 
-	return false;
+	return none;
+}
+
+
+bool
+TribeEngine::isTombstoned(NodeID id, uint32 gen) const noexcept {
+	auto const tombGen = findTombstoneGeneration(id);
+
+	return tombGen.isSome() && (*tombGen >= gen);
 }
 
 
@@ -251,6 +260,19 @@ TribeEngine::recordTombstone(NodeID id, uint32 gen, TimestampMs nowMs) noexcept 
 
 
 void
+TribeEngine::eraseTombstone(NodeID id, uint32 gen) noexcept {
+	Vector<TombstoneEntry>::size_type idx = 0;
+	while (idx < _tombstones.size()) {
+		if (_tombstones[idx].id == id && _tombstones[idx].incarnation < gen) {
+			swapPopVectorAt(_tombstones, idx);
+		} else {
+			++idx;
+		}
+	}
+}
+
+
+void
 TribeEngine::pruneTombstones(TimestampMs nowMs) noexcept {
 	Vector<TombstoneEntry>::size_type idx = 0;
 	while (idx < _tombstones.size()) {
@@ -258,6 +280,73 @@ TribeEngine::pruneTombstones(TimestampMs nowMs) noexcept {
 			swapPopVectorAt(_tombstones, idx);
 		} else {
 			++idx;
+		}
+	}
+}
+
+
+void
+TribeEngine::emitTombstoneCatchup(Address const& dest,
+								  NodeID targetId,
+								  uint32 tombGen,
+								  StepOutput& out) noexcept {
+	GossipList catchup{};
+	static_cast<void>(catchup.push_back(GossipItem{
+			.kind = GossipKind::Dead,
+			.node = NodeInfo{.id = targetId, .gen = tombGen},
+			.from = _model.self().id,
+	}));
+	emitSend(out, dest, PingMessage{
+			.seqNo    = 0,
+			.origin   = _model.self(),
+			.targetId = targetId,
+			.gossip   = catchup,
+			.sample   = {},
+	});
+}
+
+
+bool
+TribeEngine::isActiveMemberAddress(Address const& address) const noexcept {
+	for (auto const& entry : _model.members()) {
+		if (!TribeModel::isDead(entry.peer) && entry.peer.address == address) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+
+void
+TribeEngine::resetBootstrapBackoff(Address const& address, TimestampMs nowMs) noexcept {
+	for (auto& entry : _bootstraps) {
+		if (entry.address == address) {
+			entry.backoffMs    = 0;
+			entry.retryAfterMs = nowMs;
+			break;
+		}
+	}
+}
+
+
+void
+TribeEngine::scheduleBootstrapRetry(Address const& address, TimestampMs nowMs, bool resetDelay) noexcept {
+	auto const baseDelay = (_model.params().seedRetryMs > 0U) ? _model.params().seedRetryMs : 500U;
+	auto const capDelay  = (_model.params().maxBootstrapBackoffMs >= baseDelay)
+			? _model.params().maxBootstrapBackoffMs
+			: baseDelay;
+
+	for (auto& entry : _bootstraps) {
+		if (entry.address == address) {
+			if (resetDelay || entry.backoffMs == 0U) {
+				entry.backoffMs = baseDelay;
+			} else {
+				auto const doubled = static_cast<uint64>(entry.backoffMs) * 2ULL;
+				entry.backoffMs    = (doubled > capDelay) ? capDelay : static_cast<uint32>(doubled);
+			}
+			entry.retryAfterMs = nowMs + entry.backoffMs;
+			break;
 		}
 	}
 }
@@ -605,6 +694,8 @@ TribeEngine::markPeerDeadOrLeft(NodeID id,
 		return;
 	}
 
+	auto const peerAddress = (*maybePeer).address;
+
 	if (_pendingProbe.active && _pendingProbe.targetId == id) {
 		_pendingProbe.active = false;
 	}
@@ -616,6 +707,7 @@ TribeEngine::markPeerDeadOrLeft(NodeID id,
 	}
 
 	_model.forgetPeer(id);
+	scheduleBootstrapRetry(peerAddress, nowMs, true);
 	emitEvent(out, PeerRemoved{.id = id});
 }
 
@@ -724,7 +816,11 @@ TribeEngine::handleConnectRequest(ConnectRequest const& req,
 		return;
 	}
 
-	if (isTombstoned(req.nodeInfo.id, req.nodeInfo.gen)) {
+	if (auto const tombGen = findTombstoneGeneration(req.nodeInfo.id); tombGen && *tombGen >= req.nodeInfo.gen) {
+		// Authenticated direct rejoin colliding with an active tombstone: send back the tombstone
+		// incarnation as a Dead rumor so the restarting peer bumps self.gen = *tombGen + 1.
+		emitTombstoneCatchup(srcAddress, req.nodeInfo.id, *tombGen, out);
+
 		return;
 	}
 
@@ -737,7 +833,9 @@ TribeEngine::handleConnectRequest(ConnectRequest const& req,
 		if (auto res = _model.addPeer(srcAddress, req.nodeInfo, nowMs); !res) {
 			return;
 		}
+		eraseTombstone(req.nodeInfo.id, req.nodeInfo.gen);
 		_model.forgetSeed(srcAddress);
+		resetBootstrapBackoff(srcAddress, nowMs);
 		if (wasEmpty) {
 			_nextProbeAtMs = nowMs + effectiveProbeIntervalMs();
 		}
@@ -802,10 +900,20 @@ TribeEngine::handleConnectAck(ConnectResponseAck const& ack,
 		return;
 	}
 
+	if (auto const tombGen = findTombstoneGeneration(ack.self.id); tombGen && *tombGen >= ack.self.gen) {
+		// Remote peer restarted with a generation <= our active tombstone: notify it so it bumps
+		// its incarnation and converges cluster-wide on the next retry.
+		emitTombstoneCatchup(srcAddress, ack.self.id, *tombGen, out);
+
+		return;
+	}
+
 	auto const alreadyMember = _model.findMember(ack.self.id).isSome();
 	bool const wasEmpty      = _model.members().empty();
 	if (auto res = _model.addPeer(*matchedSeed, ack.self, nowMs); res) {
+		eraseTombstone(ack.self.id, ack.self.gen);
 		_model.forgetSeed(*matchedSeed);
+		resetBootstrapBackoff(*matchedSeed, nowMs);
 		if (auto peer = _model.findMember(ack.self.id); peer) {
 			(*peer).peerCount = ack.peerCount;
 			(*peer).capacity  = ack.capacity;
@@ -831,6 +939,7 @@ TribeEngine::handleConnectRedirect(ConnectResponseRedirect const& redir,
 	}
 
 	_model.markSeedRejected(srcAddress);
+	scheduleBootstrapRetry(srcAddress, nowMs);
 
 	if (_model.params().isPromiscuous && !redir.altAddress.empty() && redir.altAddress != srcAddress
 		&& (_selfAddress.empty() || redir.altAddress != _selfAddress)) {
@@ -840,9 +949,10 @@ TribeEngine::handleConnectRedirect(ConnectResponseRedirect const& redir,
 
 
 void
-TribeEngine::handleConnectRejected(Address const& srcAddress) noexcept {
+TribeEngine::handleConnectRejected(Address const& srcAddress, TimestampMs nowMs) noexcept {
 	if (_model.findSeed(srcAddress).isSome()) {
 		_model.markSeedRejected(srcAddress);
+		scheduleBootstrapRetry(srcAddress, nowMs);
 	}
 }
 
@@ -1176,6 +1286,27 @@ TribeEngine::advanceSeedJoins(TimestampMs nowMs, StepOutput& out) noexcept {
 	}
 	for (auto const& addr : exhaustedSeeds) {
 		_model.forgetSeed(addr);
+		scheduleBootstrapRetry(addr, nowMs);
+	}
+
+	// Re-queue persistent bootstrap endpoints whose backoff elapsed (zero work when >= targetPeers).
+	for (auto const& boot : _bootstraps) {
+		if (isActiveMemberAddress(boot.address) || nowMs < boot.retryAfterMs) {
+			continue;
+		}
+		if (auto existing = _model.findSeed(boot.address); existing) {
+			if (!(*existing).rejected) {
+				continue;
+			}
+			_model.forgetSeed(boot.address);
+		}
+		if (_model.addSeed(boot.address, generateToken(), none, 0, nowMs).isOk()) {
+			if (boot.backoffMs > 0U) {
+				if (auto inserted = _model.findSeed(boot.address); inserted) {
+					(*inserted).ttl = 1U;
+				}
+			}
+		}
 	}
 
 	auto const sampleLimit = (_model.params().samplingRate > 0U) ? _model.params().samplingRate : 1U;
@@ -1245,6 +1376,42 @@ TribeEngine::addSeed(Address const& address, TimestampMs nowMs) noexcept {
 }
 
 
+Result<void, Error>
+TribeEngine::addBootstrap(Address const& address, TimestampMs nowMs) noexcept {
+	if (address.empty()) {
+		return makeError(TribeError::InvalidAddress, "TribeEngine::addBootstrap");
+	}
+	if (!_selfAddress.empty() && address == _selfAddress) {
+		return Ok();
+	}
+
+	bool found = false;
+	for (auto const& entry : _bootstraps) {
+		if (entry.address == address) {
+			found = true;
+			break;
+		}
+	}
+
+	if (!found) {
+		if (_bootstraps.full()) {
+			return makeError(TribeError::CapacityExceeded, "TribeEngine::addBootstrap");
+		}
+		static_cast<void>(_bootstraps.emplace_back(BootstrapEntry{
+				.address      = address,
+				.retryAfterMs = nowMs,
+				.backoffMs    = 0,
+		}));
+	}
+
+	if (!isActiveMemberAddress(address)) {
+		static_cast<void>(_model.addSeed(address, generateToken(), none, 0, nowMs));
+	}
+
+	return Ok();
+}
+
+
 Optional<TimestampMs>
 TribeEngine::nextDeadlineMs() const noexcept {
 	if (_leaving) {
@@ -1275,6 +1442,16 @@ TribeEngine::nextDeadlineMs() const noexcept {
 		for (auto const& entry : _model.seeds()) {
 			if (!entry.seed.rejected) {
 				updateMinDeadline(next, entry.seed.retryAfterMs);
+			}
+		}
+
+		for (auto const& boot : _bootstraps) {
+			if (isActiveMemberAddress(boot.address)) {
+				continue;
+			}
+			auto const existing = _model.findSeed(boot.address);
+			if (existing.isNone() || (*existing).rejected) {
+				updateMinDeadline(next, boot.retryAfterMs);
 			}
 		}
 	}
@@ -1308,7 +1485,7 @@ TribeEngine::onMessage(TimestampMs nowMs,
 			engine.handleConnectRedirect(m, src, now);
 		}
 		void operator() (ConnectResponseRejected const&) const noexcept {
-			engine.handleConnectRejected(src);
+			engine.handleConnectRejected(src, now);
 		}
 		void operator() (PingMessage const& m) const noexcept {
 			engine.handlePing(m, src, senderTrust, now, output);

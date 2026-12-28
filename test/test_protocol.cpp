@@ -285,15 +285,109 @@ TEST_F(TestProtocol, tombstoneRejectsZombieResurrection) {
 	EXPECT_EQ(1U, engine.tombstones().size());
 	EXPECT_EQ(2U, leaveOut.events.size());  // PeerLeft + PeerRemoved.
 
-	// Stale ConnectRequest with same gen 1 while tombstoned is ignored.
-	auto const zombie = engine.onMessage(500, remoteAddr, ConnectRequest{.nodeInfo = peerNodeInfo}).unwrap();
-	EXPECT_TRUE(engine.model().members().empty());
-	EXPECT_TRUE(zombie.directives.empty());
+	// Stale third-party Alive gossip at gen 1 is blocked by the tombstone (no resurrection).
+	ASSERT_TRUE(engine.onMessage(200, otherAddr, ConnectRequest{.nodeInfo = otherNodeInfo}).isOk());
+	GossipList staleAlive{};
+	ASSERT_TRUE(staleAlive.push_back(GossipItem{
+			.kind    = GossipKind::Alive,
+			.node    = peerNodeInfo,
+			.from    = otherNodeInfo.id,
+			.address = remoteAddr,
+	}).isOk());
+	ASSERT_TRUE(engine.onMessage(300, otherAddr, PingMessage{
+			.seqNo    = 1,
+			.origin   = otherNodeInfo,
+			.targetId = selfNodeInfo.id,
+			.gossip   = staleAlive,
+	}).isOk());
+	EXPECT_TRUE(engine.model().findMember(peerNodeInfo.id).isNone());
 
-	// Rejoin with higher generation (gen 2) IS accepted cleanly.
+	// Untrusted ConnectRequest with stale gen 1 is rejected as Unauthorized without leaking tombstone state.
+	auto const untrusted = engine.onMessage(400, remoteAddr, ConnectRequest{.nodeInfo = peerNodeInfo},
+											SenderTrust::Untrusted).unwrap();
+	EXPECT_TRUE(engine.model().findMember(peerNodeInfo.id).isNone());
+	ASSERT_EQ(1U, untrusted.directives.size());
+	EXPECT_TRUE(std::holds_alternative<ConnectResponseRejected>(
+			std::get<SendDatagram>(untrusted.directives[0]).message));
+
+	// Authenticated ConnectRequest with stale gen 1 does NOT admit the peer, and sends back
+	// a Dead(peer, gen=1) catch-up Ping so the restarting node bumps its incarnation to gen 2.
+	auto const catchup = engine.onMessage(500, remoteAddr, ConnectRequest{.nodeInfo = peerNodeInfo},
+										  SenderTrust::ClusterMember).unwrap();
+	EXPECT_TRUE(engine.model().findMember(peerNodeInfo.id).isNone());
+	ASSERT_EQ(1U, catchup.directives.size());
+	auto const& catchupMsg = std::get<SendDatagram>(catchup.directives[0]).message;
+	ASSERT_TRUE(std::holds_alternative<PingMessage>(catchupMsg));
+	auto const& ping = std::get<PingMessage>(catchupMsg);
+	ASSERT_EQ(1U, ping.gossip.size());
+	EXPECT_EQ(GossipKind::Dead, ping.gossip[0].kind);
+	EXPECT_EQ(peerNodeInfo, ping.gossip[0].node);
+
+	// Rejoin with higher generation (gen 2) IS accepted cleanly and clears the superseded tombstone.
 	auto const rejoin = engine.onMessage(600, remoteAddr,
 										 ConnectRequest{.nodeInfo = nextGeneration(peerNodeInfo)}).unwrap();
-	EXPECT_EQ(1U, engine.model().members().size());
+	EXPECT_TRUE(engine.model().findMember(peerNodeInfo.id).isSome());
+	EXPECT_TRUE(engine.tombstones().empty());
 	ASSERT_EQ(1U, rejoin.directives.size());
 	EXPECT_TRUE(std::holds_alternative<ConnectResponseAck>(std::get<SendDatagram>(rejoin.directives[0]).message));
+}
+
+
+TEST_F(TestProtocol, persistentBootstrapHealsAfterDepartureWithBackoff) {
+	auto engine = makeEngine(MembershipSettings{
+			.maxPeers              = 4,
+			.targetPeers           = 2,
+			.seedRetryMs           = 500,
+			.maxBootstrapBackoffMs = 2000,
+			.seedTtl               = 2,
+	});
+
+	// Self-address is ignored cleanly; valid bootstrap is tracked and immediately queued.
+	ASSERT_TRUE(engine.addBootstrap(selfAddr, 0).isOk());
+	EXPECT_TRUE(engine.bootstraps().empty());
+
+	ASSERT_TRUE(engine.addBootstrap(remoteAddr, 0).isOk());
+	ASSERT_EQ(1U, engine.bootstraps().size());
+	EXPECT_EQ(1U, engine.model().seeds().size());
+
+	// Tick 0 sends initial ConnectRequest to bootstrap.
+	auto const firstOut = engine.onTick(0).unwrap();
+	ASSERT_EQ(1U, firstOut.directives.size());
+	auto const& req = std::get<ConnectRequest>(std::get<SendDatagram>(firstOut.directives[0]).message);
+
+	// Bootstrap accepts -> promoted to active member, seed removed, bootstrap entry retained.
+	ASSERT_TRUE(engine.onMessage(50, remoteAddr, ConnectResponseAck{
+			.token     = req.token,
+			.self      = peerNodeInfo,
+			.peerCount = 1,
+			.capacity  = 4,
+	}).isOk());
+	EXPECT_EQ(1U, engine.model().members().size());
+	EXPECT_TRUE(engine.model().seeds().empty());
+	EXPECT_EQ(1U, engine.bootstraps().size());
+
+	// When active peers reach targetPeers (2), no bootstrap retries are scheduled.
+	ASSERT_TRUE(engine.onMessage(100, otherAddr, ConnectRequest{.nodeInfo = otherNodeInfo}).isOk());
+	EXPECT_EQ(2U, engine.model().members().size());
+	auto const atTargetOut = engine.onTick(10000).unwrap();
+	for (auto const& d : atTargetOut.directives) {
+		EXPECT_FALSE(std::holds_alternative<ConnectRequest>(std::get<SendDatagram>(d).message));
+	}
+
+	// Bootstrap peer leaves -> active peers drop below targetPeers, bootstrap is re-probed after backoff!
+	ASSERT_TRUE(engine.onMessage(10100, remoteAddr, LeaveMessage{.nodeInfo = peerNodeInfo}).isOk());
+	EXPECT_EQ(1U, engine.model().members().size());
+	auto const deadline = engine.nextDeadlineMs();
+	ASSERT_TRUE(deadline.isSome());
+	EXPECT_LE(*deadline, 10600U);
+
+	auto const healOut = engine.onTick(10600).unwrap();
+	bool       sentConnectToBootstrap = false;
+	for (auto const& d : healOut.directives) {
+		auto const& send = std::get<SendDatagram>(d);
+		if (send.destination == remoteAddr && std::holds_alternative<ConnectRequest>(send.message)) {
+			sentConnectToBootstrap = true;
+		}
+	}
+	EXPECT_TRUE(sentConnectToBootstrap);
 }

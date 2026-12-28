@@ -86,6 +86,26 @@ public:
 
 	SimNode& node(std::size_t idx) { return _nodes[idx]; }
 
+	/// Gracefully leave on a node, then replace its engine with a freshly restarted process.
+	void restartNode(std::size_t idx,
+					 MembershipSettings settings,
+					 uint32 startGen,
+					 uint64 rngSeed,
+					 bool sendLeave = true) {
+		auto& n = _nodes[idx];
+		if (sendLeave && !n.crashed) {
+			auto const out = n.engine.leave(_nowMs).unwrap();
+			processOutput(n, out, 10);
+		}
+		settings.clusterId = _cluster;
+		n.engine           = makeTribeEngine(NodeInfo{.id = {n.id}, .gen = startGen}, n.addr, settings, rngSeed)
+									 .unwrap();
+		n.crashed          = false;
+		n.pausedUntilMs    = 0;
+	}
+
+	TimestampMs nowMs() const noexcept { return _nowMs; }
+
 	void blockLink(uint32 fromId, uint32 toId) {
 		_blockedLinks.insert(linkKey(fromId, toId));
 	}
@@ -380,4 +400,65 @@ TEST(TestSimulator, thirtyNodePartialViewFormsConnectedOverlayAndSelfHealsAfterC
 		}
 	}
 	EXPECT_EQ(24U, sim.reachableLiveCount(0));
+}
+
+
+TEST(TestSimulator, rollingRestartsWithResetGenHealMaroonedNodeViaPersistentBootstrap) {
+	ClusterSimulator sim{};
+	auto const       cfg = MembershipSettings{
+			.maxPeers              = 4,
+			.targetPeers           = 3,
+			.probeIntervalMs       = 400,
+			.ackTimeoutMs          = 120,
+			.tombstoneTtlMs        = 30000,
+			.seedRetryMs           = 400,
+			.maxBootstrapBackoffMs = 2000,
+			.seedTtl               = 4,
+	};
+
+	// Mirror the 3-node homelab topology: node 1 has no bootstrap seeds; nodes 2 & 3 bootstrap from node 1.
+	auto& n1 = sim.addNode(1, cfg, 101);
+	auto& n2 = sim.addNode(2, cfg, 202);
+	auto& n3 = sim.addNode(3, cfg, 303);
+
+	ASSERT_TRUE(n2.engine.addBootstrap(n1.addr, 0).isOk());
+	ASSERT_TRUE(n3.engine.addBootstrap(n1.addr, 0).isOk());
+
+	// Initial 3-node triangle converges via peer sampling from node 1.
+	sim.runUntil(2000);
+	ASSERT_EQ(2U, n1.engine.model().members().size());
+	ASSERT_EQ(2U, n2.engine.model().members().size());
+	ASSERT_EQ(2U, n3.engine.model().members().size());
+
+	// Step 1: Ctrl-C node 1 (sends Leave -> 30s tombstone on nodes 2 & 3), then restart node 1
+	// with NO seeds and reset gen=1!
+	sim.restartNode(0, cfg, /*startGen=*/1, 1001, /*sendLeave=*/true);
+	sim.runUntil(2200);
+	EXPECT_TRUE(n2.engine.model().findMember(NodeID{.value = 1}).isNone());
+	EXPECT_TRUE(n3.engine.model().findMember(NodeID{.value = 1}).isNone());
+
+	// Persistent bootstraps on nodes 2 & 3 automatically rediscover node 1, trigger tombstone
+	// incarnation catch-up (bumping node 1 gen > 1), and reform the 3-node triangle well before 30s!
+	sim.runUntil(8000);
+	EXPECT_GT(n1.engine.self().gen, 1U);
+	EXPECT_EQ(2U, n1.engine.model().members().size());
+	EXPECT_EQ(2U, n2.engine.model().members().size());
+	EXPECT_EQ(2U, n3.engine.model().members().size());
+
+	// Step 2: Now restart node 1 AND node 2 in sequence so node 3 drops to 0 active peers,
+	// with node 2 only bootstrapping from node 1.
+	sim.restartNode(0, cfg, /*startGen=*/1, 2001, /*sendLeave=*/true);
+	sim.runUntil(8200);
+	sim.restartNode(1, cfg, /*startGen=*/1, 2002, /*sendLeave=*/true);
+	ASSERT_TRUE(n2.engine.addBootstrap(n1.addr, sim.nowMs()).isOk());
+	sim.runUntil(8400);
+
+	// Node 3 is completely alone right now, yet automatically heals back into {1, 2, 3}!
+	EXPECT_TRUE(n3.engine.model().members().empty());
+
+	sim.runUntil(16000);
+	EXPECT_EQ(3U, sim.reachableLiveCount(0));
+	EXPECT_EQ(2U, n1.engine.model().members().size());
+	EXPECT_EQ(2U, n2.engine.model().members().size());
+	EXPECT_EQ(2U, n3.engine.model().members().size());
 }

@@ -157,6 +157,7 @@ TEST(TestNoAllocation, tribeEngineAndBroadcastModelDoNotAllocateOnHotPath) {
 
 	auto const before = allocationCount;
 	{
+		ASSERT_TRUE(engine.addBootstrap(peerB, 0).isOk());
 		ASSERT_TRUE(engine.addSeed(peerB, 0).isOk());
 		ASSERT_TRUE(engine.onMessage(10, peerA, ConnectRequest{.nodeInfo = NodeInfo{.id = {2}, .gen = 1}}).isOk());
 		ASSERT_TRUE(engine.onMessage(20, peerB, BroadcastMessage{.nodeInfo = NodeInfo{.id = {3}, .gen = 1}}).isOk());
@@ -174,6 +175,9 @@ TEST(TestNoAllocation, tribeEngineAndBroadcastModelDoNotAllocateOnHotPath) {
 		ASSERT_TRUE(engine.onTick(1600).isOk());
 		static_cast<void>(engine.nextDeadlineMs());
 		ASSERT_TRUE(engine.onMessage(1700, peerA, LeaveMessage{.nodeInfo = NodeInfo{.id = {2}, .gen = 1}}).isOk());
+		// Authenticated rejoin colliding with active tombstone triggers zero-alloc catch-up Ping.
+		ASSERT_TRUE(engine.onMessage(1750, peerA, ConnectRequest{.nodeInfo = NodeInfo{.id = {2}, .gen = 1}},
+									 SenderTrust::ClusterMember).isOk());
 		ASSERT_TRUE(engine.leave(1800).isOk());
 
 		ASSERT_TRUE(update(broadcastModel, JoinBroadcastGroup{.groupAddress = bcast}).isOk());

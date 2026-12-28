@@ -169,6 +169,7 @@ struct MembershipSettings {
 	Solace::uint32 retransmitMult{3};        ///< Gossip retransmit multiplier lambda.
 	Solace::uint32 tombstoneTtlMs{30000};    ///< Duration (ms) dead/left tombstones reject stale rumors.
 	Solace::uint32 seedRetryMs{2000};        ///< Delay (ms) between outbound JoinReq retries to a seed.
+	Solace::uint32 maxBootstrapBackoffMs{10000};  ///< Exponential backoff cap for re-probing bootstrap peers (ms).
 	Solace::uint32 samplingRate{3};          ///< Max PeerSample entries piggybacked per message.
 	Solace::uint32 flapDecayMs{10000};       ///< Quiet interval (ms) per flapScore decay unit.
 

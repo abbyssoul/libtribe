@@ -150,6 +150,13 @@ struct PendingRelay {
 	TimestampMs    deadlineMs{0};
 };
 
+/// Persistent operator-configured bootstrap endpoint with exponential retry backoff.
+struct BootstrapEntry {
+	Address        address{};
+	TimestampMs    retryAfterMs{0};
+	Solace::uint32 backoffMs{0};
+};
+
 
 /**
  * Sans-IO Partial-View SWIM + Lifeguard cluster membership engine.
@@ -166,6 +173,7 @@ struct PendingRelay {
 class TribeEngine {
 public:
 	static constexpr std::size_t MaxPendingRelays = 16;
+	static constexpr std::size_t MaxBootstraps    = 16;
 
 	constexpr TribeEngine() noexcept = default;
 
@@ -178,6 +186,7 @@ public:
 		, _gossipQueue{Solace::mv(rhs._gossipQueue)}
 		, _probeRing{Solace::mv(rhs._probeRing)}
 		, _relays{Solace::mv(rhs._relays)}
+		, _bootstraps{Solace::mv(rhs._bootstraps)}
 		, _pendingProbe{rhs._pendingProbe}
 		, _selfAddress{rhs._selfAddress}
 		, _rngState{rhs._rngState}
@@ -207,6 +216,7 @@ public:
 
 	[[nodiscard]] Solace::ArrayView<TombstoneEntry const>   tombstones() const noexcept { return _tombstones.view(); }
 	[[nodiscard]] Solace::ArrayView<GossipQueueEntry const> gossipQueue() const noexcept { return _gossipQueue.view(); }
+	[[nodiscard]] Solace::ArrayView<BootstrapEntry const>   bootstraps() const noexcept { return _bootstraps.view(); }
 
 	/// Effective probe period T_probe * (1 + LHM).
 	[[nodiscard]] Solace::uint64 effectiveProbeIntervalMs() const noexcept;
@@ -217,9 +227,15 @@ public:
 	/// Earliest monotonic timestamp at which the driver should invoke onTick(), or none if completely idle.
 	[[nodiscard]] Solace::Optional<TimestampMs> nextDeadlineMs() const noexcept;
 
-	/// Add a seed endpoint to the passive view (with a deterministically generated handshake token).
+	/// Add an ephemeral candidate seed endpoint to the passive view.
 	[[nodiscard]] Solace::Result<void, Error>
 	addSeed(Address const& address, TimestampMs nowMs = 0) noexcept;
+
+	/// Register a persistent operator-configured bootstrap endpoint.
+	/// Never permanently forgotten on join promotion or retry exhaustion; re-probed with capped
+	/// exponential backoff only while active peers are below targetPeers.
+	[[nodiscard]] Solace::Result<void, Error>
+	addBootstrap(Address const& address, TimestampMs nowMs = 0) noexcept;
 
 	/// Process an incoming decoded protocol message from @p srcAddress at monotonic time @p nowMs.
 	[[nodiscard]] Solace::Result<StepOutput, Error>
@@ -243,9 +259,19 @@ private:
 	TimestampMs    computeSuspicionTimeoutMs(Solace::uint32 confirmations) const noexcept;
 	void           adjustLhm(int delta) noexcept;
 
+	Solace::Optional<Solace::uint32> findTombstoneGeneration(NodeID id) const noexcept;
 	bool isTombstoned(NodeID id, Solace::uint32 gen) const noexcept;
 	void recordTombstone(NodeID id, Solace::uint32 gen, TimestampMs nowMs) noexcept;
+	void eraseTombstone(NodeID id, Solace::uint32 gen) noexcept;
 	void pruneTombstones(TimestampMs nowMs) noexcept;
+	void emitTombstoneCatchup(Address const& dest,
+							  NodeID targetId,
+							  Solace::uint32 tombGen,
+							  StepOutput& out) noexcept;
+
+	bool isActiveMemberAddress(Address const& address) const noexcept;
+	void resetBootstrapBackoff(Address const& address, TimestampMs nowMs) noexcept;
+	void scheduleBootstrapRetry(Address const& address, TimestampMs nowMs, bool resetDelay = false) noexcept;
 
 	void enqueueGossip(GossipItem const& item) noexcept;
 	GossipList packGossip(Solace::Optional<NodeID> buddyTarget = Solace::none) noexcept;
@@ -277,7 +303,7 @@ private:
 	void handleConnectRedirect(ConnectResponseRedirect const& redir,
 							   Address const& srcAddress,
 							   TimestampMs nowMs) noexcept;
-	void handleConnectRejected(Address const& srcAddress) noexcept;
+	void handleConnectRejected(Address const& srcAddress, TimestampMs nowMs) noexcept;
 	void handlePing(PingMessage const& ping,
 					Address const& srcAddress,
 					SenderTrust trust,
@@ -310,7 +336,8 @@ private:
 	Solace::Vector<GossipQueueEntry>                     _gossipQueue;
 	Solace::Vector<NodeID>                               _probeRing;
 	Solace::InplaceVector<PendingRelay, MaxPendingRelays> _relays{};
-	PendingProbe                                         _pendingProbe{};
+	Solace::InplaceVector<BootstrapEntry, MaxBootstraps>  _bootstraps{};
+	PendingProbe                                          _pendingProbe{};
 	Address                                              _selfAddress{};
 	Solace::uint64                                       _rngState{0x9e3779b97f4a7c15ULL};
 	TimestampMs                                          _nextProbeAtMs{0};
