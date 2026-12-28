@@ -25,9 +25,15 @@ Inspired by HyParView, Cyclon, and SWIM, each node separates known peers into tw
 
 1. **Active View (`members`, capacity `maxPeers`)**: peers actively probed for liveness and included in gossip and
    indirect probing.
-2. **Passive View (`seeds`, capacity `maxSeeds`)**: candidate peer addresses discovered from initial bootstrap seeds,
+2. **Passive View (`seeds`, capacity `maxSeeds`)**: ephemeral candidate peer addresses discovered from
    `ConnectResponseRedirect`, `Broadcast`, or piggybacked `SampleList` entries. Each seed carries a freshness `age`,
    a retry counter `ttl`, a `retryAfterMs` backoff timestamp, a random `token`, and a `rejected` flag.
+3. **Persistent Bootstrap Table (`bootstraps`, capacity `MaxBootstraps`)**: operator-configured bootstrap endpoints
+   registered via `TribeEngine::addBootstrap()`. Unlike ephemeral passive seeds, bootstrap endpoints are never
+   permanently forgotten on join promotion or retry exhaustion. While `members.size() >= targetPeers`, they generate
+   **zero** network traffic; whenever `members.size() < targetPeers` (including full isolation), missing bootstrap
+   endpoints are re-probed with capped exponential backoff (`seedRetryMs` up to `maxBootstrapBackoffMs`). Self
+   addresses are ignored automatically so all cluster nodes can share symmetric bootstrap lists.
 
 To prevent the overlay from saturating all nodes at `maxPeers` and causing join storms or redirects to dead-end,
 `MembershipSettings` distinguishes **`targetPeers`** from **`maxPeers`** (`targetPeers <= maxPeers`):
@@ -85,9 +91,14 @@ Two anti-oscillation mechanisms inspired by Uber Ringpop harden state transition
 
 - **Flap Dampening**: transitioning `Alive -> Suspected` within `flapDecayMs` of the previous state change
   increments `Peer::flapScore`.
-- **Anti-Zombie Tombstones**: whenever a peer transitions to `Dead` or `Left` at incarnation `g`, `(id, g)` is stored
-  in the bounded `_tombstones` cache for `tombstoneTtlMs`. Stale `Alive` or `Suspect` rumors with `gen <= g` are
-  rejected so delayed packets cannot resurrect a dead node. A restarted node with `gen > g` supersedes the tombstone.
+- **Anti-Zombie Tombstones & Authenticated Incarnation Catch-Up**: whenever a peer transitions to `Dead` or `Left`
+  at incarnation `g`, `(id, g)` is stored in the bounded `_tombstones` cache for `tombstoneTtlMs`. Stale third-party
+  `Alive` or `Suspect` rumors with `gen <= g` are rejected so delayed packets cannot resurrect a dead node. A
+  restarted node with `gen > g` supersedes and clears the tombstone immediately. If a cryptographically authenticated
+  direct `ConnectRequest` or `ConnectResponseAck` (`SenderTrust::ClusterMember`) arrives with `gen <= g` (e.g., after
+  a fast restart with a reset counter), the peer does not silently lock it out — it replies with a `Ping` carrying the
+  `Dead(id, g)` rumor so the restarting node bumps `self.gen = g + 1` via self-refutation and rejoins on the next
+  retry.
 
 ---
 

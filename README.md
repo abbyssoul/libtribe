@@ -26,7 +26,8 @@ HyParView/Cyclon:
   library; all containers are fixed-capacity and pre-allocated via `Solace::MemoryManager`.
 
 See [docs/intro.md](docs/intro.md) for motivation, [docs/protocol.md](docs/protocol.md) for the full v1 protocol
-specification, and [docs/coding_convention.md](docs/coding_convention.md) for C++23 coding conventions.
+specification, [docs/lessons-for-prod-distributed-systems.md](docs/lessons-for-prod-distributed-systems.md) for
+field-tested SWIM lessons, and [docs/coding_convention.md](docs/coding_convention.md) for C++23 coding conventions.
 
 ## Usage
 
