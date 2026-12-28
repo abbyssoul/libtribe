@@ -20,6 +20,7 @@ option(PROFILE "Enable profile information" OFF)
 option(PKG_CONFIG "Enable installation of pkgconfig file" OFF)
 option(TRIBE_BUILD_TESTS "Build unit tests (requires GTest)" ON)
 option(TRIBE_BUILD_EXAMPLES "Build examples (requires libclime)" ON)
+option(TRIBE_BUILD_FUZZERS "Build libFuzzer fuzz targets (requires Clang)" OFF)
 
 # A shared library on Windows exports every symbol: the sources carry no export annotations.
 set(CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS ON)
@@ -27,6 +28,12 @@ set(CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS ON)
 # Include common compile flags
 include(cmake/compile_flags.cmake)
 include(GNUInstallDirs)
+
+# Fuzzing instruments the library too so libFuzzer gets full coverage feedback from parsers and engine.
+if(TRIBE_BUILD_FUZZERS)
+  add_compile_options(-fsanitize=fuzzer-no-link,address,undefined -fno-omit-frame-pointer)
+  add_link_options(-fsanitize=address,undefined)
+endif()
 
 find_package(libsolace CONFIG REQUIRED)
 find_package(libtextparse CONFIG REQUIRED)
@@ -55,6 +62,10 @@ endif()
 
 if(TRIBE_BUILD_EXAMPLES)
   add_subdirectory(examples)
+endif()
+
+if(TRIBE_BUILD_FUZZERS)
+  add_subdirectory(fuzz)
 endif()
 
 # Install include headers

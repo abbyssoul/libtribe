@@ -122,6 +122,9 @@ build/Release/bin/tribe_sim --nodes 100000 --seconds 90 --kill 0.01
 # Run static analysis (cpplint + cppcheck):
 make codecheck
 
+# Build and run libFuzzer targets (requires Clang; 600s per target by default):
+bash ci/fuzz.sh 60
+
 # Build and verify Conan package:
 conan create . -s compiler.cppstd=23
 ```

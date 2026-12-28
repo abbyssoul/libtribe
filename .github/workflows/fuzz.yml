@@ -1,0 +1,136 @@
+name: Fuzz
+
+# Fuzzes untrusted UDP inputs against the address parser, wire codec, and stateful SWIM engine
+# using Clang libFuzzer + ASan/UBSan. Every push/PR runs at least 10 minutes per target; nightly
+# schedules run longer and preserve the minimized corpus. Any crash, timeout, or invariant
+# violation is uploaded as a build artifact for direct local reproduction.
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  schedule:
+    - cron: '23 4 * * *'
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: 'Seconds to fuzz each target (minimum 600 recommended)'
+        required: false
+        default: '600'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fuzz:
+    name: fuzz_${{ matrix.target }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: address
+            max_len: 256
+          - target: protocol
+            max_len: 2048
+          - target: engine
+            max_len: 4096
+    env:
+      CC: clang-18
+      CXX: clang++-18
+      FUZZ_SECONDS: ${{ github.event_name == 'schedule' && '1200' || inputs.seconds || '600' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install build tools and detect Clang profile
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libclang-rt-18-dev
+          python -m pip install conan==2.34.0 ninja==1.13.0
+          conan profile detect --force
+
+      - name: Export pinned dependencies and build fuzz target
+        run: |
+          bash ci/export-deps.sh
+          conan install . -of build/fuzz --build=missing \
+            -s build_type=RelWithDebInfo \
+            -s compiler.cppstd=23 \
+            -c tools.build:skip_test=True
+          cmake -S . -B build/fuzz/build/RelWithDebInfo -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_CXX_STANDARD=23 \
+            -DCMAKE_TOOLCHAIN_FILE=generators/conan_toolchain.cmake \
+            -DTRIBE_BUILD_FUZZERS=ON \
+            -DTRIBE_BUILD_TESTS=OFF \
+            -DTRIBE_BUILD_EXAMPLES=OFF \
+            -DPKG_CONFIG=OFF
+          cmake --build build/fuzz/build/RelWithDebInfo \
+            --target tribe-fuzz-corpus fuzz_${{ matrix.target }} -j "$(nproc)"
+
+      - name: Generate seed corpus
+        run: |
+          mkdir -p build/fuzz/seeds
+          ./build/fuzz/build/RelWithDebInfo/bin/tribe-fuzz-corpus build/fuzz/seeds
+
+      - name: Restore cached corpus
+        uses: actions/cache/restore@v6
+        with:
+          path: build/fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+
+      - name: Fuzz ${{ matrix.target }} (${{ env.FUZZ_SECONDS }}s)
+        run: |
+          mkdir -p build/fuzz/corpus/${{ matrix.target }} build/fuzz/failures/${{ matrix.target }}
+          set -o pipefail
+          ./build/fuzz/build/RelWithDebInfo/bin/fuzz_${{ matrix.target }} \
+            -max_total_time="${FUZZ_SECONDS}" \
+            -max_len="${{ matrix.max_len }}" \
+            -timeout=10 \
+            -rss_limit_mb=2048 \
+            -print_final_stats=1 \
+            -artifact_prefix="build/fuzz/failures/${{ matrix.target }}/" \
+            "build/fuzz/corpus/${{ matrix.target }}" \
+            "build/fuzz/seeds/${{ matrix.target }}" \
+            2>&1 | tee "build/fuzz/failures/${{ matrix.target }}/fuzz_${{ matrix.target }}.log"
+
+      - name: Minimise corpus
+        if: always()
+        run: |
+          mkdir -p build/fuzz/corpus.min
+          ./build/fuzz/build/RelWithDebInfo/bin/fuzz_${{ matrix.target }} \
+            -merge=1 \
+            -max_len="${{ matrix.max_len }}" \
+            build/fuzz/corpus.min \
+            "build/fuzz/corpus/${{ matrix.target }}" || exit 0
+          rm -rf "build/fuzz/corpus/${{ matrix.target }}"
+          mv build/fuzz/corpus.min "build/fuzz/corpus/${{ matrix.target }}"
+
+      # Only the nightly schedule on master saves the shared corpus so a PR cannot poison it.
+      - name: Save corpus
+        if: always() && github.event_name == 'schedule'
+        uses: actions/cache/save@v6
+        with:
+          path: build/fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+
+      - name: Upload failure artifacts for reproduction
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-failures-${{ matrix.target }}-${{ github.run_attempt }}
+          path: build/fuzz/failures/${{ matrix.target }}/
+          if-no-files-found: ignore
+          retention-days: 30
