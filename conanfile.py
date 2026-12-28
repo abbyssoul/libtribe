@@ -91,7 +91,7 @@ class LibtribeConan(ConanFile):
         cmake_layout(self)
 
     def requirements(self):
-        self.requires("libsolace/[>=0.5.1 <1, include_prerelease]", transitive_headers=True)
+        self.requires("libsolace/[>=0.5.1 <1, include_prerelease]", transitive_headers=True, transitive_libs=True)
         self.requires("libtextparse/[>=0.1 <1, include_prerelease]")
 
     def validate(self):
