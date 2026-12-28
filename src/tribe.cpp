@@ -1730,7 +1730,14 @@ TribeEngine::onMessage(TimestampMs nowMs,
 	StepOutput out{};
 
 	// An id or an address proves nothing: anybody can write those of a member into a datagram.
-	if (trust != SenderTrust::ClusterMember && !std::holds_alternative<ConnectRequest>(message)) {
+	// Handle all untrusted traffic before touching any engine state (including tombstone pruning).
+	if (trust != SenderTrust::ClusterMember) {
+		if (auto const* req = std::get_if<ConnectRequest>(&message);
+			req && !_leaving && req->nodeInfo.id != _model.self().id) {
+			emitSend(out, srcAddress,
+					 ConnectResponseRejected{.reason = makeError(TribeError::Unauthorized, "Unauthorized")});
+		}
+
 		return Ok(mv(out));
 	}
 
