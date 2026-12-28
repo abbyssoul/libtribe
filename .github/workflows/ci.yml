@@ -1,0 +1,129 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Build the Conan package, run the unit tests, examples and test_package on every supported platform.
+  build:
+    name: ${{ matrix.config.name }} C++23 ${{ matrix.build_type }}${{ matrix.shared && ' shared' || '' }}
+    runs-on: ${{ matrix.config.runner }}
+    continue-on-error: ${{ matrix.config.experimental || false }}
+    strategy:
+      fail-fast: false
+      matrix:
+        config:
+          - { name: Linux x86_64 GCC,    runner: ubuntu-24.04,     cc: gcc,   cxx: g++ }
+          - { name: Linux x86_64 Clang,  runner: ubuntu-24.04,     cc: clang, cxx: clang++ }
+          - { name: Linux arm64 GCC,     runner: ubuntu-24.04-arm, cc: gcc,   cxx: g++ }
+          - { name: macOS arm64,         runner: macos-26 }
+          - { name: macOS x86_64,        runner: macos-26-intel }
+          - { name: Windows x86_64 MSVC, runner: windows-2025,     experimental: true }
+          - { name: Windows arm64 MSVC,  runner: windows-11-arm,   experimental: true }
+        build_type: [Release, Debug]
+        shared: [false]
+        include:
+          - config: { name: Linux x86_64 GCC, runner: ubuntu-24.04, cc: gcc, cxx: g++ }
+            build_type: Release
+            shared: true
+          - config: { name: macOS arm64, runner: macos-26 }
+            build_type: Release
+            shared: true
+          - config: { name: Windows x86_64 MSVC, runner: windows-2025, experimental: true }
+            build_type: Release
+            shared: true
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Conan
+        run: python -m pip install conan==2.34.0
+
+      - name: Select compiler
+        if: matrix.config.cc
+        shell: bash
+        run: |
+          echo "CC=${{ matrix.config.cc }}" >> "$GITHUB_ENV"
+          echo "CXX=${{ matrix.config.cxx }}" >> "$GITHUB_ENV"
+
+      - name: Detect Conan profile
+        shell: bash
+        run: |
+          conan profile detect --force
+          conan profile show --format=json > ci-profile.json
+
+      - name: Cache Conan packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.conan2/p
+          key: conan-2.34-${{ matrix.config.runner }}-${{ matrix.config.cxx }}-23-${{ matrix.build_type }}-${{ matrix.shared }}-${{ hashFiles('conanfile.py', 'ci/export-deps.sh', 'ci-profile.json') }}
+
+      - name: Export pinned dependencies
+        shell: bash
+        run: DEPS_RECORD=build/exports bash ci/export-deps.sh
+
+      - name: Lock the resolved dependency revisions
+        shell: bash
+        run: >
+          conan lock create . --lockfile-out=build/ci.lock
+          -s build_type=${{ matrix.build_type }}
+          -s compiler.cppstd=23
+          -o "&:shared=${{ matrix.shared && 'True' || 'False' }}"
+
+      - name: Check the lock against the exported recipes
+        shell: python
+        run: |
+          import json
+          from pathlib import Path
+          locked = {ref.split("%")[0] for ref in json.loads(Path("build/ci.lock").read_text())["requires"]}
+          for name in ("libsolace", "libtextparse"):
+              expected = json.loads(Path(f"build/exports/{name}.json").read_text())["reference"]
+              if expected not in locked:
+                  raise SystemExit(f"Expected {expected}, resolved {locked}")
+
+      - name: Build, test and package
+        shell: bash
+        run: >
+          conan create . --lockfile=build/ci.lock --build=missing --build="libtribe/*"
+          -c "libsolace/*:tools.build:skip_test=True"
+          -c "libtextparse/*:tools.build:skip_test=True"
+          -c "libclime/*:tools.build:skip_test=True"
+          -s build_type=${{ matrix.build_type }}
+          -s compiler.cppstd=23
+          -o "&:shared=${{ matrix.shared && 'True' || 'False' }}"
+
+  # Debug build with AddressSanitizer and UndefinedBehaviorSanitizer.
+  sanitizers:
+    name: Sanitizers (Linux Clang)
+    runs-on: ubuntu-24.04
+    env:
+      CC: clang
+      CXX: clang++
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install conan==2.34.0 ninja==1.13.0
+      - run: conan profile detect --force
+      - run: bash ci/export-deps.sh
+      - name: Build and run tests
+        run: |
+          ./configure --enable-debug --enable-sanitizer
+          make test examples CONAN_FLAGS='-c "libsolace/*:tools.build:skip_test=True" -c "libtextparse/*:tools.build:skip_test=True" -c "libclime/*:tools.build:skip_test=True"'

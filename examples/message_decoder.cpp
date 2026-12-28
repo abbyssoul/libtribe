@@ -13,84 +13,159 @@
 *  See the License for the specific language governing permissions and
 *  limitations under the License.
 */
+/*******************************************************************************
+ * libtribe Example: Message Decoder
+ *	@file		examples/message_decoder.cpp
+ *	@brief		Decode a binary tribe gossip datagram from a file or stdin
+ ******************************************************************************/
+#include "tribe/ostream.hpp"
+#include "tribe/protocol/messageParser.hpp"
 
-#include <tribe/protocol/messageParser.hpp>
+#include <clime/parser.hpp>
+#include <solace/memoryManager.hpp>
+#include <solace/output_utils.hpp>
 #include <solace/stringView.hpp>
+#include <solace/version.hpp>
 
-#include <iostream>
+#include <cstdlib>
 #include <fstream>
 #include <iomanip>
-#include <getopt.h>
+#include <iostream>
+#include <string>
 
 
 using namespace Solace;
 using namespace tribe;
 
 
-/// Print app usage
-int usage(const char* progname) {
-    std::cout << "Usage: " << progname
-              << "[-m <size>] "
-              << "[-p <version>] "
-              << "[-h] "
-              << " [FILE]..."
-              << std::endl;
+namespace /* anonymous */ {
 
-    std::cout << "Parse gossip protocol message and display it in a human-readable form\n\n"
-              << "Options: \n"
-              << " -m <size> - Use maximum buffer size for a message [Default: " << kMaxMesssageSize << "]\n"
-              << " -p <version> - Use specific protocol version [Default: " << Parser::PROTOCOL_VERSION << "]\n"
-              << " -h - Display help and exit\n"
-              << std::endl;
+struct GossipMessagePrinter {
+	void operator() (ConnectRequest const& msg) const {
+		std::cout << "ConnectRequest { \"nodeInfo\": " << msg.nodeInfo
+				  << ", \"token\": " << msg.token
+				  << ", \"auth\": " << msg.auth << " }\n";
+	}
 
-    return EXIT_SUCCESS;
+	void operator() (ConnectResponseAck const& msg) const {
+		std::cout << "ConnectResponseAck { \"self\": " << msg.self
+				  << ", \"token\": " << msg.token << " }\n";
+	}
+
+	void operator() (ConnectResponseRedirect const& msg) const {
+		std::cout << "ConnectResponseRedirect { \"altAddress\": " << msg.altAddress
+				  << ", \"reason\": " << msg.reason << " }\n";
+	}
+
+	void operator() (ConnectResponseRejected const& msg) const {
+		std::cout << "ConnectResponseRejected { \"reason\": " << msg.reason << " }\n";
+	}
+
+	void operator() (LeaveMessage const& msg) const {
+		std::cout << "LeaveMessage { \"nodeInfo\": " << msg.nodeInfo
+				  << ", \"token\": " << msg.token << " }\n";
+	}
+
+	void operator() (PingMessage const& msg) const {
+		std::cout << "PingMessage { \"originId\": " << msg.originId
+				  << ", \"targetId\": " << msg.targetId
+				  << ", \"ttl\": " << static_cast<uint32>(msg.ttl) << " }\n";
+	}
+
+	void operator() (PongMessage const& msg) const {
+		std::cout << "PongMessage { \"originId\": " << msg.originId
+				  << ", \"targetInfo\": " << msg.targetInfo
+				  << ", \"ttl\": " << static_cast<uint32>(msg.ttl) << " }\n";
+	}
+
+	void operator() (BroadcastMessage const& msg) const {
+		std::cout << "BroadcastMessage { \"nodeInfo\": " << msg.nodeInfo << " }\n";
+	}
+};
+
+
+bool
+readAndPrintMessage(std::istream& input, MemoryResource& memBuffer, MessageParser const& parser) {
+	auto const capacity = memBuffer.size();
+	auto*      rawDest  = reinterpret_cast<char*>(memBuffer.view().dataAddress());
+
+	input.read(rawDest, static_cast<std::streamsize>(capacity));
+	auto const bytesRead = input.gcount();
+	if (bytesRead <= 0) {
+		std::cerr << "Error: No message bytes read from input\n";
+
+		return false;
+	}
+
+	ByteReader reader{memBuffer.view().slice(0, static_cast<MemoryView::size_type>(bytesRead))};
+	auto const maybeMessage = parser.parse(reader);
+	if (!maybeMessage) {
+		std::cerr << "Error: Failed to parse message: " << maybeMessage.getError() << '\n';
+
+		return false;
+	}
+
+	std::visit(GossipMessagePrinter{}, *maybeMessage);
+
+	return true;
 }
 
+}  // anonymous namespace
 
-/**
- * A simple example of decoding a 9P message from a file / stdin and printing it in a human readable format.
- */
-int main(int argc, char* const* argv) {
-    size_type maxMessageSize = kMaxMesssageSize;
-    StringView requiredVersion = Parser::PROTOCOL_VERSION;
 
-    int c;
-    while ((c = getopt(argc, argv, "m:p:h")) != -1)
-        switch (c) {
-        case 'm': {
-            int requestedSize = atoi(optarg);
-            if (requestedSize <= 0) {
-                std::cerr << "Option - "<< optopt << " requires positive interger value.\n";
-                return EXIT_FAILURE;
-            }
-            maxMessageSize = requestedSize;
-        } break;
-        case 'p':
-            requiredVersion = StringView{optarg};
-            break;
-        case 'h':
-            return usage(argv[0]);
-        default:
-            return EXIT_FAILURE;
-    }
+int
+main(int argc, char const* argv[]) {
+	using clime::Parser;
 
-	MessageParser proc;
-    MemoryManager memManager{proc.maxPossibleMessageSize()};
-    auto buffer = memManager.allocate(proc.maxPossibleMessageSize());
+	auto const        appVersion     = Version{0, 1, 0};
+	Gossip::size_type maxMessageSize = Gossip::MaxMessageSize;
+	StringView        filePath{};
 
-    if (optind < argc) {
-        for (int i = optind; i < argc; ++i) {
-            std::ifstream input(argv[i]);
-            if (!input) {
-                std::cerr << "Failed to open file: " << std::quoted(argv[i]) << std::endl;
-                return EXIT_FAILURE;
-            }
+	auto const action = Parser{"Parse a binary tribe gossip message from a file or stdin"}
+								.options({
+										Parser::printHelp(),
+										Parser::printVersion("message_decoder", appVersion),
+										{{"m", "max-size"}, "Maximum message buffer size in bytes", &maxMessageSize},
+										{{"f", "file"}, "Input file path (reads stdin if omitted)", &filePath},
+								})
+								.parseDetailed(argc, argv);
 
-            readAndPrintMessage(input, buffer, proc);
-        }
-    } else {
-        readAndPrintMessage(std::cin, buffer, proc);
-    }
+	if (!action) {
+		auto const& error = action.getError();
+		if (!error.cause) {
+			return EXIT_SUCCESS;
+		}
+		std::cerr << "Invalid argument at index " << error.index << ": " << error.cause << '\n';
 
-    return EXIT_SUCCESS;
+		return EXIT_FAILURE;
+	}
+
+	if (maxMessageSize == 0) {
+		std::cerr << "Option --max-size requires a positive integer value.\n";
+
+		return EXIT_FAILURE;
+	}
+
+	auto& memManager = getSystemHeapMemoryManager();
+	auto  buffer     = memManager.allocate(maxMessageSize);
+	if (!buffer) {
+		std::cerr << "Failed to allocate message buffer: " << buffer.getError() << '\n';
+
+		return EXIT_FAILURE;
+	}
+
+	MessageParser const parser{};
+	if (!filePath.empty()) {
+		std::string const pathStr{filePath.data(), filePath.size()};
+		std::ifstream     input{pathStr, std::ios::binary};
+		if (!input) {
+			std::cerr << "Failed to open file: " << std::quoted(pathStr) << '\n';
+
+			return EXIT_FAILURE;
+		}
+
+		return readAndPrintMessage(input, *buffer, parser) ? EXIT_SUCCESS : EXIT_FAILURE;
+	}
+
+	return readAndPrintMessage(std::cin, *buffer, parser) ? EXIT_SUCCESS : EXIT_FAILURE;
 }

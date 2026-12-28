@@ -1,0 +1,44 @@
+name: "Code linter"
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install cpplint==1.6.1 conan==2.34.0 ninja==1.13.0
+      - run: conan profile detect --force
+
+      - name: Configure
+        run: ./configure
+
+      - name: Cpplint
+        run: make cpplint
+
+      - name: Build pinned Cppcheck
+        run: |
+          git clone --depth 1 --branch 2.23.0 https://github.com/danmar/cppcheck.git tools/cppcheck
+          make -C tools/cppcheck -j2 cppcheck
+
+      # Cppcheck reads the compile commands of a configured build, so it needs the dependencies.
+      - name: Export pinned dependencies
+        run: bash ci/export-deps.sh
+
+      - name: Cppcheck
+        run: make cppcheck CPPCHECK=tools/cppcheck/cppcheck CONAN_FLAGS='-c "libsolace/*:tools.build:skip_test=True" -c "libtextparse/*:tools.build:skip_test=True" -c "libclime/*:tools.build:skip_test=True"'
+
+      - name: Check API documentation
+        run: |
+          sudo apt-get update && sudo apt-get install -y doxygen graphviz
+          make doc
+          test -s docs/html/index.html
