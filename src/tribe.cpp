@@ -641,28 +641,53 @@ TribeEngine::rebuildProbeRing() noexcept {
 }
 
 
-void
-TribeEngine::prioritizeProbeTarget(NodeID id) noexcept {
-	if (_probeCursor >= _probeRing.size()) {
-		rebuildProbeRing();
-	}
-
-	for (auto i = _probeCursor; i < _probeRing.size(); ++i) {
-		if (_probeRing[i] == id) {
-			if (i != _probeCursor) {
-				using std::swap;
-				swap(_probeRing.view()[i], _probeRing.view()[_probeCursor]);
-			}
-
-			return;
+Optional<MemberEntry&>
+TribeEngine::leastAskedSuspect() noexcept {
+	Optional<MemberEntry&> chosen{none};
+	for (auto& entry : _model.members()) {
+		if (!TribeModel::isSuspected(entry.peer)) {
+			continue;
+		}
+		if (!chosen) {
+			chosen = Optional<MemberEntry&>{entry};
+			continue;
+		}
+		auto const& suspicion = entry.peer.suspicion;
+		auto const& best      = (*chosen).peer.suspicion;
+		if (suspicion.timesAsked < best.timesAsked
+			|| (suspicion.timesAsked == best.timesAsked && suspicion.deadlineMs < best.deadlineMs)) {
+			chosen = Optional<MemberEntry&>{entry};
 		}
 	}
 
-	// Not in the remaining tail of the current round: place it at the front of the remaining queue.
-	if (_probeCursor < _probeRing.size()) {
-		_probeRing.view()[_probeCursor] = id;
-	} else if (!_probeRing.full()) {
-		static_cast<void>(_probeRing.push_back(id));
+	return chosen;
+}
+
+
+void
+TribeEngine::remindSuspects(StepOutput& out) noexcept {
+	for (uint32 i = 0; i < MaxRemindersPerProbe; ++i) {
+		auto suspect = leastAskedSuspect();
+		if (!suspect || (_pendingProbe.active && _pendingProbe.targetId == (*suspect).id)) {
+			return;
+		}
+
+		// No need to wait for the Ack: this tells of the suspicion, so the answer has a higher incarnation. Other rumors
+		// would be wasted on a peer that may be dead.
+		(*suspect).peer.suspicion.timesAsked += 1U;
+		GossipList accusation{};
+		static_cast<void>(accusation.push_back(GossipItem{
+				.kind = GossipKind::Suspect,
+				.node = NodeInfo{.id = (*suspect).id, .gen = (*suspect).peer.generation},
+				.from = _model.self().id,
+		}));
+		emitSend(out, (*suspect).peer.address, PingMessage{
+				.seqNo    = ++_seqCounter,
+				.origin   = _model.self(),
+				.targetId = (*suspect).id,
+				.gossip   = accusation,
+				.sample   = {},
+		});
 	}
 }
 
@@ -671,6 +696,13 @@ Optional<NodeID>
 TribeEngine::nextProbeTarget() noexcept {
 	if (_model.members().empty()) {
 		return none;
+	}
+
+	// A healthy suspect refutes when it is asked. With a large view, its turn in the ring comes too late.
+	if (auto suspect = leastAskedSuspect(); suspect && (*suspect).peer.suspicion.timesAsked == 0) {
+		(*suspect).peer.suspicion.timesAsked += 1U;
+
+		return (*suspect).id;
 	}
 
 	for (int attempt = 0; attempt < 2; ++attempt) {
@@ -729,9 +761,6 @@ TribeEngine::markPeerSuspected(NodeID id, NodeID accuserId, TimestampMs nowMs, S
 				.node = NodeInfo{.id = id, .gen = peer.generation},
 				.from = rumorOrigin,
 		});
-		// Probe the newly suspected peer next so a healthy target learns & refutes promptly,
-		// while a genuinely dead target collects independent confirmations.
-		prioritizeProbeTarget(id);
 		emitEvent(out, PeerSuspected{
 				.node          = NodeInfo{.id = id, .gen = peer.generation},
 				.confirmations = confirmations,
@@ -817,17 +846,23 @@ TribeEngine::applyGossip(GossipList const& gossip,
 	for (auto const& item : gossip) {
 		// Buddy / Self-Refutation: if someone suspects or declares us dead at >= our incarnation, refute!
 		if (item.node.id == _model.self().id) {
-			if ((item.kind == GossipKind::Suspect || item.kind == GossipKind::Dead)
-				&& item.node.gen >= _model.self().gen) {
-				auto const newGen = _model.bumpSelfGeneration(item.node.gen);
-				adjustLhm(1);  // Lifeguard: being suspected signals local slowness.
+			if (item.kind == GossipKind::Suspect || item.kind == GossipKind::Dead) {
+				bool const isNews = item.node.gen >= _model.self().gen;
+				if (isNews) {
+					_model.bumpSelfGeneration(item.node.gen);
+					adjustLhm(1);  // Lifeguard: being suspected signals local slowness.
+				}
+				// Who still talks about an earlier incarnation has missed the refutation: tell them again. This starts
+				// nothing anew while the news is still in the queue.
 				enqueueGossip(GossipItem{
 						.kind    = GossipKind::Alive,
 						.node    = _model.self(),
 						.from    = _model.self().id,
 						.address = _selfAddress,
 				});
-				emitEvent(out, SelfRefuted{.newIncarnation = newGen});
+				if (isNews) {
+					emitEvent(out, SelfRefuted{.newIncarnation = _model.self().gen});
+				}
 			}
 			continue;
 		}
@@ -1628,6 +1663,8 @@ TribeEngine::startNextProbe(TimestampMs nowMs, StepOutput& out) noexcept {
 			.gossip   = packGossip(*maybeTargetId),
 			.sample   = sample,
 	});
+	// What made a healthy peer a suspect, such as an overload, may have lost the probe of it as well.
+	remindSuspects(out);
 }
 
 

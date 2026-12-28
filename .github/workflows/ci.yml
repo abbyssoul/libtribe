@@ -103,6 +103,7 @@ jobs:
           -c "libtextparse/*:tools.build:skip_test=True"
           -c "libclime/*:tools.build:skip_test=True"
           -c "libkvic/*:tools.build:skip_test=True"
+          -c "liblogq/*:tools.build:skip_test=True"
           -s build_type=${{ matrix.build_type }}
           -s compiler.cppstd=23
           -o "&:shared=${{ matrix.shared && 'True' || 'False' }}"
@@ -127,4 +128,4 @@ jobs:
       - name: Build and run tests
         run: |
           ./configure --enable-debug --enable-sanitizer
-          make test examples CONAN_FLAGS='-c "libsolace/*:tools.build:skip_test=True" -c "libtextparse/*:tools.build:skip_test=True" -c "libclime/*:tools.build:skip_test=True" -c "libkvic/*:tools.build:skip_test=True"'
+          make test examples CONAN_FLAGS='-c "libsolace/*:tools.build:skip_test=True" -c "libtextparse/*:tools.build:skip_test=True" -c "libclime/*:tools.build:skip_test=True" -c "libkvic/*:tools.build:skip_test=True" -c "liblogq/*:tools.build:skip_test=True"'

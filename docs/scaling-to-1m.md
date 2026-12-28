@@ -1,6 +1,8 @@
 # Plan: a cluster of 1,000,000 peers
 
 **Status:** plan of 28 December 2026. Steps 1, 2 and 3 are done, see [Baseline](#baseline) and [Step 3](#3-an-overlay-that-heals-done). [Step 5](#5-a-driver-for-production) has begun. Steps 4, 6 and 7 are open.
+[Views of 60% to 80% of the cluster](#large-views-on-real-computers) were tested on real computers: they showed a fault, which
+is fixed, and limits.
 
 **The goal** is a cluster of 1,000,000 nodes in total, with 100,000 on the way. A node never holds the whole cluster. It
 holds a partial view, whose size is set by the memory it can spare. So the cost of a node must depend on the size of its
@@ -77,9 +79,9 @@ build/Release/bin/tribe_sim --nodes 100000 --seconds 90 --kill 0.01
 - **Give suspects time to answer:**
   - Gossip-relayed `Suspect` rumors preserve the original `accuserId` instead of overwriting `from = self`, eliminating
     Dogpile echo amplification that previously collapsed suspicion timeouts from `T_max` to `T_min` on a single missed probe.
-  - Newly suspected peers are moved to the front of `_probeRing` (`prioritizeProbeTarget`) once on `Alive -> Suspected`
-    so healthy targets learn and refute within one probe period, while truly dead targets gather independent confirmations
-    faster.
+  - Newly suspected peers are probed out of turn, so healthy targets learn and refute early, while truly dead targets gather
+    independent confirmations faster. The first version did that only for the last of several suspects, see
+    [large views](#large-views-on-real-computers).
   - `computeSuspicionTimeoutMs()` scales with `LHM` so stretched probe rounds under loss do not expire healthy suspects.
 - **Relays:** when `_relays.full()`, `handlePingRequest` answers with `Nack` instead of dropping silently.
 
@@ -194,10 +196,11 @@ most of its time on clients that had given up.
   warns if the system grants less to receive. It reports what the kernel dropped every 10 s, and all counters at the end.
   **Raise `net.core.rmem_max`**, or the kernel silently keeps 208 KiB, see [below](#what-buffers-and-batches-changed).
 - **Sending never waits (done):** what does not fit into a full socket is dropped and counted.
-- **Logging must not stop the protocol.** Events are written to stdout with `std::endl`. When nobody read apsiod's log, it
-  stopped for all clients. Here the node would be declared dead. Use a queue that discards.
-- **HMAC** takes 1.6 µs for a full ping with libsolace's `Sha256`, in each direction. Keep the prepared key, and use the
-  processor's SHA instructions.
+- **Logging does not stop the protocol (done):** the driver logs through [liblogq](https://github.com/abbyssoul/liblogq),
+  which apsiod uses too. A thread writes, and new lines are dropped while nobody reads. `verify_cluster.py` runs a peer
+  whose log nobody reads: before, nobody could join it, and it never ended.
+- **HMAC (done):** libsolace's `HmacSha256` keeps the prepared key, and `Sha256` uses the instructions of x86 and ARM
+  processors that have them. See [below](#what-buffers-and-batches-changed).
 - **Metrics:** members, seeds, rumours that wait, probes that failed, local health, and drops.
 - **Output that does not fit is lost silently.** `StepOutput` holds 32 datagrams and 16 events. With more than 32 peers,
   `leave()` does not reach all of them, and the driver can miss `PeerDead`. Let the driver ask for the rest.
@@ -221,7 +224,10 @@ of a burst are sent at once, in a virtual machine with 4 processors. One run eac
   pings/s. With HMAC it is about 4%. Entering the kernel was the smaller part: about two thirds of the cycles are spent on
   the way of each datagram through the kernel, and none of its functions takes more than 6%.
 - **500,000 pings/s are not reached.** One core answered 440,000 to 470,000/s at best, against 360,000 to 390,000/s before,
-  and 110,000 to 230,000/s with HMAC. HMAC is the next thing to change. After that, decoding costs most in the program.
+  and 110,000 to 230,000/s with HMAC, before the change below. Apart from the kernel, decoding costs most now.
+- **Faster HMAC takes a third off a signed ping** and its `Ack`: about 10,200 cycles instead of 15,700, of which HMAC takes
+  1,500 instead of 7,500 (three runs at 100,000 pings/s). At full load, 404,000 instead of 247,000/s were answered in one
+  pair of runs, and 232,000 instead of 142,000/s in another, with a slower clock.
 - Do not make the buffer much larger: pings that wait for longer than `ackTimeoutMs` are answered for nothing. 4 MiB hold
   about 8,700 small datagrams, or some 20 ms of work.
 - Compare cycles, not pings/s: the clock of a notebook changes with its temperature, and results differed by a factor of 2.
@@ -290,6 +296,99 @@ this one gets 10% for 100,000. Datagrams do not arrive sorted, so here the order
 
 **What the simulator leaves out:** the time that a processor needs, and sockets measured in bytes: its queue counts
 datagrams.
+
+### Large views on real computers
+
+`tribe_swarm` ran on 28 and 29 December 2026 on two Raspberry Pi 5 (4 cores, 8 GB), two servers (8 and 28 cores) and a
+notebook that also had other work, all with 1 Gb/s. Every peer had its own socket, and every datagram was signed. One run
+each, except where it says so. At one moment, 1%, 2% or 10% of the peers were killed.
+
+| Peers | View (`maxPeers`/`targetPeers`) | All views filled | Healthy peers declared dead | Deaths found, median and p99 |
+| --- | --- | --- | --- | --- |
+| 1,000 | 16/12 | 5 s after the last start | 0 | 16 s, 39 s |
+| 1,000 | 128/96 | 5 s | 0 | 23 s, 42 s |
+| 1,000 | 800/600 | 5 s | 0 | 18 s, more than 50 s |
+| 1,000, 10% die | 16/12 | 5 s | 0 | 20 s, 54 s |
+| 1,000, 10% die | 800/600 | 5 s | 0 | 33 s to 45 s, more than 90 s: 1% of the links were still dead then |
+| 10,000 | 16/12 | 5 s | 0 | 14 s, 35 s |
+| 10,000, before the fix | 1,024/768 | 35 s, both Pis at full load | **46,218** and **1,959** in two runs | 42 s, more than 60 s |
+| 10,000, after the fix | 1,024/768 | 45 s | **0** in three runs | 35 s, more than 40 s |
+| 10,000 | 8,000/7,000 | **Never**: 2,468 peers on average after 275 s | Not known, see below | The run ended too early |
+| 100,000 | 16/12 and 8/6 | 5 s | 0 | 13 s, 35 s |
+| 100,000 | the same, and 2 peers that want 70,000 | 5 s, but the two hardly grew after 27,000 | **44,842**, all of them the two large peers | 14 s to 18 s, 42 s |
+| 100,000 | the same, and 12 that want 70,000 | the 12 stopped at 14,000 to 19,000 | the large ones first, then others | not comparable, see below |
+
+"Declared dead" counts each peer that did so. An engine reports 8 deaths in a step at most, so deaths found are too few.
+
+**Small views are ready for 100,000.** No datagram was lost, a Pi with 20,000 peers used one core, and a peer took 8 KiB.
+1,000 peers can hold 80% of each other as well. What breaks with more than that:
+
+1. **A healthy suspect was not asked, or only once. Fixed.** Any overload that causes many suspicions started it, and one
+   wrong death was enough for many: `Dead` is believed at once by all who hold the peer with that generation.
+   - Only the last of several suspects was probed soon. The others waited for their turn: 14 s with 14 peers, but 15 minutes
+     with 900, and their time runs out after 71 s at most. Now each new suspect is probed once out of turn.
+   - That was not enough: two runs still had 2,305 and 18,113 false deaths. In a traced run, 414 wrong timeouts led to about
+     11,700. All 414 suspects had been asked once within 5 s, during the overload, and never again, although the network was
+     idle for the 11 s to 60 s that they had left. Now suspects that did not answer are pinged again, two with each probe.
+   - After that, three runs lost 29,114, 18,882 and 10,189 datagrams in the join storm, and **nobody was declared dead
+     wrongly**. In the simulator, small views find deaths as fast as before. At rest the traffic is the same. It is 2% higher
+     after 1% die, and up to 25% while 30% are dead.
+2. **Suspicions do not end soon. Open.** They went on for minutes after the storm, about 1,000 each second in the cluster, all
+   about generations that the suspects had already left. A peer now answers such a rumor with `Alive` again, but that did not
+   reduce them. The likely cause is the room for gossip: each of 900 holders has to hear each refutation, and a queue has 32
+   entries, of which 8 fit into a datagram. This is an estimate and was not measured. It costs traffic but no longer peers.
+3. **The time for a datagram grows with the view.** 270 µs with 14,000 peers on a Pi and on the notebook, and 390 µs and 350 µs with
+   27,000. A peer gets a ping from each of `n` peers every 12 s or so, so the load grows with the square:
+   **one core is full at 27,000 to 29,000 peers**. 70,000 would need more than 6 cores, or tables with an index.
+4. **A full core turns a large peer into a dead one.** The two large peers just kept up, until 1% of the cluster died. The
+   rumours and probes about that filled their 4 MiB receive buffers, they lost up to 110,000 datagrams in 5 s, and the small
+   peers declared them dead. They lost two thirds of their links to them, which the large ones did not know.
+5. **A view needs as many places on the other side.** Links have two ends. With 10,000 peers that want 7,000, 35 million
+   links have to be made, each with two searches through a view. Peers with large views also take the places of the small ones:
+   12 of them took 15% of all small views, when each had only 15% of the cluster. With 70% it would be 8 of 12 places.
+6. **Filling a view is slow.** A large peer found 230 new ones each second: 70,000 take 5 minutes. 4,096 seeds instead of 32
+   changed little. An `Ack` brings 3 addresses, and most are known already once the view is large.
+7. **A round of probes takes `n` seconds.** With 800 peers, one-sided links stay for up to 13 minutes, and a death that
+   gossip did not bring is noticed as late. Only 32 rumours and 32 tombstones fit, which 100 deaths at once exceed.
+8. **Connection tracking.** On a host with Docker, 81 peers with 8,000/7,000 filled 200,000 entries of `nf_conntrack` in 25 s.
+   14,000 peers with 8/6 needed 170,000. `tribe_swarm` then stops itself, and counted the 162 peers of the two hosts
+   as healthy ones that were declared dead. They caused 93% of the timeouts in a traced run, so the number of false deaths
+   with 8,000/7,000 is not known. Some were real: healthy suspects did not answer in time while three hosts were at full load.
+
+**So** a view of 60% to 80% works while it has some hundred peers. For the goal nothing of it is needed, as the plan already
+says: views below 256. The first fault was important nevertheless, because a view of 128 already had it.
+
+#### HMAC on ARM
+
+The tests of libsolace pass on the Raspberry Pi 5, and its instructions give the same hashes as the portable code.
+
+| | Before | Now |
+| --- | --- | --- |
+| A block of SHA-256 on the Pi | 281 ns | 57 ns |
+| HMAC of 60, 250 and 1,200 bytes on the Pi | 1,649, 2,500 and 6,433 ns | 239, 400 and 1,209 ns |
+| The same on a server without the instructions | 1,434, 2,222 and 5,647 ns | 849, 1,512 and 5,062 ns |
+| Signed pings/s that `tribe_peer` answers on one core of the Pi, three runs | 110,000 | 161,000 |
+| The same without a signature | 181,000 | 181,000 |
+
+For a ping and its `Ack`, HMAC took 3.6 µs of 9.2 µs before, and takes 0.7 µs of 6.3 µs now, at full load.
+
+#### Testing on several computers
+
+```shell
+make swarm
+build/Release/bin/tribe_swarm --help
+build/Release/bin/tribe_swarm --bind 127.0.0.1:20000 --bootstraps 127.0.0.1:20000 --first-id 999 --peers 1000 --kill 0.01
+```
+
+- Start all computers at the same time with `--start-at`, and give each its own `--first-id`. The clocks have to be right.
+  All agree on who dies, so false deaths are counted without asking anybody.
+- Raise `ulimit -n` and `net.core.rmem_max`.
+- **Docker and firewalls track each pair of ports.** `tribe_swarm` stops at 200,000 entries, before other services lose
+  their connections. Entries stay for 2 minutes: wait before the next run. One run lost 28,000 peers because of that. In the
+  run with 12 large peers, tracking also stopped 28,000 peers after 85 s, so only what came before counts.
+- A computer with cable and Wi-Fi may answer through Wi-Fi, whatever address the socket has. One Pi did: 30,000 pings/s
+  instead of 161,000. Use `--device`.
+- Bind a peer that is measured to a core that does not handle the interrupts of the network card.
 
 ## Lessons from apsiod
 

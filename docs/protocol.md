@@ -132,6 +132,14 @@ Instead of picking purely random targets (which suffers long tail detection late
 `effectiveProbeIntervalMs()`, `TribeEngine` pops the next live target and sends a direct `PingMessage` with a unique
 monotonic `seqNo`.
 
+**New suspects go first.** A round takes as many probes as there are peers, so with a large view a suspect would be declared
+dead long before its turn. Each suspect is therefore probed once out of turn, the one whose time runs out first before the
+others.
+
+**Suspects are asked again.** The overload that made a healthy peer a suspect may have lost that probe too. With each probe,
+up to `MaxRemindersPerProbe = 2` suspects therefore get another `Ping`, those that were asked least often first. It holds only
+the `Suspect` item, and nobody waits for its `Ack`: a healthy peer answers with a higher incarnation, which ends the suspicion.
+
 ### 3.2 Direct Probe, Indirect `PingReq`, and Explicit `Nack`
 
 1. **Direct phase**: Sender transmits `PingMessage` to target `T` and arms a deadline at `now + effectiveAckTimeoutMs()`.
@@ -191,6 +199,10 @@ When `P` receives a `Suspect` or `Dead` item about itself with `item.gen >= self
 3. `P` enqueues an `Alive(self)` rumor and emits a `SelfRefuted` event.
 4. Because `applyGossip` runs before crafting the `Ack`, `P`'s immediate `Ack` already carries the higher
    incarnation and refutation gossip back to the suspecting peer.
+
+An item about an **earlier** incarnation (`item.gen < self.gen`) comes from somebody who missed that refutation. `P` only
+enqueues `Alive(self)` with its current incarnation again. It bumps nothing, does not touch its LHM, and emits no event.
+An `Alive(self)` that is still in the queue is not started anew, so many old rumors do not cause more gossip.
 
 ### 3.6 Infection-Style Gossip and Cyclon Peer Sampling
 

@@ -19,11 +19,11 @@
  *	@brief		Sends pings to a running tribe_peer as fast as it can, at a rate, or in one burst, and counts the answers
  ******************************************************************************/
 #include "datagramSocket.hpp"
-#include "hmacSha256.hpp"
 
 #include "tribe/protocol/messageWriter.hpp"
 
 #include <clime/parser.hpp>
+#include <solace/hashing/hmac.hpp>
 #include <solace/output_utils.hpp>
 #include <solace/version.hpp>
 
@@ -89,7 +89,7 @@ encodePing(Options const& options, uint32 sender, MutableMemoryView dest) {
 		return 0;
 	}
 	if (!options.clusterSecret.empty()) {
-		auto const tag = computeHmacSha256(options.clusterSecret.view(), writer.viewWritten());
+		auto const tag = hashing::HmacSha256{options.clusterSecret.view()}.sign(writer.viewWritten());
 		if (!writer.write(tag.data())) {
 			return 0;
 		}

@@ -54,6 +54,17 @@ if(TRIBE_BUILD_EXAMPLES)
   add_executable(tribe_flood EXCLUDE_FROM_ALL scale/tribe_flood.cpp)
   target_link_libraries(tribe_flood PRIVATE tribe_driver libclime::libclime Threads::Threads)
 
+  # Many real peers in one process, for clusters on several computers. Uses epoll and /proc.
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(tribe_swarm EXCLUDE_FROM_ALL scale/tribe_swarm.cpp)
+    target_link_libraries(tribe_swarm PRIVATE ${PROJECT_NAME} libclime::libclime Threads::Threads)
+    target_compile_options(tribe_swarm PRIVATE $<$<CXX_COMPILER_ID:GNU>:-Wno-strict-overflow>)
+    add_dependencies(test_${PROJECT_NAME} tribe_swarm)
+    add_test(NAME swarm_small_cluster
+      COMMAND tribe_swarm --bind 127.0.0.1:21000 --bootstraps 127.0.0.1:21000 --first-id 999 --peers 50 --threads 2
+              --join-seconds 1 --seconds 4 --every 2 --min-free-mib 100)
+  endif()
+
   target_sources(test_${PROJECT_NAME} PRIVATE test_datagramSocket.cpp)
   target_link_libraries(test_${PROJECT_NAME} tribe_driver)
 

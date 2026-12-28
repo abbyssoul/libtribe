@@ -84,6 +84,7 @@ struct SuspicionState {
 	TimestampMs                                   startedAtMs{0};
 	TimestampMs                                   deadlineMs{0};
 	Solace::InplaceVector<NodeID, MaxConfirmers>  confirmers{};
+	Solace::uint32                                timesAsked{0};  ///< Pings to it since the suspicion began.
 
 	[[nodiscard]] bool addConfirmer(NodeID confirmer) noexcept {
 		if (confirmers.contains(confirmer)) {
@@ -97,6 +98,7 @@ struct SuspicionState {
 		startedAtMs = 0;
 		deadlineMs  = 0;
 		confirmers.clear();
+		timesAsked  = 0;
 	}
 };
 

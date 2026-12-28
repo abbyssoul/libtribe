@@ -29,7 +29,8 @@ export_dependency() {
     fi
 }
 
-export_dependency libsolace 9707b4dd5f60eef31580465749969ea7e57ee670
+export_dependency libsolace e8d2acb7d2e5af7aebf49b582fbbe1713fb78f7d
 export_dependency libtextparse 8ad0d999534ea8d1b5617d5a44a2ba42ec03e7d6
 export_dependency libclime 1b6c7353d9b38e56b6eef04acf7b73cbe963a91c
 export_dependency libkvic 2ee071be9a1291675fca8c5ad155d281d0eca178
+export_dependency liblogq 099dd009bf6995f8e0695e5ba3583cd13279be5e

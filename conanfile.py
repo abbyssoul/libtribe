@@ -108,6 +108,7 @@ class LibtribeConan(ConanFile):
             self.test_requires("gtest/1.18.0")
             self.test_requires("libclime/[>=0.6 <1, include_prerelease]")
             self.test_requires("libkvic/[>=0.1 <1, include_prerelease]")
+            self.test_requires("liblogq/[>=0.1 <1, include_prerelease]")
             self.test_requires("asio/1.38.2")
 
     def generate(self):

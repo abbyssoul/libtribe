@@ -45,7 +45,7 @@ Apply them to library code, examples and tests. Keep changes local and require C
   `std::move`/`std::forward`. Use libsolace views and containers rather than STL ones. Views are trivially
   copyable: pass them by value.
 - Format with `.clang-format`: tabs, 120 columns, and the return type on its own line in top-level definitions.
-- Export pinned `libsolace`, `libtextparse`, `libclime` and `libkvic` recipes with `bash ci/export-deps.sh`, or use
+- Export pinned `libsolace`, `libtextparse`, `libclime`, `libkvic` and `liblogq` recipes with `bash ci/export-deps.sh`, or use
   `DEPS_SOURCE=.. bash ci/export-deps.sh` for sibling checkouts. Re-export after changing a sibling.
   Run `./configure` after changing the wrapper. Each `make test` refreshes Conan and CMake configuration.
 - `test/test_noAllocation.cpp` verifies that address parsing, message encoding/decoding, and protocol handling
@@ -55,8 +55,12 @@ Apply them to library code, examples and tests. Keep changes local and require C
   Try `--delay-ms 50` as well: with 10 ms, a storm of join requests and most one-sided links do not show.
   Run one at a time, it uses all cores. The order in which datagrams of one step arrive must stay random: sorted by
   sender, the cluster looked better at finding deaths than it is.
-- The driver in `examples/` gets copied, so it must never wait: not to receive, and not to send. Measure it with
+- The driver in `examples/` gets copied, so it must never wait: not to receive, not to send, and not
+  to log. Log through `logq::Log`, never to `std::cout`: a peer whose log nobody read was declared dead. Measure it with
   `make flood` and `build/Release/bin/tribe_flood`, in processor cycles for each ping (`perf stat`), as the clock changes.
   `DatagramSocket` has two ways, batched calls and one call for each datagram: test both, only Linux uses the first.
+- `make swarm` builds `tribe_swarm`, for tests on several computers. Before you use it, read
+  [what such a test needs](docs/scaling-to-1m.md#testing-on-several-computers): it can fill the connection table of a host that
+  runs Docker, and what is left of one run spoils the next one.
 - Follow [CONTRIBUTING.md](CONTRIBUTING.md) for tests and checks: register new test files in `test/CMakeLists.txt`
   and run `make test` and `make codecheck`.

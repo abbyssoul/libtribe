@@ -774,3 +774,124 @@ TEST_F(TestProtocol, disconnectCanBeSentWithoutAnotherPeerToOffer) {
 	EXPECT_TRUE(receiver.model().members().empty());
 	EXPECT_TRUE(receiver.model().findSeed(selfAddr).isNone());
 }
+
+
+/// A view of 126 peers, in which a rumor makes 8 healthy peers suspects at once. All of them have refuted it already.
+struct TestSuspects : public TestProtocol {
+	static constexpr uint32 Peers    = 126;
+	static constexpr uint32 Suspects = 8;  ///< All ids from 2 on. The accuser is the last peer.
+
+	/// Let 60 s pass, and count the deaths. Until @p worksFromMs, nothing that the engine sends arrives.
+	uint32 countDeaths(TribeEngine& engine, TimestampMs worksFromMs) const {
+		auto const addressOf = [](NodeID id) {
+			return makeIPv4Address(10, 0, 1, static_cast<uint8>(id.value), 5670);
+		};
+		for (uint32 i = 0; i < Peers; ++i) {
+			NodeInfo const peer{.id = {2U + i}, .gen = 1};
+			EXPECT_TRUE(engine.onMessage(0, addressOf(peer.id), ConnectRequest{.nodeInfo = peer}).isOk());
+		}
+
+		NodeInfo const accuser{.id = {1U + Peers}, .gen = 1};
+		GossipList     rumors{};
+		for (uint32 i = 0; i < Suspects; ++i) {
+			EXPECT_TRUE(rumors.push_back(GossipItem{
+					.kind = GossipKind::Suspect,
+					.node = NodeInfo{.id = {2U + i}, .gen = 1},
+					.from = accuser.id,
+			}).isOk());
+		}
+		EXPECT_TRUE(engine.onMessage(10, addressOf(accuser.id), PingMessage{
+				.seqNo    = 1,
+				.origin   = accuser,
+				.targetId = selfNodeInfo.id,
+				.gossip   = rumors,
+		}).isOk());
+
+		uint32 deaths = 0;
+		for (TimestampMs now = 20; now < 60000; now += 10) {
+			auto const out = engine.onTick(now).unwrap();
+			for (auto const& event : out.events) {
+				deaths += std::holds_alternative<PeerDead>(event) ? 1U : 0U;
+			}
+			for (auto const& directive : out.directives) {
+				auto const& sent = std::get<SendDatagram>(directive);
+				auto const* ping = std::get_if<PingMessage>(&sent.message);
+				if (!ping || now < worksFromMs) {
+					continue;
+				}
+				bool const isSuspect = ping->targetId.value < 2U + Suspects;
+				EXPECT_TRUE(engine.onMessage(now, sent.destination, AckMessage{
+						.seqNo     = ping->seqNo,
+						.responder = NodeInfo{.id = ping->targetId, .gen = isSuspect ? 2U : 1U},
+				}).isOk());
+			}
+		}
+
+		return deaths;
+	}
+
+	static void expectAllRefuted(TribeEngine const& engine) {
+		EXPECT_EQ(Peers, engine.model().members().size());
+		for (uint32 i = 0; i < Suspects; ++i) {
+			auto const peer = engine.model().findMember(NodeID{2U + i});
+			ASSERT_TRUE(peer.isSome());
+			EXPECT_TRUE(TribeModel::isAlive(*peer));
+			EXPECT_EQ(2U, (*peer).generation);
+		}
+	}
+};
+
+
+// A round of all peers takes 126 s, and a suspect has 51 s.
+TEST_F(TestSuspects, allAreProbedBeforeTheirTimeRunsOut) {
+	auto engine = makeEngine(MembershipSettings{.maxPeers = 128, .targetPeers = 96});
+
+	EXPECT_EQ(0U, countDeaths(engine, 0));
+	expectAllRefuted(engine);
+}
+
+
+TEST_F(TestSuspects, areAskedAgainWhenTheNetworkLostTheFirstProbe) {
+	auto engine = makeEngine(MembershipSettings{.maxPeers = 128, .targetPeers = 96});
+
+	EXPECT_EQ(0U, countDeaths(engine, 10000));
+	expectAllRefuted(engine);
+}
+
+
+TEST_F(TestProtocol, rumorsAboutAnEarlierIncarnationAreAnsweredWithAlive) {
+	for (auto const kind : {GossipKind::Suspect, GossipKind::Dead}) {
+		NodeInfo const self{.id = selfNodeInfo.id, .gen = 5};
+		auto           engine = makeTribeEngine(self, selfAddr, MembershipSettings{}, 42).unwrap();
+		ASSERT_TRUE(engine.onMessage(0, remoteAddr, ConnectRequest{.nodeInfo = peerNodeInfo}).isOk());
+
+		GossipList rumors{};
+		ASSERT_TRUE(rumors.push_back(GossipItem{
+				.kind = kind,
+				.node = NodeInfo{.id = self.id, .gen = 4},
+				.from = otherNodeInfo.id,
+		}).isOk());
+		PingMessage const ping{.seqNo = 1, .origin = peerNodeInfo, .targetId = self.id, .gossip = rumors};
+		auto const        out = engine.onMessage(10, remoteAddr, ping).unwrap();
+
+		// The answer already carries the news. It is no new refutation, and no sign that this node is slow.
+		EXPECT_EQ(self, engine.self());
+		EXPECT_EQ(0U, engine.localHealthMultiplier());
+		EXPECT_TRUE(out.events.empty());
+		ASSERT_EQ(1U, out.directives.size());
+		auto const& ack = std::get<AckMessage>(std::get<SendDatagram>(out.directives[0]).message);
+		GossipItem const alive{.kind = GossipKind::Alive, .node = self, .from = self.id, .address = selfAddr};
+		EXPECT_TRUE(ack.gossip.contains(alive));
+
+		// Hearing the rumor again does not start the news anew while it is still being passed on.
+		ASSERT_TRUE(engine.onMessage(20, remoteAddr, ping).isOk());
+		uint32 found = 0;
+		for (auto const& entry : engine.gossipQueue()) {
+			if (entry.item == alive) {
+				++found;
+				EXPECT_EQ(2U, entry.txCount);
+			}
+		}
+		EXPECT_EQ(1U, found);
+	}
+}

@@ -1,0 +1,899 @@
+/*
+*  Copyright 2026 Ivan Ryabov
+*
+*  Licensed under the Apache License, Version 2.0 (the "License");
+*  you may not use this file except in compliance with the License.
+*  You may obtain a copy of the License at
+*
+*      http://www.apache.org/licenses/LICENSE-2.0
+*
+*  Unless required by applicable law or agreed to in writing, software
+*  distributed under the License is distributed on an "AS IS" BASIS,
+*  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+*  See the License for the specific language governing permissions and
+*  limitations under the License.
+*/
+/*******************************************************************************
+ * libtribe: Many real peers in one process
+ *	@file		test/scale/tribe_swarm.cpp
+ *	@brief		Runs thousands of TribeEngines, each with its own UDP socket, as a part of a cluster on several computers
+ ******************************************************************************/
+#include "tribe/protocol/messageParser.hpp"
+#include "tribe/protocol/messageWriter.hpp"
+#include "tribe/tribe.hpp"
+
+#include <clime/parser.hpp>
+#include <solace/byteReader.hpp>
+#include <solace/byteWriter.hpp>
+#include <solace/hashing/hmac.hpp>
+#include <solace/memoryManager.hpp>
+#include <solace/output_utils.hpp>
+#include <solace/version.hpp>
+
+#include <netinet/in.h>
+#include <sys/epoll.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <system_error>
+#include <thread>
+#include <variant>
+#include <vector>
+
+
+using namespace Solace;
+using namespace tribe;
+
+
+namespace /* anonymous */ {
+
+using Clock = std::chrono::steady_clock;
+
+Version const         AppVersion{0, 1, 0};
+constexpr std::size_t MaxDatagramSize = Gossip::MaxMessageSize + hashing::HmacSha256::TagSize;
+constexpr std::size_t BatchSize       = 32;
+constexpr TimestampMs TickMs          = 10;
+constexpr TimestampMs Never           = std::numeric_limits<TimestampMs>::max();
+/// Entry points and peers with large views get ids below this one, and never die.
+constexpr uint32 FirstMortalId = 1000;
+/// Views that a thread looks through for one report: all of them would take longer than the work that is measured.
+constexpr uint64 MaxLinksChecked = 100000;
+
+std::atomic<bool> stopAsked{false};
+
+
+struct Options {
+	StringView bind{"127.0.0.1:10000"};
+	StringView device{};
+	StringView bootstraps{};
+	StringView clusterSecret{};
+	uint32     firstId{FirstMortalId};
+	uint32     peers{100};
+	uint32     threads{1};
+	uint32     receiveBuffer{0};
+	uint64     startAt{0};
+	uint32     joinSeconds{10};
+	uint32     seconds{60};
+	uint32     reportEvery{5};
+	float64    kill{0};
+	uint32     killAt{30};
+	uint32     maxTracked{200000};
+	uint32     minFreeMiB{2048};
+
+	MembershipSettings membership{.clusterId = GroupID{.value = 42}};
+};
+
+
+/// Everything that is added up between two reports, or since the start.
+struct Sums {
+	uint64 received{0};
+	uint64 receivedBytes{0};
+	uint64 sent{0};
+	uint64 sentBytes{0};
+	uint64 joinMessages{0};    ///< Sent: requests, their answers, and Disconnect.
+	uint64 notSent{0};
+	uint64 invalid{0};
+	uint64 suspected{0};       ///< Running peers that were suspected. Reported up to 16 for each step of an engine.
+	uint64 falseDeaths{0};     ///< Running peers that were declared dead.
+	uint64 falseHubDeaths{0};  ///< Of these, entry points and peers with large views.
+	uint64 deathsFound{0};
+	uint64 refuted{0};
+	uint64 engineNanoseconds{0};
+	uint64 ticks{0};
+	TimestampMs worstDelayMs{0};  ///< Longest time that a deadline had passed when its engine got to know.
+
+	void add(Sums const& other) noexcept {
+		received += other.received;
+		receivedBytes += other.receivedBytes;
+		sent += other.sent;
+		sentBytes += other.sentBytes;
+		joinMessages += other.joinMessages;
+		notSent += other.notSent;
+		invalid += other.invalid;
+		suspected += other.suspected;
+		falseDeaths += other.falseDeaths;
+		falseHubDeaths += other.falseHubDeaths;
+		deathsFound += other.deathsFound;
+		refuted += other.refuted;
+		engineNanoseconds += other.engineNanoseconds;
+		ticks += other.ticks;
+		worstDelayMs = std::max(worstDelayMs, other.worstDelayMs);
+	}
+};
+
+
+struct State {
+	uint64 up{0};
+	uint64 joined{0};
+	uint64 links{0};
+	uint64 smallestView{std::numeric_limits<uint64>::max()};
+	uint64 largestView{0};
+	uint64 linksChecked{0};
+	uint64 deadLinks{0};  ///< Of those checked, links to peers that were killed.
+	uint64 suspects{0};   ///< Of those checked, links to suspected peers that run.
+	uint64 hubLinks{0};   ///< Of those checked, links to entry points and peers with large views.
+	uint64 leastHealthy{0};  ///< Highest local health multiplier.
+
+	void add(State const& other) noexcept {
+		up += other.up;
+		joined += other.joined;
+		links += other.links;
+		smallestView = std::min(smallestView, other.smallestView);
+		largestView  = std::max(largestView, other.largestView);
+		linksChecked += other.linksChecked;
+		deadLinks += other.deadLinks;
+		suspects += other.suspects;
+		hubLinks += other.hubLinks;
+		leastHealthy = std::max(leastHealthy, other.leastHealthy);
+	}
+};
+
+
+struct PeerSlot {
+	TribeEngine engine{};
+	TimestampMs startAtMs{0};
+	uint32      id{0};
+	int         descriptor{-1};
+	bool        started{false};
+};
+
+
+constexpr uint64
+mix(uint64 value) noexcept {
+	value += 0x9e3779b97f4a7c15ULL;
+	value = (value ^ (value >> 30U)) * 0xbf58476d1ce4e5b9ULL;
+	value = (value ^ (value >> 27U)) * 0x94d049bb133111ebULL;
+
+	return value ^ (value >> 31U);
+}
+
+
+sockaddr_in
+toSocketAddress(Address const& address) noexcept {
+	sockaddr_in result{};
+	result.sin_family = AF_INET;
+	result.sin_port   = htons(address.port);
+	std::memcpy(&result.sin_addr.s_addr, address.bytes, Address::IPv4Length);
+
+	return result;
+}
+
+
+Address
+fromSocketAddress(sockaddr_in const& address) noexcept {
+	std::array<uint8, Address::IPv4Length> bytes{};
+	std::memcpy(bytes.data(), &address.sin_addr.s_addr, bytes.size());
+
+	return makeIPv4Address(bytes[0], bytes[1], bytes[2], bytes[3], ntohs(address.sin_port));
+}
+
+
+/// First number in a file of /proc, or none if there is no such file.
+Optional<uint64>
+readNumber(char const* path) {
+	std::ifstream file{path};
+	uint64        value = 0;
+
+	return (file >> value) ? Optional<uint64>{value} : none;
+}
+
+
+/// Value in KiB of a line such as "VmRSS:   123 kB".
+uint64
+readKiB(char const* path, std::string const& name) {
+	std::ifstream file{path};
+	std::string   line;
+	while (std::getline(file, line)) {
+		if (line.starts_with(name)) {
+			return std::strtoull(line.c_str() + name.size(), nullptr, 10);
+		}
+	}
+
+	return 0;
+}
+
+
+/// Datagrams that the kernel dropped, of all programs on this computer: their socket had no room.
+uint64
+readKernelDrops() {
+	std::ifstream file{"/proc/net/snmp"};
+	std::string   names;
+	std::string   values;
+	while (std::getline(file, names)) {
+		if (!names.starts_with("Udp:") || !std::getline(file, values)) {
+			continue;
+		}
+		std::istringstream nameStream{names};
+		std::istringstream valueStream{values};
+		std::string        name;
+		std::string        value;
+		while (nameStream >> name && valueStream >> value) {
+			if (name == "RcvbufErrors") {
+				return std::strtoull(value.c_str(), nullptr, 10);
+			}
+		}
+	}
+
+	return 0;
+}
+
+
+std::vector<Address>
+parseAddresses(StringView list) {
+	std::vector<Address> result;
+	std::istringstream   stream{std::string{list.data(), list.size()}};
+	std::string          item;
+	while (std::getline(stream, item, ',')) {
+		auto address = tryParseAddress(StringView{item.data(), static_cast<StringView::size_type>(item.size())});
+		if (!address || !(*address).isIPv4()) {
+			throw std::invalid_argument{"not an IPv4 address: " + item};
+		}
+		result.push_back(*address);
+	}
+
+	return result;
+}
+
+
+std::size_t
+engineMemory(Options const& options) noexcept {
+	auto const& membership = options.membership;
+	auto const  engine     = (std::size_t{membership.maxPeers} * (sizeof(MemberEntry) + sizeof(NodeID)))
+			+ (membership.maxSeeds * sizeof(SeedEntry)) + (membership.maxTombstones * sizeof(TombstoneEntry))
+			+ (membership.maxGossipEntries * sizeof(GossipQueueEntry));
+
+	return (static_cast<std::size_t>(options.peers) + 1U) * engine;
+}
+
+
+/// What all threads read and nobody changes.
+struct Cluster {
+	Options const&                     options;
+	std::vector<Address>               bootstraps{};
+	Optional<hashing::HmacSha256>      signature{none};
+	std::chrono::system_clock::time_point start{};
+
+	/// Time since all computers started together. All clocks have to be right.
+	[[nodiscard]] TimestampMs now() const noexcept {
+		auto const elapsed = std::chrono::system_clock::now() - start;
+
+		return static_cast<TimestampMs>(
+				std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()));
+	}
+
+	/// Every process knows who dies, without being told.
+	[[nodiscard]] bool isMortal(uint32 id) const noexcept {
+		return id >= FirstMortalId && static_cast<float64>(mix(id) >> 11U) * 0x1.0p-53 < options.kill;
+	}
+
+	[[nodiscard]] TimestampMs killAtMs() const noexcept { return TimestampMs{options.killAt} * 1000U; }
+	[[nodiscard]] bool isDead(uint32 id, TimestampMs nowMs) const noexcept {
+		return nowMs >= killAtMs() && isMortal(id);
+	}
+};
+
+
+/// One thread and its peers.
+class Worker {
+public:
+	Worker(Cluster const& cluster, std::vector<PeerSlot>&& peers)
+		: _cluster{cluster}
+		, _peers{mv(peers)}
+		, _due(_peers.size(), Never)
+		, _epoll{::epoll_create1(EPOLL_CLOEXEC)} {
+		if (_epoll < 0) {
+			throw std::system_error{errno, std::generic_category(), "epoll_create1"};
+		}
+		for (std::size_t i = 0; i < _peers.size(); ++i) {
+			epoll_event event{};
+			event.events   = EPOLLIN;
+			event.data.u64 = i;
+			if (::epoll_ctl(_epoll, EPOLL_CTL_ADD, _peers[i].descriptor, &event) != 0) {
+				throw std::system_error{errno, std::generic_category(), "epoll_ctl"};
+			}
+		}
+		for (std::size_t i = 0; i < BatchSize; ++i) {
+			_vectors[i]                  = iovec{.iov_base = _data[i].data(), .iov_len = _data[i].size()};
+			_headers[i]                  = mmsghdr{};
+			_headers[i].msg_hdr.msg_iov    = &_vectors[i];
+			_headers[i].msg_hdr.msg_iovlen = 1;
+			_headers[i].msg_hdr.msg_name   = &_sources[i];
+		}
+	}
+
+	Worker(Worker const&) = delete;
+	Worker& operator= (Worker const&) = delete;
+
+	~Worker() {
+		for (auto const& peer : _peers) {
+			if (peer.descriptor >= 0) {
+				::close(peer.descriptor);
+			}
+		}
+		::close(_epoll);
+	}
+
+	void run() {
+		std::array<epoll_event, 256> events{};
+		TimestampMs                  nextTickMs  = 0;
+		TimestampMs                  nextStateMs = 1000;
+		while (!stopAsked.load(std::memory_order_relaxed)) {
+			auto const count = ::epoll_wait(_epoll, events.data(), static_cast<int>(events.size()),
+											static_cast<int>(TickMs));
+			for (int i = 0; i < count; ++i) {
+				receive(events[static_cast<std::size_t>(i)].data.u64);
+			}
+
+			auto const now = _cluster.now();
+			if (now >= nextTickMs) {
+				nextTickMs = now + TickMs;
+				tick(now);
+			}
+			if (now >= nextStateMs) {
+				nextStateMs = now + 1000;
+				publish(now);
+			}
+		}
+	}
+
+	/// What happened since the last call. Can be called by another thread.
+	void collect(Sums& sums, State& state) {
+		std::lock_guard const lock{_mutex};
+		sums.add(_published);
+		_published = {};
+		state.add(_state);
+	}
+
+	/// Times from the death of a peer until one that held it noticed. Only after run() has ended.
+	[[nodiscard]] std::vector<TimestampMs> const& deathTimes() const noexcept { return _deathTimes; }
+
+private:
+	void receive(std::size_t index) {
+		auto& peer = _peers[index];
+		if (peer.descriptor < 0) {
+			return;
+		}
+		// Peers with many messages must not keep the others waiting.
+		for (int round = 0; round < 4; ++round) {
+			for (auto& header : _headers) {
+				header.msg_hdr.msg_namelen = sizeof(sockaddr_in);
+			}
+			auto const count = ::recvmmsg(peer.descriptor, _headers.data(), BatchSize, MSG_DONTWAIT, nullptr);
+			if (count <= 0) {
+				break;
+			}
+			if (peer.started) {
+				auto const now = _cluster.now();
+				for (std::size_t i = 0; i < static_cast<std::size_t>(count); ++i) {
+					handle(peer, now, fromSocketAddress(_sources[i]), wrapMemory(_data[i].data(), _headers[i].msg_len));
+				}
+			}
+			if (static_cast<std::size_t>(count) < BatchSize) {
+				break;
+			}
+		}
+		if (peer.started) {
+			askForDeadline(index, _cluster.now());
+		}
+	}
+
+	void handle(PeerSlot& peer, TimestampMs now, Address const& source, MemoryView datagram) {
+		++_sums.received;
+		_sums.receivedBytes += datagram.size();
+
+		auto content = datagram;
+		if (_cluster.signature) {
+			auto const tagSize = hashing::HmacSha256::TagSize;
+			if (datagram.size() <= tagSize) {
+				++_sums.invalid;
+				return;
+			}
+			content = datagram.slice(0, datagram.size() - tagSize);
+			if (!(*_cluster.signature).verify(content, datagram.slice(datagram.size() - tagSize, datagram.size()))) {
+				++_sums.invalid;
+				return;
+			}
+		}
+
+		ByteReader reader{content};
+		auto const message = _parser.parse(reader, _cluster.options.membership.clusterId);
+		if (!message) {
+			++_sums.invalid;
+			return;
+		}
+		auto const begin  = Clock::now();
+		auto const output = peer.engine.onMessage(now, source, *message);
+		_sums.engineNanoseconds += nanosecondsSince(begin);
+		if (output) {
+			execute(peer, now, *output);
+		}
+	}
+
+	void tick(TimestampMs now) {
+		if (!_killed && now >= _cluster.killAtMs()) {
+			_killed = true;
+			killMortals();
+		}
+
+		for (std::size_t i = 0; i < _peers.size(); ++i) {
+			auto& peer = _peers[i];
+			if (!peer.started) {
+				if (peer.descriptor < 0 || now < peer.startAtMs) {
+					continue;
+				}
+				peer.started = true;
+				_due[i]      = now;
+				for (auto const& address : _cluster.bootstraps) {
+					static_cast<void>(peer.engine.addBootstrap(address, now));
+				}
+			}
+			if (_due[i] > now) {
+				continue;
+			}
+			_sums.worstDelayMs = std::max(_sums.worstDelayMs, now - _due[i]);
+			++_sums.ticks;
+			auto const output = peer.engine.onTick(now);
+			if (output) {
+				execute(peer, now, *output);
+			}
+			askForDeadline(i, now);
+		}
+	}
+
+	/// The time can have passed already, such as that of a seed which was not needed until now.
+	void askForDeadline(std::size_t index, TimestampMs now) noexcept {
+		auto const deadline = _peers[index].engine.nextDeadlineMs();
+		_due[index]         = deadline ? std::max(*deadline, now) : Never;
+	}
+
+	/// As if their processes were killed: the others only get "port unreachable".
+	void killMortals() noexcept {
+		for (std::size_t i = 0; i < _peers.size(); ++i) {
+			auto& peer = _peers[i];
+			if (_cluster.isMortal(peer.id)) {
+				::close(peer.descriptor);
+				peer.descriptor = -1;
+				peer.started    = false;
+				_due[i]         = Never;
+			}
+		}
+	}
+
+	void execute(PeerSlot const& peer, TimestampMs now, StepOutput const& output) {
+		for (auto const& event : output.events) {
+			if (auto const* suspected = std::get_if<PeerSuspected>(&event)) {
+				_sums.suspected += _cluster.isDead(suspected->node.id.value, now) ? 0U : 1U;
+			} else if (auto const* dead = std::get_if<PeerDead>(&event)) {
+				if (_cluster.isDead(dead->node.id.value, now)) {
+					++_sums.deathsFound;
+					_deathTimes.push_back(now - _cluster.killAtMs());
+				} else {
+					++_sums.falseDeaths;
+					_sums.falseHubDeaths += (dead->node.id.value < FirstMortalId) ? 1U : 0U;
+				}
+			} else if (std::holds_alternative<SelfRefuted>(event)) {
+				++_sums.refuted;
+			}
+		}
+		for (auto const& directive : output.directives) {
+			send(peer, std::get<SendDatagram>(directive));
+		}
+	}
+
+	void send(PeerSlot const& peer, SendDatagram const& datagram) {
+		std::array<byte, MaxDatagramSize> buffer;
+		ByteWriter    writer{wrapMemory(buffer.data(), buffer.size())};
+		MessageWriter messages{writer, _cluster.options.membership.clusterId};
+		if (!messages.write(datagram.message)) {
+			++_sums.notSent;
+			return;
+		}
+		if (_cluster.signature) {
+			auto const tag = (*_cluster.signature).sign(writer.viewWritten());
+			if (!writer.write(tag.data())) {
+				++_sums.notSent;
+				return;
+			}
+		}
+
+		auto const& message = datagram.message;
+		if (std::holds_alternative<ConnectRequest>(message) || std::holds_alternative<ConnectResponseAck>(message)
+			|| std::holds_alternative<ConnectResponseRedirect>(message)
+			|| std::holds_alternative<ConnectResponseRejected>(message)
+			|| std::holds_alternative<DisconnectMessage>(message)) {
+			++_sums.joinMessages;
+		}
+
+		auto const destination = toSocketAddress(datagram.destination);
+		auto const size        = static_cast<std::size_t>(writer.viewWritten().size());
+		auto const sent        = ::sendto(peer.descriptor, buffer.data(), size, MSG_DONTWAIT,
+										  reinterpret_cast<sockaddr const*>(&destination), sizeof(destination));
+		if (sent < 0) {
+			++_sums.notSent;
+		} else {
+			++_sums.sent;
+			_sums.sentBytes += size;
+		}
+	}
+
+	/// Look at the peers, starting where the last call stopped looking into views.
+	void publish(TimestampMs now) {
+		State state{};
+		for (auto const& peer : _peers) {
+			if (!peer.started) {
+				continue;
+			}
+			auto const size = static_cast<uint64>(peer.engine.model().members().size());
+			++state.up;
+			state.joined += (size > 0) ? 1U : 0U;
+			state.links += size;
+			state.smallestView = std::min(state.smallestView, size);
+			state.largestView  = std::max(state.largestView, size);
+			state.leastHealthy = std::max<uint64>(state.leastHealthy, peer.engine.localHealthMultiplier());
+		}
+		for (std::size_t looked = 0; looked < _peers.size() && state.linksChecked < MaxLinksChecked; ++looked) {
+			_nextChecked = (_nextChecked + 1U) % _peers.size();
+			if (!_peers[_nextChecked].started) {
+				continue;
+			}
+			for (auto const& member : _peers[_nextChecked].engine.model().members()) {
+				++state.linksChecked;
+				state.hubLinks += (member.id.value < FirstMortalId) ? 1U : 0U;
+				if (_cluster.isDead(member.id.value, now)) {
+					++state.deadLinks;
+				} else if (TribeModel::isSuspected(member.peer)) {
+					++state.suspects;
+				}
+			}
+		}
+
+		std::lock_guard const lock{_mutex};
+		_published.add(_sums);
+		_sums  = {};
+		_state = state;
+	}
+
+	static uint64 nanosecondsSince(Clock::time_point begin) noexcept {
+		return static_cast<uint64>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - begin).count());
+	}
+
+	Cluster const&           _cluster;
+	std::vector<PeerSlot>    _peers;
+	std::vector<TimestampMs> _due;
+	int                      _epoll;
+	bool                     _killed{false};
+	std::size_t              _nextChecked{0};
+	MessageParser            _parser{};
+	Sums                     _sums{};
+	std::vector<TimestampMs> _deathTimes{};
+
+	std::mutex _mutex{};
+	Sums       _published{};
+	State      _state{};
+
+	std::array<std::array<byte, MaxDatagramSize>, BatchSize> _data{};
+	std::array<sockaddr_in, BatchSize>                       _sources{};
+	std::array<iovec, BatchSize>                             _vectors{};
+	std::array<mmsghdr, BatchSize>                           _headers{};
+};
+
+
+/// Bind the next free port. Ports of other programs are left alone, as SO_REUSEADDR is not set.
+int
+openSocket(Address& address, Options const& options) {
+	auto const descriptor = ::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	if (descriptor < 0) {
+		throw std::system_error{errno, std::generic_category(), "socket"};
+	}
+	if (options.receiveBuffer > 0) {
+		auto const size = static_cast<int>(options.receiveBuffer);
+		::setsockopt(descriptor, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size));
+	}
+	if (!options.device.empty() && ::setsockopt(descriptor, SOL_SOCKET, SO_BINDTODEVICE, options.device.data(),
+												static_cast<socklen_t>(options.device.size())) != 0) {
+		throw std::system_error{errno, std::generic_category(), "SO_BINDTODEVICE"};
+	}
+	for (; address.port < std::numeric_limits<uint16>::max(); ++address.port) {
+		auto const target = toSocketAddress(address);
+		if (::bind(descriptor, reinterpret_cast<sockaddr const*>(&target), sizeof(target)) == 0) {
+			return descriptor;
+		}
+		if (errno != EADDRINUSE) {
+			break;
+		}
+	}
+	throw std::system_error{errno, std::generic_category(), "bind"};
+}
+
+
+std::vector<std::vector<PeerSlot>>
+makePeers(Options const& options, MemoryManager& memory, Address address) {
+	std::vector<std::vector<PeerSlot>> result(options.threads);
+	auto const generation = static_cast<uint32>(options.startAt);
+	for (uint32 i = 0; i < options.peers; ++i) {
+		auto const id     = options.firstId + i;
+		auto const random = mix((static_cast<uint64>(id) << 32U) ^ generation);
+		PeerSlot   peer{};
+		peer.id         = id;
+		peer.descriptor = openSocket(address, options);
+		// Entry points and large views are there from the beginning.
+		peer.startAtMs  = (id < FirstMortalId || options.joinSeconds == 0) ? 0U : random % (options.joinSeconds * 1000U);
+		auto engine     = makeTribeEngine(memory, NodeInfo{.id = {.value = id}, .gen = generation}, address,
+										  options.membership, mix(random));
+		if (!engine) {
+			throw std::runtime_error{"not enough memory for the engines"};
+		}
+		peer.engine = engine.moveResult();
+		result[i % options.threads].push_back(mv(peer));
+		++address.port;
+	}
+	std::printf("peers=%u first-id=%u last-port=%u view=%u/%u\n", options.peers, options.firstId, address.port - 1U,
+				options.membership.targetPeers, options.membership.maxPeers);
+
+	return result;
+}
+
+
+/// This computer has other work to do as well: never take what that needs.
+char const*
+findShortage(Options const& options) {
+	auto const tracked = readNumber("/proc/sys/net/netfilter/nf_conntrack_count");
+	if (tracked && *tracked > options.maxTracked) {
+		return "the kernel tracks too many connections";
+	}
+	if (readKiB("/proc/meminfo", "MemAvailable:") / 1024U < options.minFreeMiB) {
+		return "not enough free memory";
+	}
+
+	return nullptr;
+}
+
+
+float64
+processorSeconds() noexcept {
+	rusage usage{};
+	::getrusage(RUSAGE_SELF, &usage);
+	auto const seconds = [](timeval const& time) {
+		return static_cast<float64>(time.tv_sec) + (static_cast<float64>(time.tv_usec) * 1e-6);
+	};
+
+	return seconds(usage.ru_utime) + seconds(usage.ru_stime);
+}
+
+
+void
+printReport(TimestampMs now, float64 seconds, float64 cores, uint64 drops, Sums const& sums, State const& state) {
+	auto const each = [](uint64 sum, uint64 count) {
+		return (count > 0) ? static_cast<float64>(sum) / static_cast<float64>(count) : 0.0;
+	};
+	std::printf("t=%.0f up=%lu joined=%lu view=%.1f view-min=%lu view-max=%lu dead-links%%=%.2f suspects%%=%.3f "
+				"hub-links%%=%.1f rx/s=%.0f tx/s=%.0f join/s=%.0f MB/s=%.2f unsent=%lu drops=%lu invalid=%lu "
+				"suspected=%lu refuted=%lu "
+				"found=%lu false=%lu false-hubs=%lu engine-us=%.2f late-ms=%lu lhm=%lu cores=%.2f rss-mb=%lu tracked=%lu\n",
+				static_cast<float64>(now) / 1000.0, state.up, state.joined, each(state.links, state.up),
+				(state.up > 0) ? state.smallestView : 0U, state.largestView,
+				100.0 * each(state.deadLinks, state.linksChecked), 100.0 * each(state.suspects, state.linksChecked),
+				100.0 * each(state.hubLinks, state.linksChecked),
+				static_cast<float64>(sums.received) / seconds, static_cast<float64>(sums.sent) / seconds,
+				static_cast<float64>(sums.joinMessages) / seconds,
+				static_cast<float64>(sums.receivedBytes + sums.sentBytes) / seconds / 1e6, sums.notSent, drops,
+				sums.invalid, sums.suspected, sums.refuted, sums.deathsFound, sums.falseDeaths, sums.falseHubDeaths,
+				each(sums.engineNanoseconds, sums.received) / 1000.0, sums.worstDelayMs, state.leastHealthy, cores,
+				readKiB("/proc/self/status", "VmRSS:") / 1024U,
+				readNumber("/proc/sys/net/netfilter/nf_conntrack_count").orElse(0U));
+	std::fflush(stdout);
+}
+
+
+void
+printDeathTimes(std::vector<std::unique_ptr<Worker>> const& workers) {
+	std::vector<TimestampMs> times;
+	for (auto const& worker : workers) {
+		times.insert(times.end(), worker->deathTimes().begin(), worker->deathTimes().end());
+	}
+	if (times.empty()) {
+		return;
+	}
+	std::sort(times.begin(), times.end());
+	auto const at = [&times](float64 share) {
+		return static_cast<float64>(times[static_cast<std::size_t>(share * static_cast<float64>(times.size() - 1U))])
+				/ 1000.0;
+	};
+	std::printf("deaths-reported=%zu p50=%.1f p90=%.1f p99=%.1f last=%.1f\n", times.size(), at(0.5), at(0.9), at(0.99),
+				at(1.0));
+}
+
+
+int
+run(Options const& options) {
+	auto const address = tryParseAddress(options.bind);
+	if (!address || !(*address).isIPv4()) {
+		throw std::invalid_argument{"--bind needs an IPv4 address and a port"};
+	}
+
+	Cluster cluster{.options = options, .bootstraps = parseAddresses(options.bootstraps)};
+	if (!options.clusterSecret.empty()) {
+		cluster.signature = hashing::HmacSha256{options.clusterSecret.view()};
+	}
+	cluster.start = (options.startAt > 0)
+			? std::chrono::system_clock::time_point{std::chrono::seconds{options.startAt}}
+			: std::chrono::system_clock::now();
+
+	MemoryManager memory{engineMemory(options)};
+	std::vector<std::unique_ptr<Worker>> workers;
+	for (auto& peers : makePeers(options, memory, *address)) {
+		workers.push_back(std::make_unique<Worker>(cluster, mv(peers)));
+	}
+	std::fflush(stdout);
+	std::this_thread::sleep_until(cluster.start);
+
+	std::vector<std::thread> threads;
+	for (auto& worker : workers) {
+		threads.emplace_back([&worker]() { worker->run(); });
+	}
+
+	char const* shortage    = nullptr;
+	auto        before      = Clock::now();
+	auto        coresBefore = processorSeconds();
+	auto        dropsBefore = readKernelDrops();
+	TimestampMs nextMs      = TimestampMs{options.reportEvery} * 1000U;
+	while (!stopAsked) {
+		std::this_thread::sleep_for(std::chrono::milliseconds{200});
+		shortage       = findShortage(options);
+		auto const now = cluster.now();
+		if (shortage || now >= TimestampMs{options.seconds} * 1000U) {
+			stopAsked = true;
+		}
+		if (now < nextMs && !stopAsked) {
+			continue;
+		}
+		nextMs += TimestampMs{options.reportEvery} * 1000U;
+
+		Sums  sums{};
+		State state{};
+		for (auto& worker : workers) {
+			worker->collect(sums, state);
+		}
+		auto const time    = Clock::now();
+		auto const cores   = processorSeconds();
+		auto const drops   = readKernelDrops();
+		auto const seconds = std::max(0.001, std::chrono::duration<float64>(time - before).count());
+		printReport(now, seconds, (cores - coresBefore) / seconds, drops - dropsBefore, sums, state);
+		before      = time;
+		coresBefore = cores;
+		dropsBefore = drops;
+	}
+
+	for (auto& thread : threads) {
+		thread.join();
+	}
+	printDeathTimes(workers);
+	if (shortage) {
+		std::printf("Stopped early: %s\n", shortage);
+	}
+
+	return shortage ? EXIT_FAILURE : EXIT_SUCCESS;
+}
+
+
+char const*
+findProblem(Options const& options) noexcept {
+	if (options.threads == 0 || options.threads > options.peers) {
+		return "--threads must be 1 to --peers";
+	}
+	if (options.reportEvery == 0) {
+		return "--every must not be 0";
+	}
+	if (options.kill < 0 || options.kill >= 1) {
+		return "--kill must be at least 0 and below 1";
+	}
+
+	return nullptr;
+}
+
+}  // anonymous namespace
+
+
+int
+main(int argc, char const* argv[]) {
+	using clime::Parser;
+
+	Options options{};
+	auto&   membership = options.membership;
+
+	auto const action = Parser{"Run many peers, each with its own socket. Start one on each computer of a test"}
+			.options({
+					Parser::printHelp(),
+					Parser::printVersion("tribe_swarm", AppVersion),
+					{{"b", "bind"}, "Address of the first peer, others get the next ports", &options.bind},
+					{{"d", "device"}, "Send through this interface, whatever the routes say", &options.device},
+					{{"B", "bootstraps"}, "Entry points of the cluster, separated by commas", &options.bootstraps},
+					{{"K", "cluster-secret"}, "Sign all datagrams with this secret", &options.clusterSecret},
+					{{"I", "first-id"}, "Id of the first peer. Those below 1000 start at once and never die",
+					 &options.firstId},
+					{{"n", "peers"}, "Peers in this process (default: 100)", &options.peers},
+					{{"T", "threads"}, "Threads (default: 1)", &options.threads},
+					{{"R", "receive-buffer"}, "Bytes for each socket (default: 0, that of the system)",
+					 &options.receiveBuffer},
+					{{"A", "start-at"}, "Unix time at which all computers start (default: now)", &options.startAt},
+					{{"j", "join-seconds"}, "Peers start within this time (default: 10)", &options.joinSeconds},
+					{{"t", "seconds"}, "Time to run (default: 60)", &options.seconds},
+					{{"e", "every"}, "Seconds between reports (default: 5)", &options.reportEvery},
+					{{"k", "kill"}, "Share of the peers that die at once, the same for all computers", &options.kill},
+					{{"D", "kill-at"}, "When they die, in seconds (default: 30)", &options.killAt},
+					{{"c", "max-tracked"}, "Stop when the kernel tracks more connections (default: 200000)",
+					 &options.maxTracked},
+					{{"m", "min-free-mib"}, "Stop when less memory is free (default: 2048)", &options.minFreeMiB},
+					{{"x", "max-peers"}, "Largest view of a peer (default: 16)", &membership.maxPeers},
+					{{"y", "target-peers"}, "Peers that a peer looks for (default: 12)", &membership.targetPeers},
+					{{"s", "max-seeds"}, "Seeds a peer keeps (default: 32)", &membership.maxSeeds},
+					{{"g", "max-gossip"}, "Rumors that wait at a peer (default: 32)", &membership.maxGossipEntries},
+					{{"z", "max-tombstones"}, "Tombstones a peer keeps (default: 32)", &membership.maxTombstones},
+					{{"i", "probe-interval-ms"}, "Time between probes (default: 1000)", &membership.probeIntervalMs},
+					{{"a", "ack-timeout-ms"}, "Time to answer a probe (default: 500)", &membership.ackTimeoutMs},
+			})
+			.parseDetailed(argc, argv);
+	if (!action) {
+		auto const& error = action.getError();
+		if (!error.cause) {
+			return EXIT_SUCCESS;
+		}
+		std::cerr << "Invalid argument at index " << error.index << ": " << error.cause << '\n';
+
+		return EXIT_FAILURE;
+	}
+	if (auto const* problem = findProblem(options)) {
+		std::cerr << problem << '\n';
+
+		return EXIT_FAILURE;
+	}
+
+	auto const onSignal = [](int) { stopAsked = true; };
+	std::signal(SIGINT, onSignal);
+	std::signal(SIGTERM, onSignal);
+
+	try {
+		return run(options);
+	} catch (std::exception const& ex) {
+		std::cerr << "Failed: " << ex.what() << '\n';
+
+		return EXIT_FAILURE;
+	}
+}

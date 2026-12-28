@@ -19,7 +19,6 @@
  *	@brief		Driver combining TribeEngine, standalone Asio, libclime, libkvic and HMAC-SHA256
  ******************************************************************************/
 #include "datagramSocket.hpp"
-#include "hmacSha256.hpp"
 
 #include "tribe/ostream.hpp"
 #include "tribe/protocol/messageParser.hpp"
@@ -28,10 +27,12 @@
 
 #include <clime/parser.hpp>
 #include <kvic/kvic.hpp>
-#include <solace/byteBuffer.hpp>
+#include <logq/log.hpp>
+#include <solace/hashing/hmac.hpp>
 #include <solace/inplaceVector.hpp>
 #include <solace/output_utils.hpp>
 #include <solace/version.hpp>
+#include <spdlog/fmt/ostr.h>  // fmt::streamed
 
 #include <asio/io_context.hpp>
 #include <asio/signal_set.hpp>
@@ -151,6 +152,7 @@ loadConfigFile(StringView path, std::string& storage, PeerConfig& config) {
 class AsioTribeNode {
 public:
 	AsioTribeNode(asio::io_context& io,
+				  logq::Log& log,
 				  Address const& bindAddr,
 				  SocketSettings const& socketSettings,
 				  MembershipSettings const& settings,
@@ -158,12 +160,13 @@ public:
 				  StringView clusterSecret,
 				  bool sendLeaveOnStop,
 				  InplaceVector<Address, MaxCliSeeds> const& initialSeeds)
-		: _socket{io, bindAddr, socketSettings}
+		: _log{log}
+		, _socket{io, bindAddr, socketSettings}
 		, _deadlineTimer{io}
 		, _lossTimer{io}
 		, _startTime{std::chrono::steady_clock::now()}
 		, _clusterId{settings.clusterId}
-		, _clusterSecret{clusterSecret}
+		, _signature{clusterSecret.empty() ? none : makeSignature(clusterSecret)}
 		, _boundAddress{_socket.localAddress()}
 		, _wantedReceiveBuffer{socketSettings.receiveBufferBytes}
 		, _sendLeaveOnStop{sendLeaveOnStop} {
@@ -182,21 +185,15 @@ public:
 	Address boundAddress() const noexcept { return _boundAddress; }
 
 	void start() {
-		std::cout << "[START] node=" << _engine.self().id.value
-				  << " gen=" << _engine.self().gen
-				  << " cluster=" << _clusterId.value
-				  << " bind=" << _boundAddress
-				  << " maxPeers=" << _engine.model().params().maxPeers
-				  << " targetPeers=" << _engine.model().params().effectiveTargetPeers()
-				  << " bootstraps=" << _engine.bootstraps().size()
-				  << " auth=" << (_clusterSecret.empty() ? "open" : "hmac-sha256")
-				  << " receiveBuffer=" << _socket.receiveBufferBytes()
-				  << " sendBuffer=" << _socket.sendBufferBytes()
-				  << std::endl;
+		_log.info("[START] node={} gen={} cluster={} bind={} maxPeers={} targetPeers={} bootstraps={} auth={} "
+				  "receiveBuffer={} sendBuffer={}",
+				  _engine.self().id.value, _engine.self().gen, _clusterId.value, fmt::streamed(_boundAddress),
+				  _engine.model().params().maxPeers, _engine.model().params().effectiveTargetPeers(),
+				  _engine.bootstraps().size(), _signature ? "hmac-sha256" : "open", _socket.receiveBufferBytes(),
+				  _socket.sendBufferBytes());
 		if (_socket.receiveBufferBytes() < _wantedReceiveBuffer) {
-			std::cerr << "[WARN] The system limits the receive buffer to " << _socket.receiveBufferBytes()
-					  << " bytes instead of " << _wantedReceiveBuffer
-					  << ". Bursts can get lost: raise net.core.rmem_max on Linux\n";
+			_log.warning("The system limits the receive buffer to {} bytes instead of {}. Bursts can get lost: raise "
+						 "net.core.rmem_max on Linux", _socket.receiveBufferBytes(), _wantedReceiveBuffer);
 		}
 
 		startReceive();
@@ -222,12 +219,10 @@ public:
 			if (out) {
 				executeStep(*out);
 				_socket.flush();
-				std::cout << "[LEAVE] node=" << _engine.self().id.value
-						  << " notified=" << (*out).directives.size() << std::endl;
+				_log.info("[LEAVE] node={} notified={}", _engine.self().id.value, (*out).directives.size());
 			}
 		} else {
-			std::cout << "[CRASH] node=" << _engine.self().id.value
-					  << " exiting without LeaveMessage" << std::endl;
+			_log.info("[CRASH] node={} exiting without LeaveMessage", _engine.self().id.value);
 		}
 
 		reportTraffic();
@@ -235,6 +230,11 @@ public:
 	}
 
 private:
+	/// Hashes the secret once for all datagrams.
+	static Optional<hashing::HmacSha256> makeSignature(StringView secret) {
+		return Optional<hashing::HmacSha256>{hashing::HmacSha256{secret.view()}};
+	}
+
 	TimestampMs nowMs() const noexcept {
 		auto const elapsed = std::chrono::steady_clock::now() - _startTime;
 
@@ -251,15 +251,15 @@ private:
 		ByteWriter    writer{buffer};
 		MessageWriter msgWriter{writer, _clusterId};
 		if (auto const res = msgWriter.write(dir.message); !res) {
-			std::cerr << "[WARN] Encode failed: " << res.getError() << '\n';
+			_log.warning("Encode failed: {}", fmt::streamed(res.getError()));
 
 			return;
 		}
 
-		if (!_clusterSecret.empty()) {
-			auto const tag = computeHmacSha256(_clusterSecret.view(), writer.viewWritten());
+		if (_signature) {
+			auto const tag = (*_signature).sign(writer.viewWritten());
 			if (auto const res = writer.write(tag.data()); !res) {
-				std::cerr << "[WARN] Failed to append HMAC tag: " << res.getError() << '\n';
+				_log.warning("Failed to append HMAC tag: {}", fmt::streamed(res.getError()));
 
 				return;
 			}
@@ -272,17 +272,17 @@ private:
 	void reportLosses() {
 		auto const& now     = _socket.counters();
 		auto const  dropped = _socket.kernelDrops().orElse(0U);
+		auto const  node    = _engine.self().id.value;
 		if (dropped != _reportedDrops) {
-			std::cerr << "[WARN] node=" << _engine.self().id.value
-					  << " receive buffer full, datagrams lost: " << (dropped - _reportedDrops) << '\n';
+			_log.warning("node={} receive buffer full, datagrams lost: {}", node, dropped - _reportedDrops);
 		}
 		if (now.sendBufferFull != _reported.sendBufferFull) {
-			std::cerr << "[WARN] node=" << _engine.self().id.value << " send buffer full, datagrams not sent: "
-					  << (now.sendBufferFull - _reported.sendBufferFull) << '\n';
+			_log.warning("node={} send buffer full, datagrams not sent: {}", node,
+						 now.sendBufferFull - _reported.sendBufferFull);
 		}
 		if (now.sendErrors != _reported.sendErrors) {
-			std::cerr << "[WARN] node=" << _engine.self().id.value << " datagrams not sent: "
-					  << (now.sendErrors - _reported.sendErrors) << ", last: " << now.lastSendError.message() << '\n';
+			_log.warning("node={} datagrams not sent: {}, last: {}", node, now.sendErrors - _reported.sendErrors,
+						 now.lastSendError.message());
 		}
 		_reported      = now;
 		_reportedDrops = dropped;
@@ -291,21 +291,12 @@ private:
 	void reportTraffic() {
 		reportLosses();
 		auto const& total = _socket.counters();
-		std::cout << "[NET] node=" << _engine.self().id.value
-				  << " received=" << total.received
-				  << " receiveCalls=" << total.receiveCalls
-				  << " receiveErrors=" << total.receiveErrors
-				  << " oversized=" << total.oversized
-				  << " kernelDrops=";
-		if (auto const drops = _socket.kernelDrops(); drops) {
-			std::cout << *drops;
-		} else {
-			std::cout << "unknown";
-		}
-		std::cout << " sent=" << total.sent
-				  << " sendCalls=" << total.sendCalls
-				  << " sendBufferFull=" << total.sendBufferFull
-				  << " sendErrors=" << total.sendErrors << std::endl;
+		auto const  drops = _socket.kernelDrops();
+		_log.info("[NET] node={} received={} receiveCalls={} receiveErrors={} oversized={} kernelDrops={} sent={} "
+				  "sendCalls={} sendBufferFull={} sendErrors={} lostLogLines={}",
+				  _engine.self().id.value, total.received, total.receiveCalls, total.receiveErrors, total.oversized,
+				  drops ? std::to_string(*drops) : "unknown", total.sent, total.sendCalls, total.sendBufferFull,
+				  total.sendErrors, _log.lostLines());
 	}
 
 	void armLossTimer() {
@@ -325,33 +316,22 @@ private:
 			std::visit([selfId, this](auto const& e) {
 				using T = std::decay_t<decltype(e)>;
 				if constexpr (std::is_same_v<T, PeerJoined>) {
-					std::cout << "[MEMBER+] node=" << selfId
-							  << " peer=" << e.node.id.value
-							  << " addr=" << e.address
-							  << " members=" << _engine.model().members().size() << std::endl;
+					_log.info("[MEMBER+] node={} peer={} addr={} members={}", selfId, e.node.id.value,
+							  fmt::streamed(e.address), _engine.model().members().size());
 				} else if constexpr (std::is_same_v<T, PeerSuspected>) {
-					std::cout << "[STATE] node=" << selfId
-							  << " peer=" << e.node.id.value
-							  << " Alive->Suspected confirmations=" << e.confirmations << std::endl;
+					_log.info("[STATE] node={} peer={} Alive->Suspected confirmations={}", selfId, e.node.id.value,
+							  e.confirmations);
 				} else if constexpr (std::is_same_v<T, PeerRefuted>) {
-					std::cout << "[STATE] node=" << selfId
-							  << " peer=" << e.node.id.value
-							  << " Suspected->Alive gen=" << e.node.gen << std::endl;
+					_log.info("[STATE] node={} peer={} Suspected->Alive gen={}", selfId, e.node.id.value, e.node.gen);
 				} else if constexpr (std::is_same_v<T, PeerDead>) {
-					std::cout << "[STATE] node=" << selfId
-							  << " peer=" << e.node.id.value
-							  << " Suspected->Dead" << std::endl;
+					_log.info("[STATE] node={} peer={} Suspected->Dead", selfId, e.node.id.value);
 				} else if constexpr (std::is_same_v<T, PeerLeft>) {
-					std::cout << "[STATE] node=" << selfId
-							  << " peer=" << e.node.id.value
-							  << " Alive->Left" << std::endl;
+					_log.info("[STATE] node={} peer={} Alive->Left", selfId, e.node.id.value);
 				} else if constexpr (std::is_same_v<T, PeerRemoved>) {
-					std::cout << "[MEMBER-] node=" << selfId
-							  << " peer=" << e.id.value
-							  << " members=" << _engine.model().members().size() << std::endl;
+					_log.info("[MEMBER-] node={} peer={} members={}", selfId, e.id.value,
+							  _engine.model().members().size());
 				} else if constexpr (std::is_same_v<T, SelfRefuted>) {
-					std::cout << "[REFUTE] node=" << selfId
-							  << " newGen=" << e.newIncarnation << std::endl;
+					_log.info("[REFUTE] node={} newGen={}", selfId, e.newIncarnation);
 				}
 			}, ev);
 		}
@@ -405,7 +385,7 @@ private:
 				return;
 			}
 			if (ec) {
-				std::cerr << "[WARN] waiting for datagrams failed: " << ec.message() << '\n';
+				_log.warning("Waiting for datagrams failed: {}", ec.message());
 			}
 
 			receiveBatches();
@@ -430,15 +410,13 @@ private:
 	void onDatagram(TimestampMs now, Address const& srcAddr, MemoryView payload) {
 		SenderTrust trust = SenderTrust::ClusterMember;
 
-		if (!_clusterSecret.empty()) {
-			if (payload.size() <= HmacTagSize) {
+		if (_signature) {
+			if (payload.size() <= hashing::HmacSha256::TagSize) {
 				trust = SenderTrust::Untrusted;
 			} else {
-				auto const bodyLen  = payload.size() - HmacTagSize;
+				auto const bodyLen  = payload.size() - hashing::HmacSha256::TagSize;
 				auto const bodyView = payload.slice(0, bodyLen);
-				auto const recvTag  = payload.slice(bodyLen, payload.size());
-				auto const expected = computeHmacSha256(_clusterSecret.view(), bodyView);
-				trust               = constantTimeEquals(recvTag, expected.data())
+				trust               = (*_signature).verify(bodyView, payload.slice(bodyLen, payload.size()))
 						? SenderTrust::ClusterMember
 						: SenderTrust::Untrusted;
 				payload             = bodyView;
@@ -453,9 +431,8 @@ private:
 
 		if (std::holds_alternative<ConnectResponseRedirect>(*maybeMsg)) {
 			auto const& redir = std::get<ConnectResponseRedirect>(*maybeMsg);
-			std::cout << "[REDIRECT] node=" << _engine.self().id.value
-					  << " from=" << srcAddr
-					  << " alt=" << redir.altAddress << std::endl;
+			_log.info("[REDIRECT] node={} from={} alt={}", _engine.self().id.value, fmt::streamed(srcAddr),
+					  fmt::streamed(redir.altAddress));
 		}
 
 		auto const out = _engine.onMessage(now, srcAddr, *maybeMsg, trust);
@@ -465,12 +442,13 @@ private:
 	}
 
 private:
+	logq::Log&                            _log;
 	DatagramSocket                        _socket;
 	asio::steady_timer                    _deadlineTimer;
 	asio::steady_timer                    _lossTimer;
 	std::chrono::steady_clock::time_point _startTime;
 	GroupID                               _clusterId{};
-	StringView                            _clusterSecret{};
+	Optional<hashing::HmacSha256>         _signature{};
 	TribeEngine                           _engine;
 	MessageParser                         _parser{};
 	Address                               _boundAddress{};
@@ -615,9 +593,12 @@ main(int argc, char const* argv[]) {
 	}();
 
 	try {
+		// Before the node, so that it outlives it. Nobody waits for whoever reads it.
+		logq::Log        log{{.descriptor = 1}};
 		asio::io_context io{};
 		AsioTribeNode    node{
 				io,
+				log,
 				*maybeBind,
 				config.socket,
 				settings,

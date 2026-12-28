@@ -2,11 +2,12 @@
 find_package(libclime CONFIG REQUIRED)
 find_package(libkvic CONFIG REQUIRED)
 find_package(asio CONFIG REQUIRED)
+find_package(liblogq CONFIG REQUIRED)
 
 add_executable(message_decoder EXCLUDE_FROM_ALL message_decoder.cpp)
 target_link_libraries(message_decoder PRIVATE ${PROJECT_NAME} libclime::libclime)
 
-# What drivers of the library share: the socket and the authentication of datagrams.
+# What drivers of the library share.
 add_library(tribe_driver STATIC EXCLUDE_FROM_ALL datagramSocket.cpp)
 target_include_directories(tribe_driver PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(tribe_driver PUBLIC ${PROJECT_NAME} asio::asio)
@@ -15,7 +16,7 @@ if(WIN32)
 endif()
 
 add_executable(tribe_peer EXCLUDE_FROM_ALL tribe_peer.cpp)
-target_link_libraries(tribe_peer PRIVATE tribe_driver libclime::libclime libkvic::libkvic)
+target_link_libraries(tribe_peer PRIVATE tribe_driver liblogq::liblogq libclime::libclime libkvic::libkvic)
 
 add_custom_target(examples
     DEPENDS message_decoder tribe_peer)

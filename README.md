@@ -84,6 +84,7 @@ Dependencies are managed with **Conan 2** (`conanfile.py`):
 - [libsolace](https://github.com/abbyssoul/libsolace) (`>= 0.5.1`) — fixed-capacity containers, views, `ByteReader`/`ByteWriter`, `Result`, `Error`
 - [libtextparse](https://github.com/abbyssoul/libtextparse) (`>= 0.1.0`) — exact, allocation-free numeric/text parsing
 - [libclime](https://github.com/abbyssoul/libclime) (`>= 0.6.0`, examples only) — zero-allocation CLI parsing
+- [liblogq](https://github.com/abbyssoul/liblogq) (`>= 0.1.0`, examples only) — log that never waits for its reader
 - [libkvic](https://github.com/abbyssoul/libkvic) (`>= 0.1.0`, examples only) — zero-allocation RFC 822 config parsing
 - Standalone `asio` (`1.38.2`, examples only)
 - GoogleTest (`1.18.0`, unit & deterministic simulator tests only)
@@ -160,6 +161,7 @@ sudo sysctl -w net.core.rmem_max=4194304
 ```
 
 `make flood` builds `tribe_flood` as well, which sends pings to a running peer and counts the answers.
+`make swarm` builds `tribe_swarm` (Linux only): thousands of real peers in one process, to test a cluster on a few computers.
 
 ## Contributing
 

@@ -178,6 +178,7 @@ class TribeEngine {
 public:
 	static constexpr std::size_t MaxPendingRelays = 16;
 	static constexpr std::size_t MaxBootstraps    = 16;
+	static constexpr Solace::uint32 MaxRemindersPerProbe = 2;  ///< Suspects that are asked again at a time.
 
 	constexpr TribeEngine() noexcept = default;
 
@@ -300,7 +301,10 @@ private:
 	Solace::Optional<PeerSample> splitEdgeFor(Address const& newcomer, TimestampMs nowMs, StepOutput& out) noexcept;
 
 	void rebuildProbeRing() noexcept;
-	void prioritizeProbeTarget(NodeID id) noexcept;
+	/// The suspect that was asked least often and, of several, has the least time left.
+	Solace::Optional<MemberEntry&> leastAskedSuspect() noexcept;
+	/// Ping suspects that did not answer yet, besides the probe of this round.
+	void remindSuspects(StepOutput& out) noexcept;
 	Solace::Optional<NodeID> nextProbeTarget() noexcept;
 	void markPeerSuspected(NodeID id, NodeID accuserId, TimestampMs nowMs, StepOutput& out) noexcept;
 	void markPeerDeadOrLeft(NodeID id,

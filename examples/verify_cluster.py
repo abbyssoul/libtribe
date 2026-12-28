@@ -10,6 +10,7 @@ Verifies:
    (Alive -> Suspected -> Dead -> removed).
 5. Peer 2 exits gracefully with LeaveMessage, and Peer 1 records PeerLeft + PeerRemoved immediately.
 6. Peer 1 uses one system call for each datagram, the others batches. None of them loses datagrams.
+7. A peer whose log nobody reads stays a healthy member, and still ends in time.
 """
 import os
 import re
@@ -24,6 +25,45 @@ def pick_free_udp_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+def verify_unread_log(exe: str) -> list:
+    """Run a peer whose stdout is a full pipe that nobody reads. @return What went wrong."""
+    if os.name != "posix":
+        return []
+    reader, writer = os.pipe()
+    os.set_blocking(writer, False)
+    try:
+        while True:
+            os.write(writer, b"x" * 512)
+    except BlockingIOError:
+        os.set_blocking(writer, True)
+
+    port = pick_free_udp_port()
+    common = ["--max-peers", "4", "--target-peers", "3", "--probe-interval-ms", "150", "--ack-timeout-ms", "60"]
+    unread = subprocess.Popen([exe, "--id", "1", "--bind", f"127.0.0.1:{port}", *common, "--duration-ms", "3000"],
+                              stdout=writer, stderr=subprocess.DEVNULL)
+    os.close(writer)
+    try:
+        time.sleep(0.2)
+        other = subprocess.run([exe, "--id", "2", "--seed", f"127.0.0.1:{port}", *common, "--duration-ms", "2000"],
+                               stdout=subprocess.PIPE, text=True, timeout=15, check=False)
+        problems = []
+        if "[MEMBER+] node=2 peer=1" not in other.stdout:
+            problems.append("could not join a peer whose log nobody reads")
+        if "peer=1 Alive->Suspected" in other.stdout:
+            problems.append("a peer whose log nobody reads did not answer in time")
+        try:
+            # It runs for 3 s, and the log may take 2 s more.
+            if unread.wait(timeout=10) != 0:
+                problems.append(f"a peer whose log nobody reads exited with {unread.returncode}")
+        except subprocess.TimeoutExpired:
+            problems.append("a peer whose log nobody reads did not end")
+        return problems
+    finally:
+        unread.kill()
+        unread.wait()
+        os.close(reader)
 
 
 def main() -> int:
@@ -155,6 +195,10 @@ def main() -> int:
         net = re.search(r"\[NET\] .* received=(\d+) .* kernelDrops=(\w+) sent=(\d+) .* sendErrors=(\d+)", out)
         check(net is not None and int(net[1]) > 0 and int(net[3]) > 0, f"{name} reported its traffic")
         check(net is not None and net[2] in ("0", "unknown") and net[4] == "0", f"{name} lost no datagrams")
+
+    # 7. Nobody reads the log of a peer.
+    for problem in verify_unread_log(exe):
+        check(False, problem)
 
     if not all_ok:
         print("--- peer1 stdout ---\n" + out1, file=sys.stderr)

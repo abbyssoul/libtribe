@@ -20,7 +20,7 @@ ifdef CONAN_PROFILE
     CONAN_INSTALL_PROFILE = --profile:host "$(CONAN_PROFILE)"
 endif
 
-.PHONY: all build-config lib tests test examples simulator simulator-optimised flood flood-optimised install doc
+.PHONY: all build-config lib tests test examples simulator simulator-optimised flood flood-optimised swarm swarm-optimised install doc
 all: lib
 
 # Unreleased dependencies must be in the Conan cache first: see ci/export-deps.sh.
@@ -61,6 +61,13 @@ flood:
 
 flood-optimised: build-config
 	cmake --build $(BUILD_DIR) --target tribe_peer tribe_flood --parallel
+
+# Many real peers in one process, for a cluster on several computers.
+swarm:
+	$(MAKE) dbg= sanitize= coverage= profile= swarm-optimised
+
+swarm-optimised: build-config
+	cmake --build $(BUILD_DIR) --target tribe_swarm --parallel
 
 install: lib
 	cmake --install $(BUILD_DIR)
