@@ -16,413 +16,284 @@
 /*******************************************************************************
  * libtribe Unit Test Suite
  *	@file		test/test_protocol.cpp
- *	@brief		Test suite for tribe::handleMessage protocol state machine
+ *	@brief		Test suite for TribeEngine Partial-View SWIM + Lifeguard state machine
  ******************************************************************************/
 #include "tribe/protocol/messageParser.hpp"
 #include "tribe/protocol/messageWriter.hpp"
 #include "tribe/tribe.hpp"
 
-#include <solace/uuid.hpp>
+#include <solace/byteBuffer.hpp>
 
 #include <gtest/gtest.h>
+
+#include <type_traits>
 
 
 using namespace tribe;
 using namespace Solace;
 
+static_assert(!std::is_copy_constructible_v<TribeEngine>, "TribeEngine must be move-only");
+static_assert(!std::is_copy_assignable_v<TribeEngine>, "TribeEngine must be move-only");
+static_assert(std::is_nothrow_move_constructible_v<TribeEngine>, "TribeEngine must be nothrow movable");
+static_assert(std::is_nothrow_move_assignable_v<TribeEngine>, "TribeEngine must be nothrow movable");
+
 
 struct TestProtocol : public ::testing::Test {
 	void SetUp() override {
-		auto maybeTestAddress = tryParseAddress("10.1.2.3:7654");
-		ASSERT_TRUE(maybeTestAddress.isOk());
-		remoteAddress = *maybeTestAddress;
+		selfAddr   = makeIPv4Address(10, 0, 0, 1, 5670);
+		remoteAddr = makeIPv4Address(10, 0, 0, 2, 5670);
+		otherAddr  = makeIPv4Address(10, 0, 0, 3, 5670);
 	}
 
-	Result<Message, Error> roundTrip(Message const& msg) {
-		writer.clear();
-		if (auto res = messageWriter.write(msg); !res) {
-			return res.moveError();
-		}
-
-		ByteReader reader{writer.viewWritten()};
-
-		return messageParser.parse(reader);
-	}
-
-	TribeModel makeModel(MembershipSettings settings = {}) {
-		return makeTribeModel(selfNodeInfo, settings).unwrap();
+	TribeEngine makeEngine(MembershipSettings settings = {}) {
+		return makeTribeEngine(selfNodeInfo, selfAddr, settings, 42).unwrap();
 	}
 
 protected:
-	Address  remoteAddress{};
-	NodeInfo selfNodeInfo{{884}, 19};
-	NodeInfo peerNodeInfo{{0x321}, 2};
-	NodeInfo otherNodeInfo{{7177}, 7};
-
-	byte          buffer[256]{};
-	ByteWriter    writer{wrapMemory(buffer)};
-	MessageWriter messageWriter{writer};
-	MessageParser messageParser{};
+	Address  selfAddr{};
+	Address  remoteAddr{};
+	Address  otherAddr{};
+	NodeInfo selfNodeInfo{.id = {1}, .gen = 1};
+	NodeInfo peerNodeInfo{.id = {2}, .gen = 1};
+	NodeInfo otherNodeInfo{.id = {3}, .gen = 1};
 };
 
 
-TEST_F(TestProtocol, emptyMessageParserFails) {
-	ByteReader reader{MemoryView{}};
-	auto const message = messageParser.parse(reader);
-	ASSERT_TRUE(message.isError());
-	EXPECT_EQ(static_cast<int>(TribeError::TruncatedMessage), message.getError().value());
-}
-
-
-TEST_F(TestProtocol, connectRequestAccepted) {
-	auto model = makeModel(MembershipSettings{
+TEST_F(TestProtocol, joinHeadroomTargetPeersAndRedirectWhenAtMaxPeers) {
+	auto engine = makeEngine(MembershipSettings{
+			.maxPeers        = 2,
+			.targetPeers     = 1,
 			.allowedToJoin   = true,
-			.allowedRedirect = false,
-			.maxPeers        = 30,
+			.allowedRedirect = true,
 	});
 
-	auto const msg = roundTrip(ConnectRequest{otherNodeInfo}).unwrap();
-	auto const res = handleMessage(model, msg, remoteAddress);
-	ASSERT_TRUE(res.isOk());
+	// Add two seeds: engine should proactively join only up to targetPeers (1), keeping 1 slot as headroom.
+	ASSERT_TRUE(engine.addSeed(remoteAddr, 0).isOk());
+	ASSERT_TRUE(engine.addSeed(otherAddr, 0).isOk());
 
-	EXPECT_EQ(1U, model.members().size());
-	ASSERT_EQ(1U, (*res).messages.size());
-	ASSERT_TRUE(std::holds_alternative<ConnectResponseAck>((*res).messages[0].message));
-	auto const& ack = std::get<ConnectResponseAck>((*res).messages[0].message);
-	EXPECT_EQ(model.self(), ack.self);
-}
+	auto const tick1 = engine.onTick(0).unwrap();
+	ASSERT_GE(tick1.directives.size(), 1U);
+	auto const& sendReq = std::get<SendDatagram>(tick1.directives[0]);
+	ASSERT_TRUE(std::holds_alternative<ConnectRequest>(sendReq.message));
+	auto const token = std::get<ConnectRequest>(sendReq.message).token;
 
+	// Complete join with first seed -> active size reaches targetPeers (1).
+	auto const ackOut = engine.onMessage(10, sendReq.destination,
+										 ConnectResponseAck{.token = token, .self = peerNodeInfo}).unwrap();
+	EXPECT_EQ(1U, engine.model().members().size());
+	ASSERT_EQ(1U, ackOut.events.size());
+	EXPECT_TRUE(std::holds_alternative<PeerJoined>(ackOut.events[0]));
 
-TEST_F(TestProtocol, connectRequestRejectedIfNotAllowedToJoin) {
-	auto model = makeModel(MembershipSettings{.allowedToJoin = false, .allowedRedirect = false});
+	// Subsequent tick at targetPeers does NOT proactively emit JoinReq for the second seed.
+	auto const tickAtTarget = engine.onTick(3000).unwrap();
+	for (auto const& d : tickAtTarget.directives) {
+		auto const& sd = std::get<SendDatagram>(d);
+		EXPECT_FALSE(std::holds_alternative<ConnectRequest>(sd.message));
+	}
 
-	auto const msg = roundTrip(ConnectRequest{otherNodeInfo}).unwrap();
-	auto const res = handleMessage(model, msg, remoteAddress);
-	ASSERT_TRUE(res.isOk());
+	// Incoming ConnectRequest IS still accepted into the reserved headroom slot (1 -> 2 == maxPeers).
+	auto const inJoin = engine.onMessage(3100, otherAddr, ConnectRequest{.nodeInfo = otherNodeInfo}).unwrap();
+	EXPECT_EQ(2U, engine.model().members().size());
+	ASSERT_EQ(1U, inJoin.directives.size());
+	EXPECT_TRUE(std::holds_alternative<ConnectResponseAck>(std::get<SendDatagram>(inJoin.directives[0]).message));
 
-	EXPECT_EQ(0U, model.members().size());
-	ASSERT_EQ(1U, (*res).messages.size());
-	ASSERT_TRUE(std::holds_alternative<ConnectResponseRejected>((*res).messages[0].message));
-	auto const& nak = std::get<ConnectResponseRejected>((*res).messages[0].message);
-	EXPECT_EQ(static_cast<int>(TribeError::Forbidden), nak.reason.value());
-}
-
-
-TEST_F(TestProtocol, connectRequestRejectedIfNoPeersToRedirectTo) {
-	auto model = makeModel(MembershipSettings{.allowedToJoin = false, .allowedRedirect = true});
-
-	auto const msg = roundTrip(ConnectRequest{otherNodeInfo}).unwrap();
-	auto const res = handleMessage(model, msg, remoteAddress);
-	ASSERT_TRUE(res.isOk());
-
-	EXPECT_EQ(0U, model.members().size());
-	ASSERT_EQ(1U, (*res).messages.size());
-	ASSERT_TRUE(std::holds_alternative<ConnectResponseRejected>((*res).messages[0].message));
-	EXPECT_EQ(static_cast<int>(TribeError::Forbidden),
-			  std::get<ConnectResponseRejected>((*res).messages[0].message).reason.value());
-}
-
-
-TEST_F(TestProtocol, connectRequestRedirectedIfNotAllowedToJoin) {
-	auto model = makeModel(MembershipSettings{.allowedToJoin = false, .allowedRedirect = true});
-
-	auto const altAddress = anyAddress(8719);
-	ASSERT_TRUE(model.addPeer(altAddress, peerNodeInfo).isOk());
-
-	auto const msg = roundTrip(ConnectRequest{otherNodeInfo}).unwrap();
-	auto const res = handleMessage(model, msg, remoteAddress);
-	ASSERT_TRUE(res.isOk());
-
-	EXPECT_EQ(1U, model.members().size());
-	ASSERT_EQ(1U, (*res).messages.size());
-	ASSERT_TRUE(std::holds_alternative<ConnectResponseRedirect>((*res).messages[0].message));
-	auto const& redir = std::get<ConnectResponseRedirect>((*res).messages[0].message);
-	EXPECT_EQ(static_cast<int>(TribeError::Forbidden), redir.reason.value());
-	EXPECT_EQ(altAddress, redir.altAddress);
-}
-
-
-TEST_F(TestProtocol, connectRequestRejectedAtCapacity) {
-	auto model = makeModel(MembershipSettings{
-			.allowedToJoin   = true,
-			.allowedRedirect = false,
-			.maxPeers        = 1,
-	});
-
-	ASSERT_TRUE(model.addPeer(anyAddress(8719), peerNodeInfo).isOk());
-
-	auto const msg = roundTrip(ConnectRequest{otherNodeInfo}).unwrap();
-	auto const res = handleMessage(model, msg, remoteAddress);
-	ASSERT_TRUE(res.isOk());
-
-	EXPECT_EQ(1U, model.members().size());
-	ASSERT_EQ(1U, (*res).messages.size());
-	ASSERT_TRUE(std::holds_alternative<ConnectResponseRejected>((*res).messages[0].message));
+	// A third peer arriving at maxPeers is redirected to a healthy active peer.
+	auto const fourthAddr = makeIPv4Address(10, 0, 0, 4, 5670);
+	auto const overflow   = engine.onMessage(3200, fourthAddr,
+											 ConnectRequest{.nodeInfo = NodeInfo{.id = {4}, .gen = 1}}).unwrap();
+	EXPECT_EQ(2U, engine.model().members().size());
+	ASSERT_EQ(1U, overflow.directives.size());
+	auto const& redirMsg = std::get<SendDatagram>(overflow.directives[0]).message;
+	ASSERT_TRUE(std::holds_alternative<ConnectResponseRedirect>(redirMsg));
 	EXPECT_EQ(static_cast<int>(TribeError::Overloaded),
-			  std::get<ConnectResponseRejected>((*res).messages[0].message).reason.value());
+			  std::get<ConnectResponseRedirect>(redirMsg).reason.value());
 }
 
 
-TEST_F(TestProtocol, connectRequestRedirectedAtCapacity) {
-	auto model = makeModel(MembershipSettings{
-			.allowedToJoin   = true,
-			.allowedRedirect = true,
-			.maxPeers        = 1,
+TEST_F(TestProtocol, unknownPeerPingRespectsSenderTrustWithoutMutatingView) {
+	auto engine = makeEngine(MembershipSettings{.maxPeers = 4, .targetPeers = 2});
+
+	PingMessage const unknownPing{
+			.seqNo    = 77,
+			.origin   = otherNodeInfo,
+			.targetId = selfNodeInfo.id,
+	};
+
+	// Untrusted non-member Ping is silently dropped: zero directives, zero view mutations.
+	auto const untrustedOut = engine.onMessage(100, otherAddr, unknownPing, SenderTrust::Untrusted).unwrap();
+	EXPECT_TRUE(untrustedOut.directives.empty());
+	EXPECT_TRUE(untrustedOut.events.empty());
+	EXPECT_TRUE(engine.model().members().empty());
+
+	// Authenticated fellow cluster member gets a polite Ack WITHOUT being added to our partial view.
+	auto const trustedOut = engine.onMessage(200, otherAddr, unknownPing, SenderTrust::ClusterMember).unwrap();
+	EXPECT_TRUE(engine.model().members().empty());
+	EXPECT_TRUE(trustedOut.events.empty());
+	ASSERT_EQ(1U, trustedOut.directives.size());
+	auto const& send = std::get<SendDatagram>(trustedOut.directives[0]);
+	EXPECT_EQ(otherAddr, send.destination);
+	ASSERT_TRUE(std::holds_alternative<AckMessage>(send.message));
+	EXPECT_EQ(77U, std::get<AckMessage>(send.message).seqNo);
+	EXPECT_EQ(selfNodeInfo, std::get<AckMessage>(send.message).responder);
+}
+
+
+TEST_F(TestProtocol, directTimeoutTriggersIndirectPingReqAndNackUpdatesLhm) {
+	auto engine = makeEngine(MembershipSettings{
+			.maxPeers           = 4,
+			.targetPeers        = 2,
+			.probeIntervalMs    = 1000,
+			.ackTimeoutMs       = 300,
+			.indirectProbeCount = 1,
 	});
 
-	auto const altAddress = anyAddress(8719);
-	ASSERT_TRUE(model.addPeer(altAddress, peerNodeInfo).isOk());
+	ASSERT_TRUE(engine.onMessage(0, remoteAddr, ConnectRequest{.nodeInfo = peerNodeInfo}).isOk());
+	ASSERT_TRUE(engine.onMessage(0, otherAddr, ConnectRequest{.nodeInfo = otherNodeInfo}).isOk());
 
-	auto const msg = roundTrip(ConnectRequest{otherNodeInfo}).unwrap();
-	auto const res = handleMessage(model, msg, remoteAddress);
-	ASSERT_TRUE(res.isOk());
+	// Trigger first direct Ping at t=1000.
+	auto const probeTick = engine.onTick(1000).unwrap();
+	ASSERT_EQ(1U, probeTick.directives.size());
+	auto const& pingSend = std::get<SendDatagram>(probeTick.directives[0]);
+	ASSERT_TRUE(std::holds_alternative<PingMessage>(pingSend.message));
+	auto const ping = std::get<PingMessage>(pingSend.message);
 
-	EXPECT_EQ(1U, model.members().size());
-	ASSERT_EQ(1U, (*res).messages.size());
-	ASSERT_TRUE(std::holds_alternative<ConnectResponseRedirect>((*res).messages[0].message));
-	auto const& redir = std::get<ConnectResponseRedirect>((*res).messages[0].message);
-	EXPECT_EQ(static_cast<int>(TribeError::Overloaded), redir.reason.value());
-	EXPECT_EQ(altAddress, redir.altAddress);
+	// Direct ACK times out at t=1300 -> engine emits PingRequestMessage to the other healthy peer.
+	auto const indirectTick = engine.onTick(1300).unwrap();
+	ASSERT_EQ(1U, indirectTick.directives.size());
+	auto const& reqSend = std::get<SendDatagram>(indirectTick.directives[0]);
+	ASSERT_TRUE(std::holds_alternative<PingRequestMessage>(reqSend.message));
+	auto const& pingReq = std::get<PingRequestMessage>(reqSend.message);
+	EXPECT_EQ(ping.seqNo, pingReq.seqNo);
+	EXPECT_EQ(ping.targetId, pingReq.targetId);
+	EXPECT_EQ(pingSend.destination, pingReq.targetAddress);
+
+	// Helper sends Nack (proving local node is healthy, target didn't reply).
+	ASSERT_TRUE(engine.onMessage(1500, reqSend.destination,
+								 NackMessage{.seqNo = ping.seqNo, .targetId = ping.targetId}).isOk());
+
+	// Indirect phase expires at t=1900 -> target becomes Suspected, LHM stays 0 because Nack arrived!
+	auto const suspectTick = engine.onTick(1900).unwrap();
+	EXPECT_EQ(0U, engine.localHealthMultiplier());
+	ASSERT_EQ(1U, suspectTick.events.size());
+	ASSERT_TRUE(std::holds_alternative<PeerSuspected>(suspectTick.events[0]));
+	EXPECT_EQ(ping.targetId, std::get<PeerSuspected>(suspectTick.events[0]).node.id);
 }
 
 
-TEST_F(TestProtocol, connectRequestFromSelfOrPrevGenIgnoredAndNextGenAccepted) {
-	auto model = makeModel(MembershipSettings{
-			.allowedToJoin   = true,
-			.allowedRedirect = true,
-			.maxPeers        = 1,
+TEST_F(TestProtocol, missingNacksBumpLhmAndStretchTimeouts) {
+	auto engine = makeEngine(MembershipSettings{
+			.maxPeers           = 4,
+			.targetPeers        = 2,
+			.probeIntervalMs    = 1000,
+			.ackTimeoutMs       = 300,
+			.indirectProbeCount = 1,
 	});
 
-	// Self ignored.
-	auto const selfMsg = roundTrip(ConnectRequest{selfNodeInfo}).unwrap();
-	auto const selfRes = handleMessage(model, selfMsg, remoteAddress);
-	ASSERT_TRUE(selfRes.isOk());
-	EXPECT_EQ(0U, model.members().size());
-	EXPECT_EQ(0U, (*selfRes).messages.size());
+	ASSERT_TRUE(engine.onMessage(0, remoteAddr, ConnectRequest{.nodeInfo = peerNodeInfo}).isOk());
+	ASSERT_TRUE(engine.onMessage(0, otherAddr, ConnectRequest{.nodeInfo = otherNodeInfo}).isOk());
 
-	// Add peerNodeInfo at capacity 1.
-	ASSERT_TRUE(model.addPeer(anyAddress(8719), peerNodeInfo).isOk());
-
-	// Previous generation ignored.
-	auto const prevMsg = roundTrip(ConnectRequest{prevGeneration(peerNodeInfo)}).unwrap();
-	auto const prevRes = handleMessage(model, prevMsg, remoteAddress);
-	ASSERT_TRUE(prevRes.isOk());
-	EXPECT_EQ(0U, (*prevRes).messages.size());
-
-	// Next generation updates and acknowledges even at capacity.
-	auto const nextMsg = roundTrip(ConnectRequest{nextGeneration(peerNodeInfo)}).unwrap();
-	auto const nextRes = handleMessage(model, nextMsg, remoteAddress);
-	ASSERT_TRUE(nextRes.isOk());
-	EXPECT_EQ(1U, model.members().size());
-	ASSERT_EQ(1U, (*nextRes).messages.size());
-	ASSERT_TRUE(std::holds_alternative<ConnectResponseAck>((*nextRes).messages[0].message));
-	EXPECT_EQ(remoteAddress, (*model.findMember(peerNodeInfo.id)).address);
+	ASSERT_TRUE(engine.onTick(1000).isOk());  // Direct ping sent.
+	ASSERT_TRUE(engine.onTick(1300).isOk());  // Indirect PingReq sent.
+	// No Ack and NO Nack arrives -> indirect timeout at 1900 bumps LHM from 0 to 1.
+	ASSERT_TRUE(engine.onTick(1900).isOk());
+	EXPECT_EQ(1U, engine.localHealthMultiplier());
+	EXPECT_EQ(2000U, engine.effectiveProbeIntervalMs());
+	EXPECT_EQ(600U, engine.effectiveAckTimeoutMs());
 }
 
 
-TEST_F(TestProtocol, connectResponseAckValidationAndPromotion) {
-	auto model = makeModel();
+TEST_F(TestProtocol, lifeguardDogpileShrinksSuspicionDeadline) {
+	auto engine = makeEngine(MembershipSettings{
+			.maxPeers               = 6,
+			.targetPeers            = 4,
+			.probeIntervalMs        = 1000,
+			.suspicionMult          = 4,
+			.suspicionMaxMult       = 6,
+			.suspicionConfirmations = 3,
+	});
 
-	// Unsolicited Ack ignored.
-	auto const fakeToken = makeSeedToken(makeRandomUUID());
-	auto const badAck    = roundTrip(ConnectResponseAck{fakeToken.view(), peerNodeInfo}).unwrap();
-	auto const badRes    = handleMessage(model, badAck, remoteAddress);
-	ASSERT_TRUE(badRes.isOk());
-	EXPECT_EQ(0U, model.members().size());
-	EXPECT_EQ(0U, (*badRes).messages.size());
+	ASSERT_TRUE(engine.onMessage(0, remoteAddr, ConnectRequest{.nodeInfo = peerNodeInfo}).isOk());
+	ASSERT_TRUE(engine.onMessage(0, otherAddr, ConnectRequest{.nodeInfo = otherNodeInfo}).isOk());
 
-	// Known seed promoted and removed from seeds.
-	auto const seedToken = makeSeedToken(makeRandomUUID());
-	ASSERT_TRUE(model.addSeed(remoteAddress, seedToken).isOk());
-	auto const goodAck = roundTrip(ConnectResponseAck{seedToken.view(), peerNodeInfo}).unwrap();
-	auto const goodRes = handleMessage(model, goodAck, remoteAddress);
-	ASSERT_TRUE(goodRes.isOk());
-	EXPECT_EQ(0U, (*goodRes).messages.size());
-	EXPECT_EQ(1U, model.members().size());
-	EXPECT_EQ(0U, model.seeds().size());
+	// First suspicion arrives via gossip from node 3 -> deadline set using 1 confirmer.
+	GossipList g1{};
+	ASSERT_TRUE(g1.push_back(GossipItem{
+			.kind = GossipKind::Suspect,
+			.node = peerNodeInfo,
+			.from = NodeID{.value = 3},
+	}).isOk());
+	ASSERT_TRUE(engine.onMessage(1000, otherAddr,
+								 PingMessage{.seqNo = 1, .origin = otherNodeInfo, .targetId = selfNodeInfo.id, .gossip = g1}).isOk());
+
+	auto const firstDeadline = (*engine.model().findMember(peerNodeInfo.id)).suspicion.deadlineMs;
+	EXPECT_GT(firstDeadline, 1000U);
+
+	// Independent confirmations from nodes 4 and 5 shrink the suspicion deadline monotonically.
+	GossipList g2{};
+	ASSERT_TRUE(g2.push_back(GossipItem{
+			.kind = GossipKind::Suspect,
+			.node = peerNodeInfo,
+			.from = NodeID{.value = 4},
+	}).isOk());
+	ASSERT_TRUE(g2.push_back(GossipItem{
+			.kind = GossipKind::Suspect,
+			.node = peerNodeInfo,
+			.from = NodeID{.value = 5},
+	}).isOk());
+	ASSERT_TRUE(engine.onMessage(1100, otherAddr,
+								 PingMessage{.seqNo = 2, .origin = otherNodeInfo, .targetId = selfNodeInfo.id, .gossip = g2}).isOk());
+
+	auto const shrunkDeadline = (*engine.model().findMember(peerNodeInfo.id)).suspicion.deadlineMs;
+	EXPECT_LT(shrunkDeadline, firstDeadline);
 }
 
 
-TEST_F(TestProtocol, connectResponseAckMatchesSeedByTokenFromAltAddress) {
-	auto       model      = makeModel();
-	auto const altAddress = anyAddress(8719);
-	auto const seedToken  = makeSeedToken(makeRandomUUID());
-	ASSERT_TRUE(model.addSeed(altAddress, seedToken).isOk());
+TEST_F(TestProtocol, selfRefutationBumpsIncarnationAndLhm) {
+	auto engine = makeEngine();
+	ASSERT_TRUE(engine.onMessage(0, remoteAddr, ConnectRequest{.nodeInfo = peerNodeInfo}).isOk());
 
-	auto const ack = roundTrip(ConnectResponseAck{seedToken.view(), peerNodeInfo}).unwrap();
-	auto const res = handleMessage(model, ack, remoteAddress);
-	ASSERT_TRUE(res.isOk());
-	EXPECT_EQ(1U, model.members().size());
-	EXPECT_EQ(0U, model.seeds().size());
-	EXPECT_EQ(altAddress, (*model.findMember(peerNodeInfo.id)).address);
+	GossipList suspectSelf{};
+	ASSERT_TRUE(suspectSelf.push_back(GossipItem{
+			.kind = GossipKind::Suspect,
+			.node = selfNodeInfo,
+			.from = peerNodeInfo.id,
+	}).isOk());
+
+	auto const out = engine.onMessage(100, remoteAddr, PingMessage{
+			.seqNo    = 9,
+			.origin   = peerNodeInfo,
+			.targetId = selfNodeInfo.id,
+			.gossip   = suspectSelf,
+	}).unwrap();
+
+	EXPECT_EQ(selfNodeInfo.gen + 1U, engine.self().gen);
+	EXPECT_EQ(1U, engine.localHealthMultiplier());
+	ASSERT_EQ(1U, out.events.size());
+	ASSERT_TRUE(std::holds_alternative<SelfRefuted>(out.events[0]));
+	EXPECT_EQ(selfNodeInfo.gen + 1U, std::get<SelfRefuted>(out.events[0]).newIncarnation);
 }
 
 
-TEST_F(TestProtocol, connectResponseRedirectAndRejectedMarkSeed) {
-	auto       model      = makeModel(MembershipSettings{.isPromiscuous = true});
-	auto const altAddress  = tryParseAddress("10.1.2.9:7654").unwrap();
-	auto const seedToken   = makeSeedToken(makeRandomUUID());
-	ASSERT_TRUE(model.addSeed(remoteAddress, seedToken).isOk());
+TEST_F(TestProtocol, tombstoneRejectsZombieResurrection) {
+	auto engine = makeEngine(MembershipSettings{.tombstoneTtlMs = 5000});
+	ASSERT_TRUE(engine.onMessage(0, remoteAddr, ConnectRequest{.nodeInfo = peerNodeInfo}).isOk());
+	ASSERT_EQ(1U, engine.model().members().size());
 
-	auto const redirMsg = ConnectResponseRedirect{altAddress, tribe::makeError(TribeError::Overloaded, "full")};
-	auto const redir    = roundTrip(redirMsg).unwrap();
-	ASSERT_TRUE(handleMessage(model, redir, remoteAddress).isOk());
-	ASSERT_TRUE(model.findSeed(remoteAddress).isSome());
-	EXPECT_TRUE((*model.findSeed(remoteAddress)).rejected);
-	EXPECT_TRUE(model.findSeed(altAddress).isSome());
+	// Peer 2 leaves voluntarily -> tombstoned at gen 1 until t=5100.
+	auto const leaveOut = engine.onMessage(100, remoteAddr, LeaveMessage{.nodeInfo = peerNodeInfo}).unwrap();
+	EXPECT_TRUE(engine.model().members().empty());
+	EXPECT_EQ(1U, engine.tombstones().size());
+	EXPECT_EQ(2U, leaveOut.events.size());  // PeerLeft + PeerRemoved.
 
-	auto const nak = roundTrip(ConnectResponseRejected{tribe::makeError(TribeError::Forbidden, "closed")}).unwrap();
-	ASSERT_TRUE(handleMessage(model, nak, altAddress).isOk());
-	EXPECT_TRUE((*model.findSeed(altAddress)).rejected);
-}
+	// Stale ConnectRequest with same gen 1 while tombstoned is ignored.
+	auto const zombie = engine.onMessage(500, remoteAddr, ConnectRequest{.nodeInfo = peerNodeInfo}).unwrap();
+	EXPECT_TRUE(engine.model().members().empty());
+	EXPECT_TRUE(zombie.directives.empty());
 
-
-TEST_F(TestProtocol, leaveMarksPeerDead) {
-	auto model = makeModel();
-	ASSERT_TRUE(model.addPeer(remoteAddress, peerNodeInfo).isOk());
-
-	// Older generation leave is ignored.
-	auto const oldLeave = roundTrip(LeaveMessage{prevGeneration(peerNodeInfo), {}}).unwrap();
-	ASSERT_TRUE(handleMessage(model, oldLeave, remoteAddress).isOk());
-	EXPECT_EQ(Peer::State::Alive, (*model.findMember(peerNodeInfo.id)).liveness.state);
-
-	// Current generation leave marks peer Dead.
-	auto const leave = roundTrip(LeaveMessage{peerNodeInfo, {}}).unwrap();
-	ASSERT_TRUE(handleMessage(model, leave, remoteAddress).isOk());
-	EXPECT_EQ(Peer::State::Dead, (*model.findMember(peerNodeInfo.id)).liveness.state);
-}
-
-
-TEST_F(TestProtocol, pingDirectRelayAndPongRestoreLiveness) {
-	auto       model      = makeModel();
-	auto const targetAddr = tryParseAddress("10.1.2.9:9000").unwrap();
-	ASSERT_TRUE(model.addPeer(remoteAddress, peerNodeInfo).isOk());
-	ASSERT_TRUE(model.addPeer(targetAddr, otherNodeInfo).isOk());
-
-	// Direct ping from peerNodeInfo to self replies Pong to remoteAddress.
-	auto const directPing = roundTrip(PingMessage{peerNodeInfo.id, selfNodeInfo.id, 0}).unwrap();
-	auto const pongOut    = handleMessage(model, directPing, remoteAddress);
-	ASSERT_TRUE(pongOut.isOk());
-	ASSERT_EQ(1U, (*pongOut).messages.size());
-	EXPECT_EQ(remoteAddress, (*pongOut).messages[0].address);
-	ASSERT_TRUE(std::holds_alternative<PongMessage>((*pongOut).messages[0].message));
-	auto const& pong = std::get<PongMessage>((*pongOut).messages[0].message);
-	EXPECT_EQ(peerNodeInfo.id, pong.originId);
-	EXPECT_EQ(selfNodeInfo, pong.targetInfo);
-
-	// Indirect ping (ttl == 2) targeting otherNodeInfo is relayed to targetAddr with ttl == 1.
-	auto const relayPing = roundTrip(PingMessage{peerNodeInfo.id, otherNodeInfo.id, 2}).unwrap();
-	auto const relayOut  = handleMessage(model, relayPing, remoteAddress);
-	ASSERT_TRUE(relayOut.isOk());
-	ASSERT_EQ(1U, (*relayOut).messages.size());
-	EXPECT_EQ(targetAddr, (*relayOut).messages[0].address);
-	ASSERT_TRUE(std::holds_alternative<PingMessage>((*relayOut).messages[0].message));
-	EXPECT_EQ(1U, std::get<PingMessage>((*relayOut).messages[0].message).ttl);
-
-	// Receiving Pong restores suspected peer back to Alive and updates generation.
-	(*model.findMember(otherNodeInfo.id)).liveness.state = Peer::State::Suspected;
-	(*model.findMember(otherNodeInfo.id)).liveness.ttl   = 1;
-	auto const pongIn = roundTrip(PongMessage{selfNodeInfo.id, nextGeneration(otherNodeInfo), 0}).unwrap();
-	ASSERT_TRUE(handleMessage(model, pongIn, targetAddr).isOk());
-	auto const refreshed = model.findMember(otherNodeInfo.id);
-	ASSERT_TRUE(refreshed.isSome());
-	EXPECT_EQ(Peer::State::Alive, (*refreshed).liveness.state);
-	EXPECT_EQ(otherNodeInfo.gen + 1, (*refreshed).generation);
-	EXPECT_EQ(model.params().ttl, (*refreshed).liveness.ttl);
-}
-
-
-TEST_F(TestProtocol, broadcastDiscoveryAndSelfFiltering) {
-	// Not promiscuous -> ignored.
-	{
-		auto       model = makeModel(MembershipSettings{.isPromiscuous = false});
-		auto const msg   = roundTrip(BroadcastMessage{.nodeInfo = peerNodeInfo}).unwrap();
-		auto const res   = handleMessage(model, msg, remoteAddress);
-		ASSERT_TRUE(res.isOk());
-		EXPECT_EQ(0U, model.seeds().size());
-	}
-
-	// Promiscuous: broadcast from self is ignored; broadcast from unknown peer adds seed.
-	{
-		auto model = makeModel(MembershipSettings{.isPromiscuous = true});
-
-		auto const selfBcast = roundTrip(BroadcastMessage{.nodeInfo = selfNodeInfo}).unwrap();
-		ASSERT_TRUE(handleMessage(model, selfBcast, remoteAddress).isOk());
-		EXPECT_EQ(0U, model.seeds().size());
-
-		auto const peerBcast = roundTrip(BroadcastMessage{.nodeInfo = peerNodeInfo}).unwrap();
-		ASSERT_TRUE(handleMessage(model, peerBcast, remoteAddress).isOk());
-		EXPECT_EQ(1U, model.seeds().size());
-		EXPECT_TRUE(model.findSeed(remoteAddress).isSome());
-	}
-
-	// Broadcast from known peer bumps generation and refreshes TTL without changing address.
-	{
-		auto model = makeModel(MembershipSettings{.isPromiscuous = true, .maxPeers = 1});
-		ASSERT_TRUE(model.addPeer(remoteAddress, prevGeneration(peerNodeInfo)).isOk());
-
-		auto const altAddress = anyAddress(8719);
-		auto const msg        = roundTrip(BroadcastMessage{.nodeInfo = peerNodeInfo}).unwrap();
-		ASSERT_TRUE(handleMessage(model, msg, altAddress).isOk());
-		EXPECT_EQ(1U, model.members().size());
-		EXPECT_EQ(0U, model.seeds().size());
-		EXPECT_EQ(remoteAddress, (*model.findMember(peerNodeInfo.id)).address);
-		EXPECT_EQ(peerNodeInfo.gen, (*model.findMember(peerNodeInfo.id)).generation);
-	}
-}
-
-
-TEST_F(TestProtocol, tickEmitsSeedJoinsAndSampledProbesWithIndirectRelay) {
-	auto model = makeModel(MembershipSettings{.ttl = 5, .samplingRate = 2});
-
-	auto const seedAddr = tryParseAddress("10.1.2.10:5670").unwrap();
-	auto const seedTok  = makeSeedToken(makeRandomUUID());
-	ASSERT_TRUE(model.addSeed(seedAddr, seedTok).isOk());
-
-	auto const peer1Addr = tryParseAddress("10.1.2.11:5670").unwrap();
-	auto const peer2Addr = tryParseAddress("10.1.2.12:5670").unwrap();
-	ASSERT_TRUE(model.addPeer(peer1Addr, peerNodeInfo).isOk());
-	ASSERT_TRUE(model.addPeer(peer2Addr, otherNodeInfo).isOk());
-
-	// Mark peerNodeInfo as Suspected so tick emits both direct ping and indirect relay via otherNodeInfo.
-	(*model.findMember(peerNodeInfo.id)).liveness.state = Peer::State::Suspected;
-
-	auto const maybeOut = tick(model, 500, 0);
-	ASSERT_TRUE(maybeOut.isOk());
-
-	bool sawConnect      = false;
-	bool sawDirectPing   = false;
-	bool sawIndirectPing = false;
-	for (auto const& reply : (*maybeOut).messages) {
-		if (std::holds_alternative<ConnectRequest>(reply.message)) {
-			sawConnect = (reply.address == seedAddr);
-		} else if (std::holds_alternative<PingMessage>(reply.message)) {
-			auto const& ping = std::get<PingMessage>(reply.message);
-			if (ping.targetId == peerNodeInfo.id && ping.ttl == 0 && reply.address == peer1Addr) {
-				sawDirectPing = true;
-			}
-			if (ping.targetId == peerNodeInfo.id && ping.ttl == 1 && reply.address == peer2Addr) {
-				sawIndirectPing = true;
-			}
-		}
-	}
-
-	EXPECT_TRUE(sawConnect);
-	EXPECT_TRUE(sawDirectPing);
-	EXPECT_TRUE(sawIndirectPing);
-}
-
-
-TEST_F(TestProtocol, buildLeaveMessagesTargetsOnlyNonDeadMembers) {
-	auto model = makeModel();
-	ASSERT_TRUE(model.addPeer(remoteAddress, peerNodeInfo).isOk());
-	ASSERT_TRUE(model.addPeer(tryParseAddress("10.1.2.9:9000").unwrap(), otherNodeInfo).isOk());
-	model.pronouncePeerDead(otherNodeInfo);
-
-	UpdateEffect::Reply leaveBuf[4]{};
-	auto const          count = buildLeaveMessages(model, arrayView(leaveBuf));
-	ASSERT_EQ(1U, count);
-	EXPECT_EQ(remoteAddress, leaveBuf[0].address);
-	ASSERT_TRUE(std::holds_alternative<LeaveMessage>(leaveBuf[0].message));
-	EXPECT_EQ(selfNodeInfo, std::get<LeaveMessage>(leaveBuf[0].message).nodeInfo);
+	// Rejoin with higher generation (gen 2) IS accepted cleanly.
+	auto const rejoin = engine.onMessage(600, remoteAddr,
+										 ConnectRequest{.nodeInfo = nextGeneration(peerNodeInfo)}).unwrap();
+	EXPECT_EQ(1U, engine.model().members().size());
+	ASSERT_EQ(1U, rejoin.directives.size());
+	EXPECT_TRUE(std::holds_alternative<ConnectResponseAck>(std::get<SendDatagram>(rejoin.directives[0]).message));
 }

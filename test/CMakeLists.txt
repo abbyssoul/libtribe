@@ -9,6 +9,7 @@ set(TEST_SOURCE_FILES
         test_broadcastModel.cpp
         test_gossip_messages.cpp
         test_protocol.cpp
+        test_simulator.cpp
         test_noAllocation.cpp
     )
 

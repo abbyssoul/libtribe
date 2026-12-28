@@ -19,23 +19,24 @@
 
 
 int main() {
-	auto maybeAddr = tribe::tryParseAddress("127.0.0.1:5670");
-	if (!maybeAddr) {
+	auto maybeSelf = tribe::tryParseAddress("127.0.0.1:5670");
+	auto maybePeer = tribe::tryParseAddress("127.0.0.1:5671");
+	if (!maybeSelf || !maybePeer) {
 		return EXIT_FAILURE;
 	}
 
-	auto maybeModel = tribe::makeTribeModel(tribe::NodeInfo{{1}, 0});
-	if (!maybeModel) {
+	auto maybeEngine = tribe::makeTribeEngine(tribe::NodeInfo{.id = {1}, .gen = 1}, *maybeSelf);
+	if (!maybeEngine) {
 		return EXIT_FAILURE;
 	}
 
-	auto model = maybeModel.moveResult();
-	auto const effects = tribe::handleMessage(model, tribe::ConnectRequest{{{2}, 1}}, *maybeAddr);
-	if (!effects) {
+	auto engine = maybeEngine.moveResult();
+	auto const step = engine.onMessage(100, *maybePeer, tribe::ConnectRequest{.nodeInfo = {.id = {2}, .gen = 1}});
+	if (!step) {
 		return EXIT_FAILURE;
 	}
 
-	return (model.members().size() == 1U && (*effects).messages.size() == 1U)
+	return (engine.model().members().size() == 1U && (*step).directives.size() == 1U)
 			? EXIT_SUCCESS
 			: EXIT_FAILURE;
 }

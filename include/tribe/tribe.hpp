@@ -14,9 +14,9 @@
 *  limitations under the License.
 */
 /*******************************************************************************
- * libtribe: Protocol State Machine Entry Point
+ * libtribe: Partial-View SWIM + Lifeguard Sans-IO Engine
  *	@file		tribe/tribe.hpp
- *	@brief		Sans-IO gossip message handler, periodic tick and leave helpers
+ *	@brief		Deterministic, zero-hot-path-allocation Sans-IO cluster membership engine
  ******************************************************************************/
 #pragma once
 #ifndef TRIBE_TRIBE_HPP
@@ -27,79 +27,330 @@
 
 #include <solace/arrayView.hpp>
 #include <solace/inplaceVector.hpp>
+#include <solace/memoryManager.hpp>
+#include <solace/optional.hpp>
 #include <solace/result.hpp>
+#include <solace/vector.hpp>
 
 #include <cstddef>  // std::size_t
+#include <variant>
 
 
 namespace tribe {
 
-/// Outbound datagrams produced by handling a single incoming gossip message.
-struct UpdateEffect {
-	static constexpr std::size_t MaxReplies = 8;
-
-	struct Reply {
-		Address address{};
-		Message message{};
-	};
-
-	/// Inline fixed-capacity outbound message queue (never allocates).
-	Solace::InplaceVector<Reply, MaxReplies> messages{};
+/**
+ * Cryptographic trust level assigned by the driver to an incoming datagram.
+ *
+ * libtribe performs no crypto or socket I/O itself; the driver verifies transport-layer
+ * authentication (e.g. AEAD or HMAC with the cluster secret) and passes the resulting trust.
+ */
+enum class SenderTrust : Solace::uint8 {
+	Untrusted     = 0,  ///< Sender has not cryptographically proved cluster membership.
+	ClusterMember = 1,  ///< Driver verified sender belongs to this cluster.
 };
 
-/// Outbound datagrams produced by a single periodic protocol tick.
-struct TickEffect {
-	static constexpr std::size_t MaxMessages = 32;
-
-	/// Inline fixed-capacity outbound message queue (never allocates).
-	/// @note ConnectRequest tokens inside messages borrow from TribeModel::seeds() and must be
-	///       serialized before mutating the model again.
-	Solace::InplaceVector<UpdateEffect::Reply, MaxMessages> messages{};
+/// Directive instructing the driver to serialize and transmit a datagram.
+struct SendDatagram {
+	Address destination{};
+	Message message{};
 };
+
+/// Output directive produced by TribeEngine for the driver to execute.
+using Directive = std::variant<SendDatagram>;
+
+
+//---------------------------------------------------------------------------
+// Membership lifecycle events emitted to the driver
+//---------------------------------------------------------------------------
+
+struct PeerJoined {
+	NodeInfo node{};
+	Address  address{};
+};
+
+struct PeerSuspected {
+	NodeInfo       node{};
+	Solace::uint32 confirmations{0};
+};
+
+struct PeerRefuted {
+	NodeInfo node{};
+};
+
+struct PeerDead {
+	NodeInfo node{};
+};
+
+struct PeerLeft {
+	NodeInfo node{};
+};
+
+struct PeerRemoved {
+	NodeID id{};
+};
+
+struct SelfRefuted {
+	Solace::uint32 newIncarnation{0};
+};
+
+using MembershipEvent = std::variant<PeerJoined,
+									 PeerSuspected,
+									 PeerRefuted,
+									 PeerDead,
+									 PeerLeft,
+									 PeerRemoved,
+									 SelfRefuted>;
+
+
+/// Fixed-capacity inline output of a single engine step (never allocates).
+struct StepOutput {
+	static constexpr std::size_t MaxDirectives = 32;
+	static constexpr std::size_t MaxEvents     = 16;
+
+	/// Outbound directives (datagrams to send).
+	/// @note ConnectRequest tokens inside directives borrow from TribeModel::seeds() and must be
+	///       serialized before mutating the engine again.
+	Solace::InplaceVector<Directive, MaxDirectives>     directives{};
+	Solace::InplaceVector<MembershipEvent, MaxEvents>   events{};
+};
+
+
+/// Anti-zombie tombstone entry rejecting stale rumors for recently departed/dead peers.
+struct TombstoneEntry {
+	NodeID         id{};
+	Solace::uint32 incarnation{0};
+	TimestampMs    expiresAtMs{0};
+};
+
+/// Piggybacked dissemination queue entry ordered by fewest transmissions first.
+struct GossipQueueEntry {
+	GossipItem     item{};
+	Solace::uint16 txCount{0};
+	Solace::uint16 maxTx{0};
+};
+
+/// In-flight direct/indirect probe state tracked by the local failure detector.
+struct PendingProbe {
+	bool           active{false};
+	bool           indirectPhase{false};
+	Solace::uint32 seqNo{0};
+	NodeID         targetId{};
+	Address        targetAddress{};
+	TimestampMs    deadlineMs{0};
+	Solace::uint32 helpersContacted{0};
+	Solace::uint32 nacksReceived{0};
+};
+
+/// In-flight indirect probe relay request being serviced for another peer.
+struct PendingRelay {
+	Solace::uint32 originSeqNo{0};
+	Solace::uint32 localSeqNo{0};
+	Address        originAddress{};
+	NodeID         targetId{};
+	TimestampMs    deadlineMs{0};
+};
+
 
 /**
- * Process an incoming gossip @p message from @p srcAddress, updating @p state in place without allocating.
+ * Sans-IO Partial-View SWIM + Lifeguard cluster membership engine.
  *
- * @param state Local partial-view TribeModel updated in place.
- * @param message Decoded incoming gossip message. Any views inside replies borrow from @p message.
- * @param srcAddress Network endpoint that sent the datagram.
- * @param nextSeedToken Caller-supplied token used if handling this message inserts a new seed entry.
- * @return Outbound replies to transmit, or an error if the reply queue overflows.
+ * Design invariants:
+ *  - Move-only; all dynamic tables are allocated once upfront via makeTribeEngine().
+ *  - Hot-path operations (onMessage, onTick, addSeed, leave, nextDeadlineMs) never allocate.
+ *  - Deterministic: all timestamps come from the driver and all randomness from a seeded SplitMix64 PRNG.
+ *  - Partial-view: proactively fills up to targetPeers (<= maxPeers) from passive seeds while reserving
+ *    (maxPeers - targetPeers) slots for incoming joins, redirecting overflow to the healthiest least-loaded peer.
+ *  - Unknown-peer Ping security: unauthenticated Pings from non-members are silently dropped; cryptographically
+ *    authenticated Pings (SenderTrust::ClusterMember) from non-members receive an Ack without mutating the view.
  */
-[[nodiscard]]
-Solace::Result<UpdateEffect, Error>
-handleMessage(TribeModel& state,
-			  Message const& message,
+class TribeEngine {
+public:
+	static constexpr std::size_t MaxPendingRelays = 16;
+
+	constexpr TribeEngine() noexcept = default;
+
+	TribeEngine(TribeEngine const&) = delete;
+	TribeEngine& operator= (TribeEngine const&) = delete;
+
+	TribeEngine(TribeEngine&& rhs) noexcept
+		: _model{Solace::mv(rhs._model)}
+		, _tombstones{Solace::mv(rhs._tombstones)}
+		, _gossipQueue{Solace::mv(rhs._gossipQueue)}
+		, _probeRing{Solace::mv(rhs._probeRing)}
+		, _relays{Solace::mv(rhs._relays)}
+		, _pendingProbe{rhs._pendingProbe}
+		, _selfAddress{rhs._selfAddress}
+		, _rngState{rhs._rngState}
+		, _nextProbeAtMs{rhs._nextProbeAtMs}
+		, _probeCursor{rhs._probeCursor}
+		, _seqCounter{rhs._seqCounter}
+		, _localHealthMultiplier{rhs._localHealthMultiplier}
+		, _leaving{rhs._leaving}
+	{}
+
+	TribeEngine& operator= (TribeEngine&& rhs) noexcept { return swap(rhs); }
+
+	TribeEngine(TribeModel&& model,
+				Address selfAddress,
+				Solace::Vector<TombstoneEntry>&& tombstones,
+				Solace::Vector<GossipQueueEntry>&& gossipQueue,
+				Solace::Vector<NodeID>&& probeRing,
+				Solace::uint64 rngSeed) noexcept;
+
+	TribeEngine& swap(TribeEngine& rhs) noexcept;
+
+	[[nodiscard]] TribeModel const& model() const noexcept { return _model; }
+	[[nodiscard]] NodeInfo          self() const noexcept { return _model.self(); }
+	[[nodiscard]] Address const&    selfAddress() const noexcept { return _selfAddress; }
+	[[nodiscard]] Solace::uint8     localHealthMultiplier() const noexcept { return _localHealthMultiplier; }
+	[[nodiscard]] bool              isLeaving() const noexcept { return _leaving; }
+
+	[[nodiscard]] Solace::ArrayView<TombstoneEntry const>   tombstones() const noexcept { return _tombstones.view(); }
+	[[nodiscard]] Solace::ArrayView<GossipQueueEntry const> gossipQueue() const noexcept { return _gossipQueue.view(); }
+
+	/// Effective probe period T_probe * (1 + LHM).
+	[[nodiscard]] Solace::uint64 effectiveProbeIntervalMs() const noexcept;
+
+	/// Effective probe ACK timeout T_ack * (1 + LHM).
+	[[nodiscard]] Solace::uint64 effectiveAckTimeoutMs() const noexcept;
+
+	/// Earliest monotonic timestamp at which the driver should invoke onTick(), or none if completely idle.
+	[[nodiscard]] Solace::Optional<TimestampMs> nextDeadlineMs() const noexcept;
+
+	/// Add a seed endpoint to the passive view (with a deterministically generated handshake token).
+	[[nodiscard]] Solace::Result<void, Error>
+	addSeed(Address const& address, TimestampMs nowMs = 0) noexcept;
+
+	/// Process an incoming decoded protocol message from @p srcAddress at monotonic time @p nowMs.
+	[[nodiscard]] Solace::Result<StepOutput, Error>
+	onMessage(TimestampMs nowMs,
 			  Address const& srcAddress,
-			  SeedToken nextSeedToken = {}) noexcept;
+			  Message const& message,
+			  SenderTrust trust = SenderTrust::ClusterMember) noexcept;
+
+	/// Advance timers (probes, indirect PingReq, relay NACKs, Dogpile suspicions, seed retries, tombstones).
+	[[nodiscard]] Solace::Result<StepOutput, Error>
+	onTick(TimestampMs nowMs) noexcept;
+
+	/// Initiate graceful departure, emitting LeaveMessage datagrams to active peers.
+	[[nodiscard]] Solace::Result<StepOutput, Error>
+	leave(TimestampMs nowMs) noexcept;
+
+private:
+	Solace::uint64 nextRandom() noexcept;
+	SeedToken      generateToken() noexcept;
+	Solace::uint16 gossipRetransmitLimit() const noexcept;
+	TimestampMs    computeSuspicionTimeoutMs(Solace::uint32 confirmations) const noexcept;
+	void           adjustLhm(int delta) noexcept;
+
+	bool isTombstoned(NodeID id, Solace::uint32 gen) const noexcept;
+	void recordTombstone(NodeID id, Solace::uint32 gen, TimestampMs nowMs) noexcept;
+	void pruneTombstones(TimestampMs nowMs) noexcept;
+
+	void enqueueGossip(GossipItem const& item) noexcept;
+	GossipList packGossip(Solace::Optional<NodeID> buddyTarget = Solace::none) noexcept;
+	SampleList packSample(Solace::Optional<NodeID> excludeId = Solace::none) noexcept;
+
+	void mergeSamples(SampleList const& samples, TimestampMs nowMs) noexcept;
+	void applyGossip(GossipList const& gossip,
+					 TimestampMs nowMs,
+					 StepOutput& out) noexcept;
+
+	void rebuildProbeRing() noexcept;
+	Solace::Optional<NodeID> nextProbeTarget() noexcept;
+	void markPeerSuspected(NodeID id, NodeID accuserId, TimestampMs nowMs, StepOutput& out) noexcept;
+	void markPeerDeadOrLeft(NodeID id,
+							Solace::uint32 gen,
+							bool voluntaryLeave,
+							TimestampMs nowMs,
+							StepOutput& out) noexcept;
+
+	void handleConnectRequest(ConnectRequest const& req,
+							  Address const& srcAddress,
+							  SenderTrust trust,
+							  TimestampMs nowMs,
+							  StepOutput& out) noexcept;
+	void handleConnectAck(ConnectResponseAck const& ack,
+						  Address const& srcAddress,
+						  TimestampMs nowMs,
+						  StepOutput& out) noexcept;
+	void handleConnectRedirect(ConnectResponseRedirect const& redir,
+							   Address const& srcAddress,
+							   TimestampMs nowMs) noexcept;
+	void handleConnectRejected(Address const& srcAddress) noexcept;
+	void handlePing(PingMessage const& ping,
+					Address const& srcAddress,
+					SenderTrust trust,
+					TimestampMs nowMs,
+					StepOutput& out) noexcept;
+	void handlePingRequest(PingRequestMessage const& req,
+						   Address const& srcAddress,
+						   SenderTrust trust,
+						   TimestampMs nowMs,
+						   StepOutput& out) noexcept;
+	void handleAck(AckMessage const& ack,
+				   SenderTrust trust,
+				   TimestampMs nowMs,
+				   StepOutput& out) noexcept;
+	void handleNack(NackMessage const& nack) noexcept;
+	void handleLeave(LeaveMessage const& leaveMsg, TimestampMs nowMs, StepOutput& out) noexcept;
+	void handleBroadcast(BroadcastMessage const& bcast,
+						 Address const& srcAddress,
+						 TimestampMs nowMs) noexcept;
+
+	void advancePendingProbe(TimestampMs nowMs, StepOutput& out) noexcept;
+	void advancePendingRelays(TimestampMs nowMs, StepOutput& out) noexcept;
+	void advanceSuspicions(TimestampMs nowMs, StepOutput& out) noexcept;
+	void advanceSeedJoins(TimestampMs nowMs, StepOutput& out) noexcept;
+	void startNextProbe(TimestampMs nowMs, StepOutput& out) noexcept;
+
+private:
+	TribeModel                                           _model;
+	Solace::Vector<TombstoneEntry>                       _tombstones;
+	Solace::Vector<GossipQueueEntry>                     _gossipQueue;
+	Solace::Vector<NodeID>                               _probeRing;
+	Solace::InplaceVector<PendingRelay, MaxPendingRelays> _relays{};
+	PendingProbe                                         _pendingProbe{};
+	Address                                              _selfAddress{};
+	Solace::uint64                                       _rngState{0x9e3779b97f4a7c15ULL};
+	TimestampMs                                          _nextProbeAtMs{0};
+	Solace::Vector<NodeID>::size_type                    _probeCursor{0};
+	Solace::uint32                                       _seqCounter{0};
+	Solace::uint8                                        _localHealthMultiplier{0};
+	bool                                                 _leaving{false};
+};
+
+
+inline void
+swap(TribeEngine& lhs, TribeEngine& rhs) noexcept {
+	lhs.swap(rhs);
+}
+
 
 /**
- * Advance the partial-view membership state by one protocol tick without allocating.
- *
- * Decays peer liveness and seed TTLs (pruning expired dead peers and expired seeds),
- * then samples up to `samplingRate` active seeds for join attempts (when below `maxPeers`)
- * and up to `samplingRate` non-dead peers for liveness probes (adding an indirect ping relay
- * via a healthy peer whenever a sampled peer is Suspected).
- *
- * @param state Local partial-view TribeModel updated in place.
- * @param elapsedMs Elapsed milliseconds since the previous tick.
- * @param tickIndex Monotonically increasing tick counter used for deterministic round-robin sampling.
- * @return Outbound join requests and pings to transmit.
+ * Allocate and construct a fixed-capacity TribeEngine using @p memManager.
+ * @param memManager Memory manager used once upfront for all fixed tables.
+ * @param self Local node identity and starting incarnation.
+ * @param selfAddress Advertised local endpoint (included in Alive refutation gossip).
+ * @param settings Partial-view capacity and Lifeguard tuning parameters.
+ * @param rngSeed Caller-provided deterministic PRNG seed.
+ * @return Constructed TribeEngine or an allocation error.
  */
 [[nodiscard]]
-Solace::Result<TickEffect, Error>
-tick(TribeModel& state, Solace::uint32 elapsedMs, Solace::uint64 tickIndex) noexcept;
+Solace::Result<TribeEngine, Error>
+makeTribeEngine(Solace::MemoryManager& memManager,
+				NodeInfo self,
+				Address selfAddress,
+				MembershipSettings const& settings = {},
+				Solace::uint64 rngSeed = 1) noexcept;
 
-/**
- * Populate caller-owned storage with voluntary LeaveMessage datagrams for all non-dead members.
- *
- * @param state Local TribeModel whose members should be notified.
- * @param dest Caller-owned buffer receiving outbound LeaveMessage replies.
- * @return Number of messages written into @p dest (at most dest.size()).
- */
+/// Convenience factory using Solace::getSystemHeapMemoryManager().
 [[nodiscard]]
-std::size_t
-buildLeaveMessages(TribeModel const& state, Solace::ArrayView<UpdateEffect::Reply> dest) noexcept;
+Solace::Result<TribeEngine, Error>
+makeTribeEngine(NodeInfo self,
+				Address selfAddress,
+				MembershipSettings const& settings = {},
+				Solace::uint64 rngSeed = 1) noexcept;
 
 }  // End of namespace tribe
 #endif  // TRIBE_TRIBE_HPP

@@ -16,7 +16,7 @@
 /*******************************************************************************
  * libtribe: Partial-View Tribe Membership Model
  *	@file		tribe/tribeModel.hpp
- *	@brief		Fixed-capacity partial-view peer and seed tables
+ *	@brief		Fixed-capacity partial-view active/passive tables and Lifeguard state
  ******************************************************************************/
 #pragma once
 #ifndef TRIBE_TRIBEMODEL_HPP
@@ -27,6 +27,7 @@
 #include "tribe/nodeInfo.hpp"
 
 #include <solace/arrayView.hpp>
+#include <solace/inplaceVector.hpp>
 #include <solace/memoryManager.hpp>
 #include <solace/memoryView.hpp>
 #include <solace/optional.hpp>
@@ -40,6 +41,9 @@
 
 
 namespace tribe {
+
+/// Driver-supplied monotonic timestamp in milliseconds.
+using TimestampMs = Solace::uint64;
 
 /// Fixed-size 16-byte token used to correlate join handshakes with a seed peer.
 struct SeedToken {
@@ -58,18 +62,47 @@ SeedToken makeSeedToken(Solace::UUID const& uuid) noexcept;
 
 
 /**
- * Potential peer that has been discovered or configured, but not yet joined.
+ * Passive-view candidate endpoint discovered via config, redirect, broadcast or peer sampling.
  */
 struct SeedPeer {
-	Solace::uint16 ttl{0};        ///< Remaining connection attempts before expiry.
-	SeedToken	   token{};       ///< Token associated with this seed handshake.
-	bool		   rejected{false};  ///< True if a join attempt was rejected and this slot may be evicted.
+	Solace::uint16         ttl{0};           ///< Remaining join attempts before expiry.
+	SeedToken              token{};          ///< Handshake token associated with this seed.
+	Solace::Optional<NodeID> knownId{};      ///< Known NodeID if discovered from a PeerSample.
+	Solace::uint16         age{0};           ///< Cyclon-style sample age (fresher entries preferred).
+	TimestampMs            retryAfterMs{0};  ///< Earliest timestamp for the next JoinReq attempt.
+	bool                   rejected{false};  ///< True if rejected and eligible for immediate eviction.
 };
 
 
 /**
- * Local partial-view record for a connected cluster peer.
- * Each node tracks at most maxPeers peers and estimates each peer's liveness.
+ * Lifeguard Dogpile suspicion tracking state for an active peer.
+ */
+struct SuspicionState {
+	static constexpr std::size_t MaxConfirmers = 4;
+
+	TimestampMs                                   startedAtMs{0};
+	TimestampMs                                   deadlineMs{0};
+	Solace::InplaceVector<NodeID, MaxConfirmers>  confirmers{};
+
+	[[nodiscard]] bool addConfirmer(NodeID confirmer) noexcept {
+		if (confirmers.contains(confirmer)) {
+			return false;
+		}
+
+		return confirmers.push_back(confirmer).isOk();
+	}
+
+	void reset() noexcept {
+		startedAtMs = 0;
+		deadlineMs  = 0;
+		confirmers.clear();
+	}
+};
+
+
+/**
+ * Active partial-view record for a connected cluster peer.
+ * Each node tracks at most maxPeers active peers.
  */
 struct Peer {
 	static constexpr Solace::float32 CertainlyAlive    = 0.97f;
@@ -80,20 +113,25 @@ struct Peer {
 		Alive,
 		Suspected,
 		Dead,
+		Left,
 	};
 
 	struct Liveness {
-		Solace::uint16  ttl{0};                ///< Remaining ticks before suspicion/expiry transitions.
-		Solace::float32 probability{CertainlyAlive};  ///< Estimated probability that the peer is alive.
+		Solace::uint16  ttl{0};
+		Solace::float32 probability{CertainlyAlive};
 		State           state{State::Alive};
 	};
 
-	Solace::uint32 generation{0};   ///< Latest observed generation / incarnation of this peer.
-	Address        address{};       ///< Network address to reach this peer.
-	Liveness       liveness{};      ///< Estimated liveness state of the peer.
-	Solace::uint64 comSequence{0};  ///< Highest observed communication sequence number.
-	Solace::uint32 capacity{0};     ///< Peer's advertised maxPeers capacity, if known.
-	Solace::uint32 peerCount{0};    ///< Peer's estimated current member count.
+	Solace::uint32 generation{0};         ///< Latest observed incarnation of this peer.
+	Address        address{};             ///< Network endpoint to reach this peer.
+	Liveness       liveness{};            ///< Current SWIM liveness state.
+	SuspicionState suspicion{};           ///< Active Lifeguard Dogpile suspicion state (when Suspected).
+	Solace::uint64 comSequence{0};        ///< Highest observed communication sequence number.
+	Solace::uint32 capacity{0};           ///< Peer's advertised maxPeers capacity, if known.
+	Solace::uint32 peerCount{0};          ///< Peer's advertised active peer count (load hint for redirects).
+	Solace::uint16 flapScore{0};          ///< Ringpop-style flap dampening penalty score.
+	TimestampMs    lastHeardMs{0};        ///< Monotonic timestamp when we last heard directly/indirectly from peer.
+	TimestampMs    lastStateChangeMs{0};  ///< Monotonic timestamp of the previous state transition.
 };
 
 
@@ -110,20 +148,42 @@ struct SeedEntry {
 };
 
 
-/// Configuration parameters governing partial-view capacity, discovery and liveness decay.
+/**
+ * Configuration parameters governing partial-view sizing, SWIM probing and Lifeguard tuning.
+ * All settings are supplied by the calling driver; library code never reads config files.
+ */
 struct MembershipSettings {
-	Solace::uint32  peerInfoDecayTimeMs{1300};
-	Solace::float32 peerInfoDecayRate{0.3f};
-	Solace::uint16  seedTtl{5};
-	Solace::uint16  ttl{7};
+	GroupID        clusterId{};              ///< Cluster / group identifier carried in every wire header.
+	Solace::uint32 maxPeers{16};             ///< Hard capacity of the active partial-view table.
+	Solace::uint32 targetPeers{12};          ///< Proactive outbound join target (<= maxPeers); leaves join headroom.
+	Solace::uint32 maxSeeds{32};             ///< Hard capacity of the passive seed / candidate table.
+	Solace::uint32 maxTombstones{32};        ///< Hard capacity of the anti-zombie tombstone cache.
+	Solace::uint32 maxGossipEntries{32};     ///< Hard capacity of the piggybacked dissemination buffer.
 
-	bool isPromiscuous{false};    ///< Accept newly discovered peers from broadcasts and redirects.
-	bool allowedToJoin{true};     ///< Accept incoming join requests when below maxPeers.
-	bool allowedRedirect{false};  ///< Redirect join requests to a healthy peer when full or closed.
+	Solace::uint32 probeIntervalMs{1000};    ///< Base SWIM probe period T_probe (ms).
+	Solace::uint32 ackTimeoutMs{500};        ///< Base direct/indirect probe ACK timeout T_ack (ms).
+	Solace::uint32 suspicionMult{4};         ///< Lifeguard alpha multiplier for T_min.
+	Solace::uint32 suspicionMaxMult{6};      ///< Lifeguard beta multiplier for T_max = beta * T_min.
+	Solace::uint32 suspicionConfirmations{3};  ///< Lifeguard Dogpile confirmation cap K.
+	Solace::uint32 indirectProbeCount{3};    ///< Number of relay peers k for PingReq.
+	Solace::uint32 retransmitMult{3};        ///< Gossip retransmit multiplier lambda.
+	Solace::uint32 tombstoneTtlMs{30000};    ///< Duration (ms) dead/left tombstones reject stale rumors.
+	Solace::uint32 seedRetryMs{2000};        ///< Delay (ms) between outbound JoinReq retries to a seed.
+	Solace::uint32 samplingRate{3};          ///< Max PeerSample entries piggybacked per message.
+	Solace::uint32 flapDecayMs{10000};       ///< Quiet interval (ms) per flapScore decay unit.
 
-	Solace::uint32 maxPeers{128};    ///< Fixed maximum number of connected peers in the partial view.
-	Solace::uint32 maxSeeds{128};    ///< Fixed maximum number of tracked seed endpoints.
-	Solace::uint32 samplingRate{3};  ///< Maximum sample size exchanged per gossip round.
+	Solace::uint16 seedTtl{8};               ///< Max join attempts before pruning an unresponsive seed.
+	Solace::uint16 ttl{7};                   ///< Base peer liveness TTL ticks.
+	Solace::uint8  maxLocalHealthMultiplier{8};  ///< Lifeguard S_max cap.
+
+	bool isPromiscuous{true};                ///< Accept discovered seeds from redirects, broadcasts and samples.
+	bool allowedToJoin{true};                ///< Accept incoming JoinReq when below maxPeers.
+	bool allowedRedirect{true};              ///< Redirect incoming JoinReq when full or closed.
+
+	/// Effective proactive join target, always clamped to maxPeers.
+	[[nodiscard]] constexpr Solace::uint32 effectiveTargetPeers() const noexcept {
+		return (targetPeers <= maxPeers) ? targetPeers : maxPeers;
+	}
 };
 
 
@@ -142,7 +202,9 @@ class TribeModel {
 public:
 	static constexpr bool isAlive(Peer const& p) noexcept { return p.liveness.state == Peer::State::Alive; }
 	static constexpr bool isSuspected(Peer const& p) noexcept { return p.liveness.state == Peer::State::Suspected; }
-	static constexpr bool isDead(Peer const& p) noexcept { return p.liveness.state == Peer::State::Dead; }
+	static constexpr bool isDead(Peer const& p) noexcept {
+		return p.liveness.state == Peer::State::Dead || p.liveness.state == Peer::State::Left;
+	}
 	static constexpr bool isExpired(Peer const& p) noexcept { return isDead(p) && (p.liveness.ttl == 0); }
 
 	static constexpr bool isHealthy(Peer const& p) noexcept {
@@ -184,8 +246,19 @@ public:
 		return *this;
 	}
 
-	[[nodiscard]] constexpr NodeInfo self() const noexcept { return _self; }
+	[[nodiscard]] constexpr NodeInfo                  self() const noexcept { return _self; }
 	[[nodiscard]] constexpr MembershipSettings const& params() const noexcept { return _params; }
+
+	/// Bump local incarnation counter (used to refute false suspicions).
+	Solace::uint32 bumpSelfGeneration(Solace::uint32 minTargetGen) noexcept {
+		if (minTargetGen >= _self.gen) {
+			_self.gen = minTargetGen + 1U;
+		} else {
+			_self.gen += 1U;
+		}
+
+		return _self.gen;
+	}
 
 	[[nodiscard]] Solace::ArrayView<MemberEntry const> members() const noexcept { return _members.view(); }
 	[[nodiscard]] Solace::ArrayView<MemberEntry>       members() noexcept { return _members.view(); }
@@ -209,20 +282,29 @@ public:
 
 	[[nodiscard]] Solace::Optional<SeedPeer>  findSeed(Address const& address) const noexcept;
 	[[nodiscard]] Solace::Optional<SeedPeer&> findSeed(Address const& address) noexcept;
-	[[nodiscard]] Solace::Optional<Address>         findSeedByToken(Solace::MemoryView token) const noexcept;
+	[[nodiscard]] Solace::Optional<Address>   findSeedByToken(Solace::MemoryView token) const noexcept;
 
-	/// Choose a healthy peer address to redirect an incoming join request to, preferring lower peerCount.
+	/// Choose a healthy peer address to redirect an incoming join request to,
+	/// preferring lower peerCount and lower flapScore.
 	[[nodiscard]] Solace::Optional<Address> findRedirectAddress() const noexcept;
 
-	[[nodiscard]] Solace::Result<void, Solace::Error> addSeed(Address const& address, SeedToken token) noexcept;
+	[[nodiscard]] Solace::Result<void, Solace::Error>
+	addSeed(Address const& address,
+			SeedToken token,
+			Solace::Optional<NodeID> knownId = Solace::none,
+			Solace::uint16 age = 0,
+			TimestampMs retryAfterMs = 0) noexcept;
+
 	void forgetSeed(Address const& address) noexcept;
 	void markSeedRejected(Address const& address) noexcept;
 
-	[[nodiscard]] Solace::Result<void, Solace::Error> addPeer(Address const& address, NodeInfo nodeInfo) noexcept;
+	[[nodiscard]] Solace::Result<void, Solace::Error>
+	addPeer(Address const& address, NodeInfo nodeInfo, TimestampMs nowMs = 0) noexcept;
+
 	void forgetPeer(NodeID peerId) noexcept;
 	void updatePeerAddress(NodeInfo nodeInfo, Address const& newAddress) noexcept;
-	void updatePeerGeneration(NodeID peerId, Solace::uint32 gen, Solace::uint16 ttl) noexcept;
-	void pronouncePeerDead(NodeInfo nodeInfo) noexcept;
+	void updatePeerGeneration(NodeID peerId, Solace::uint32 gen, Solace::uint16 ttl, TimestampMs nowMs = 0) noexcept;
+	void pronouncePeerDead(NodeInfo nodeInfo, TimestampMs nowMs = 0) noexcept;
 	void decayPeerInfo(Solace::uint16 ttlDelta, Solace::uint32 decayTimeMs, Solace::float32 decayRate) noexcept;
 
 private:
@@ -241,10 +323,6 @@ swap(TribeModel& lhs, TribeModel& rhs) noexcept {
 
 /**
  * Allocate and construct a fixed-capacity TribeModel using @p memManager.
- * @param memManager Memory manager used to allocate member and seed tables once upfront.
- * @param self Local node identity and generation.
- * @param settings Partial-view limits and liveness parameters.
- * @return Constructed TribeModel or an allocation error.
  */
 [[nodiscard]]
 Solace::Result<TribeModel, Solace::Error>
@@ -262,59 +340,49 @@ makeTribeModel(NodeInfo self, MembershipSettings const& settings = {}) noexcept;
 // Peer management actions
 //---------------------------------------------------------------------------
 
-/// Add a single seed endpoint with an explicit handshake token.
 struct AddSeed {
 	Address   address{};
 	SeedToken token{};
 };
 
-/// Remove a seed endpoint.
 struct ForgetSeed {
 	Address address{};
 };
 
-/// Mark a seed endpoint as rejected so it can be evicted if the seed table fills.
 struct MarkSeedRejected {
 	Address address{};
 };
 
-/// Add or refresh a peer in the partial view.
 struct AddPeer {
 	Address  address{};
 	NodeInfo nodeInfo{};
 };
 
-/// Drop a peer from the partial view.
 struct ForgetPeer {
 	NodeID peerId{};
 };
 
-/// Update the network address for a known peer if generation is >= current.
 struct UpdatePeerAddress {
 	NodeInfo nodeInfo{};
 	Address  newAddress{};
 };
 
-/// Update generation and liveness TTL for a known peer if generation is >= current.
 struct UpdatePeerGeneration {
 	NodeID         peerId{};
 	Solace::uint32 gen{0};
 	Solace::uint16 ttl{0};
 };
 
-/// Transition a known peer to Dead if generation is >= current.
 struct PronouncePeerDead {
 	NodeInfo nodeInfo{};
 };
 
-/// Decay peer liveness estimates and expire stale dead peers and seeds.
 struct DecayPeerInfo {
 	Solace::uint16  ttlDelta{0};
 	Solace::uint32  decayTimeMs{0};
 	Solace::float32 decayRate{0.0f};
 };
 
-/// Action applied to a TribeModel.
 using Action = std::variant<AddSeed,
 							ForgetSeed,
 							MarkSeedRejected,

@@ -1,0 +1,383 @@
+/*
+*  Copyright 2026 Ivan Ryabov
+*
+*  Licensed under the Apache License, Version 2.0 (the "License");
+*  you may not use this file except in compliance with the License.
+*  You may obtain a copy of the License at
+*
+*      http://www.apache.org/licenses/LICENSE-2.0
+*
+*  Unless required by applicable law or agreed to in writing, software
+*  distributed under the License is distributed on an "AS IS" BASIS,
+*  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+*  See the License for the specific language governing permissions and
+*  limitations under the License.
+*/
+/*******************************************************************************
+ * libtribe Unit Test Suite
+ *	@file		test/test_simulator.cpp
+ *	@brief		Deterministic discrete-event simulator for multi-node partial-view SWIM
+ ******************************************************************************/
+#include "tribe/protocol/messageParser.hpp"
+#include "tribe/protocol/messageWriter.hpp"
+#include "tribe/tribe.hpp"
+
+#include <solace/byteBuffer.hpp>
+
+#include <gtest/gtest.h>
+
+#include <deque>
+#include <queue>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+
+using namespace tribe;
+using namespace Solace;
+
+
+namespace /* anonymous */ {
+
+struct InFlightPacket {
+	TimestampMs                        deliverAtMs{0};
+	uint64                             order{0};
+	Address                            src{};
+	Address                            dst{};
+	ByteBuffer<Gossip::MaxMessageSize> payload{};
+
+	bool operator> (InFlightPacket const& rhs) const noexcept {
+		if (deliverAtMs != rhs.deliverAtMs) {
+			return deliverAtMs > rhs.deliverAtMs;
+		}
+
+		return order > rhs.order;
+	}
+};
+
+struct SimNode {
+	uint32      id{0};
+	Address     addr{};
+	TribeEngine engine{};
+	bool        crashed{false};
+	TimestampMs pausedUntilMs{0};
+	uint32      selfRefutations{0};
+	uint32      deadEvents{0};
+};
+
+
+class ClusterSimulator {
+public:
+	explicit ClusterSimulator(GroupID cluster = GroupID{.value = 1})
+		: _cluster{cluster}
+	{}
+
+	SimNode& addNode(uint32 id, MembershipSettings settings, uint64 seed) {
+		settings.clusterId = _cluster;
+		auto const addr    = makeIPv4Address(10, 0, static_cast<uint8>(id / 250U), static_cast<uint8>(1U + (id % 250U)),
+											 static_cast<uint16>(5670U + id));
+		auto engine = makeTribeEngine(NodeInfo{.id = {id}, .gen = 1}, addr, settings, seed).unwrap();
+		_nodes.push_back(SimNode{.id = id, .addr = addr, .engine = mv(engine)});
+		_addrToIdx[addr] = _nodes.size() - 1;
+
+		return _nodes.back();
+	}
+
+	SimNode& node(std::size_t idx) { return _nodes[idx]; }
+
+	void blockLink(uint32 fromId, uint32 toId) {
+		_blockedLinks.insert(linkKey(fromId, toId));
+	}
+
+	void unblockLink(uint32 fromId, uint32 toId) {
+		_blockedLinks.erase(linkKey(fromId, toId));
+	}
+
+	void runUntil(TimestampMs endTimeMs, TimestampMs latencyMs = 10) {
+		while (_nowMs <= endTimeMs) {
+			Optional<TimestampMs> nextEvent{none};
+
+			if (!_wire.empty()) {
+				nextEvent = _wire.top().deliverAtMs;
+			}
+
+			for (auto const& n : _nodes) {
+				if (n.crashed) {
+					continue;
+				}
+				auto const dl = n.engine.nextDeadlineMs();
+				if (dl) {
+					auto const wake = (*dl < n.pausedUntilMs) ? n.pausedUntilMs : *dl;
+					if (nextEvent.isNone() || wake < *nextEvent) {
+						nextEvent = wake;
+					}
+				}
+			}
+
+			if (!nextEvent || *nextEvent > endTimeMs) {
+				_nowMs = endTimeMs;
+				break;
+			}
+
+			_nowMs = *nextEvent;
+
+			// Deliver all packets due at _nowMs.
+			while (!_wire.empty() && _wire.top().deliverAtMs <= _nowMs) {
+				auto pkt = _wire.top();
+				_wire.pop();
+
+				auto const it = _addrToIdx.find(pkt.dst);
+				if (it == _addrToIdx.end()) {
+					continue;
+				}
+				auto& target = _nodes[it->second];
+				if (target.crashed || _nowMs < target.pausedUntilMs) {
+					continue;
+				}
+
+				ByteReader reader{pkt.payload};
+				auto const maybeMsg = _parser.parse(reader, _cluster);
+				ASSERT_TRUE(maybeMsg.isOk());
+
+				auto const out = target.engine.onMessage(_nowMs, pkt.src, *maybeMsg, SenderTrust::ClusterMember).unwrap();
+				processOutput(target, out, latencyMs);
+			}
+
+			// Advance timers for all active, unpaused nodes whose deadline is due.
+			for (auto& n : _nodes) {
+				if (n.crashed || _nowMs < n.pausedUntilMs) {
+					continue;
+				}
+				auto const dl = n.engine.nextDeadlineMs();
+				if (dl && *dl <= _nowMs) {
+					auto const out = n.engine.onTick(_nowMs).unwrap();
+					processOutput(n, out, latencyMs);
+				}
+			}
+		}
+	}
+
+	/// Compute number of live nodes reachable via undirected active-view edges starting from startIdx.
+	std::size_t reachableLiveCount(std::size_t startIdx) const {
+		std::unordered_map<uint32, std::vector<uint32>> adj;
+		for (auto const& n : _nodes) {
+			if (n.crashed) {
+				continue;
+			}
+			for (auto const& m : n.engine.model().members()) {
+				if (!TribeModel::isDead(m.peer)) {
+					adj[n.id].push_back(m.id.value);
+					adj[m.id.value].push_back(n.id);
+				}
+			}
+		}
+
+		std::unordered_set<uint32> visited;
+		std::queue<uint32>         q;
+		q.push(_nodes[startIdx].id);
+		visited.insert(_nodes[startIdx].id);
+
+		while (!q.empty()) {
+			auto const cur = q.front();
+			q.pop();
+			for (auto const next : adj[cur]) {
+				if (visited.insert(next).second) {
+					q.push(next);
+				}
+			}
+		}
+
+		return visited.size();
+	}
+
+private:
+	static uint64 linkKey(uint32 a, uint32 b) noexcept {
+		return (static_cast<uint64>(a) << 32U) | b;
+	}
+
+	void processOutput(SimNode& sender, StepOutput const& out, TimestampMs latencyMs) {
+		for (auto const& ev : out.events) {
+			if (std::holds_alternative<SelfRefuted>(ev)) {
+				sender.selfRefutations += 1U;
+			} else if (std::holds_alternative<PeerDead>(ev)) {
+				sender.deadEvents += 1U;
+			}
+		}
+
+		for (auto const& dir : out.directives) {
+			auto const& send = std::get<SendDatagram>(dir);
+			auto const  it   = _addrToIdx.find(send.destination);
+			if (it == _addrToIdx.end()) {
+				continue;
+			}
+
+			auto const dstId = _nodes[it->second].id;
+			if (_blockedLinks.contains(linkKey(sender.id, dstId))) {
+				continue;
+			}
+
+			ByteBuffer<Gossip::MaxMessageSize> buf{};
+			ByteWriter                         writer{buf};
+			MessageWriter                      msgWriter{writer, _cluster};
+			ASSERT_TRUE(msgWriter.write(send.message).isOk());
+
+			_wire.push(InFlightPacket{
+					.deliverAtMs = _nowMs + latencyMs,
+					.order       = ++_packetSeq,
+					.src         = sender.addr,
+					.dst         = send.destination,
+					.payload     = buf,
+			});
+		}
+	}
+
+private:
+	GroupID                                                                                 _cluster{};
+	MessageParser                                                                           _parser{};
+	std::deque<SimNode>                                                                     _nodes;
+	std::unordered_map<Address, std::size_t>                                                _addrToIdx;
+	std::unordered_set<uint64>                                                              _blockedLinks;
+	std::priority_queue<InFlightPacket, std::vector<InFlightPacket>, std::greater<>>        _wire;
+	TimestampMs                                                                             _nowMs{0};
+	uint64                                                                                  _packetSeq{0};
+};
+
+}  // anonymous namespace
+
+
+TEST(TestSimulator, asymmetricPartitionSavedByIndirectPingReq) {
+	ClusterSimulator sim{};
+	auto const       cfg = MembershipSettings{
+			.maxPeers           = 4,
+			.targetPeers        = 3,
+			.probeIntervalMs    = 500,
+			.ackTimeoutMs       = 150,
+			.indirectProbeCount = 2,
+	};
+
+	auto& n1 = sim.addNode(1, cfg, 101);
+	auto& n2 = sim.addNode(2, cfg, 202);
+	auto& n3 = sim.addNode(3, cfg, 303);
+
+	ASSERT_TRUE(n2.engine.addSeed(n1.addr, 0).isOk());
+	ASSERT_TRUE(n3.engine.addSeed(n1.addr, 0).isOk());
+	ASSERT_TRUE(n3.engine.addSeed(n2.addr, 0).isOk());
+
+	// Converge initial 3-node mesh.
+	sim.runUntil(1000);
+	ASSERT_EQ(2U, n1.engine.model().members().size());
+	ASSERT_EQ(2U, n2.engine.model().members().size());
+	ASSERT_EQ(2U, n3.engine.model().members().size());
+
+	// Block direct link between node 1 and node 3 while node 2 can still reach both.
+	sim.blockLink(1, 3);
+	sim.blockLink(3, 1);
+
+	// Run multiple probe cycles: indirect PingReq through node 2 keeps node 3 Alive on node 1!
+	sim.runUntil(8000);
+
+	EXPECT_EQ(0U, n1.deadEvents);
+	EXPECT_EQ(0U, n3.deadEvents);
+	ASSERT_TRUE(n1.engine.model().findMember(NodeID{.value = 3}).isSome());
+	EXPECT_EQ(Peer::State::Alive, (*n1.engine.model().findMember(NodeID{.value = 3})).liveness.state);
+}
+
+
+TEST(TestSimulator, lifeguardLhmAndBuddyRefutationSurviveTemporaryPause) {
+	ClusterSimulator sim{};
+	auto const       cfg = MembershipSettings{
+			.maxPeers               = 4,
+			.targetPeers            = 3,
+			.probeIntervalMs        = 300,
+			.ackTimeoutMs           = 100,
+			.suspicionMult          = 4,
+			.suspicionMaxMult       = 4,
+			.suspicionConfirmations = 3,
+			.indirectProbeCount     = 2,
+	};
+
+	auto& n1 = sim.addNode(1, cfg, 11);
+	auto& n2 = sim.addNode(2, cfg, 22);
+	auto& n3 = sim.addNode(3, cfg, 33);
+
+	ASSERT_TRUE(n2.engine.addSeed(n1.addr, 0).isOk());
+	ASSERT_TRUE(n3.engine.addSeed(n1.addr, 0).isOk());
+	ASSERT_TRUE(n3.engine.addSeed(n2.addr, 0).isOk());
+
+	sim.runUntil(1000);
+
+	// Pause node 3 for 1.8s (long enough to trigger suspicion, shorter than Dogpile T_max = 4.8s).
+	n3.pausedUntilMs = 2800;
+	sim.runUntil(6000);
+
+	// Node 3 refuted the suspicion by bumping incarnation and remains Alive in the cluster!
+	EXPECT_GT(n3.selfRefutations, 0U);
+	EXPECT_GT(n3.engine.self().gen, 1U);
+	EXPECT_EQ(0U, n1.deadEvents);
+	EXPECT_EQ(0U, n2.deadEvents);
+	ASSERT_TRUE(n1.engine.model().findMember(NodeID{.value = 3}).isSome());
+	EXPECT_EQ(Peer::State::Alive, (*n1.engine.model().findMember(NodeID{.value = 3})).liveness.state);
+}
+
+
+TEST(TestSimulator, thirtyNodePartialViewFormsConnectedOverlayAndSelfHealsAfterCrash) {
+	ClusterSimulator sim{};
+	auto const       cfg = MembershipSettings{
+			.maxPeers               = 8,
+			.targetPeers            = 6,
+			.maxSeeds               = 24,
+			.maxTombstones          = 24,
+			.maxGossipEntries       = 24,
+			.probeIntervalMs        = 400,
+			.ackTimeoutMs           = 120,
+			.suspicionMult          = 2,
+			.suspicionMaxMult       = 3,
+			.suspicionConfirmations = 3,
+			.indirectProbeCount     = 2,
+			.seedRetryMs            = 400,
+			.samplingRate           = 4,
+			.seedTtl                = 20,
+			.isPromiscuous          = true,
+			.allowedToJoin          = true,
+			.allowedRedirect        = true,
+	};
+
+	constexpr std::size_t NodeCount = 30;
+	auto const&           seed0     = sim.addNode(1, cfg, 1001);
+	auto const            seedAddr  = seed0.addr;
+
+	// All 29 other nodes know ONLY the single bootstrap seed (node 1).
+	for (uint32 id = 2; id <= NodeCount; ++id) {
+		auto& n = sim.addNode(id, cfg, 1000ULL + id * 17ULL);
+		ASSERT_TRUE(n.engine.addSeed(seedAddr, 0).isOk());
+	}
+
+	sim.runUntil(12000);
+
+	// Every node respects maxPeers, has at least 1 active peer, and the overlay is fully connected!
+	for (std::size_t i = 0; i < NodeCount; ++i) {
+		auto const count = sim.node(i).engine.model().members().size();
+		EXPECT_LE(count, cfg.maxPeers) << "Node " << sim.node(i).id << " exceeded maxPeers";
+		EXPECT_GE(count, 1U) << "Node " << sim.node(i).id << " failed to join partial-view overlay";
+	}
+	EXPECT_EQ(NodeCount, sim.reachableLiveCount(0));
+
+	// Crash 6 nodes (20% of the cluster) simultaneously.
+	for (std::size_t i = 24; i < NodeCount; ++i) {
+		sim.node(i).crashed = true;
+	}
+
+	sim.runUntil(30000);
+
+	// All 24 surviving nodes detect & prune dead peers and remain a single connected overlay.
+	for (std::size_t i = 0; i < 24; ++i) {
+		auto const& m = sim.node(i).engine.model();
+		EXPECT_LE(m.members().size(), cfg.maxPeers);
+		for (uint32 crashedId = 25; crashedId <= NodeCount; ++crashedId) {
+			EXPECT_TRUE(m.findMember(NodeID{.value = crashedId}).isNone())
+					<< "Survivor " << sim.node(i).id << " still holds crashed peer " << crashedId;
+		}
+	}
+	EXPECT_EQ(24U, sim.reachableLiveCount(0));
+}

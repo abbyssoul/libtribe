@@ -32,7 +32,6 @@ namespace /* anonymous */ {
 
 constexpr float32
 expDecay(float32 value, float32 k, float32 dt) noexcept {
-	// Exponential decay of aliveness certainty: dP / dt = -kP => p1 = p0 * (1 - k * dt), clamped at 0.
 	auto const factor = 1.0f - (k * dt);
 	if (factor <= 0.0f) {
 		return 0.0f;
@@ -46,7 +45,6 @@ decayLiveness(Peer::Liveness value, uint16 dt, float32 decayRate, uint32 decayTi
 	auto const elapsedSec = static_cast<float32>(dt) * (static_cast<float32>(decayTimeMs) / 1000.0f);
 	value.probability     = expDecay(value.probability, decayRate, elapsedSec);
 
-	// Saturating decrement of TTL.
 	value.ttl = (value.ttl > dt) ? static_cast<uint16>(value.ttl - dt) : static_cast<uint16>(0);
 
 	switch (value.state) {
@@ -61,6 +59,7 @@ decayLiveness(Peer::Liveness value, uint16 dt, float32 decayRate, uint32 decayTi
 		}
 		break;
 	case Peer::State::Dead:
+	case Peer::State::Left:
 		break;
 	}
 
@@ -86,7 +85,7 @@ makeSeedToken(UUID const& uuid) noexcept {
 	SeedToken token{};
 	auto const src = uuid.view();
 	auto const len = (src.size() < SeedToken::Size) ? src.size() : SeedToken::Size;
-	for (size_t i = 0; i < len; ++i) {
+	for (std::size_t i = 0; i < len; ++i) {
 		token.bytes[i] = src[i];
 	}
 
@@ -158,15 +157,20 @@ Optional<Address>
 TribeModel::findRedirectAddress() const noexcept {
 	Optional<Address> bestAddress{none};
 	uint32            bestPeerCount = 0;
+	uint16            bestFlapScore = 0;
 
 	for (auto const& entry : _members) {
 		if (!isHealthy(entry.peer)) {
 			continue;
 		}
 
-		if (bestAddress.isNone() || entry.peer.peerCount < bestPeerCount) {
+		bool const better = bestAddress.isNone()
+				|| (entry.peer.flapScore < bestFlapScore)
+				|| (entry.peer.flapScore == bestFlapScore && entry.peer.peerCount < bestPeerCount);
+		if (better) {
 			bestAddress   = entry.peer.address;
 			bestPeerCount = entry.peer.peerCount;
+			bestFlapScore = entry.peer.flapScore;
 		}
 	}
 
@@ -175,21 +179,38 @@ TribeModel::findRedirectAddress() const noexcept {
 
 
 Result<void, Error>
-TribeModel::addSeed(Address const& address, SeedToken token) noexcept {
+TribeModel::addSeed(Address const& address,
+					SeedToken token,
+					Optional<NodeID> knownId,
+					uint16 age,
+					TimestampMs retryAfterMs) noexcept {
 	if (address.empty()) {
 		return makeError(TribeError::InvalidAddress, "TribeModel::addSeed");
 	}
 
-	// Do not duplicate an already tracked seed.
-	if (findSeed(address).isSome()) {
+	// Do not duplicate an already tracked seed; refresh its age if fresher.
+	if (auto existing = findSeed(address); existing) {
+		if (age < (*existing).age) {
+			(*existing).age = age;
+		}
+		if (knownId && (*existing).knownId.isNone()) {
+			(*existing).knownId = knownId;
+		}
+
 		return Ok();
 	}
 
+	SeedPeer const newSeed{
+			.ttl          = _params.seedTtl,
+			.token        = token,
+			.knownId      = knownId,
+			.age          = age,
+			.retryAfterMs = retryAfterMs,
+			.rejected     = false,
+	};
+
 	if (!_seeds.full()) {
-		auto res = _seeds.emplace_back(SeedEntry{
-				.address = address,
-				.seed    = SeedPeer{.ttl = _params.seedTtl, .token = token, .rejected = false},
-		});
+		auto res = _seeds.emplace_back(SeedEntry{.address = address, .seed = newSeed});
 		if (!res) {
 			return makeError(TribeError::CapacityExceeded, "TribeModel::addSeed");
 		}
@@ -197,14 +218,28 @@ TribeModel::addSeed(Address const& address, SeedToken token) noexcept {
 		return Ok();
 	}
 
-	// Table is full: evict a previously rejected seed if one exists.
+	// Full table eviction policy: prefer evicting a rejected seed first.
 	for (auto& entry : _seeds) {
 		if (entry.seed.rejected) {
 			entry.address = address;
-			entry.seed    = SeedPeer{.ttl = _params.seedTtl, .token = token, .rejected = false};
+			entry.seed    = newSeed;
 
 			return Ok();
 		}
+	}
+
+	// Cyclon freshness fallback: evict the oldest seed if the incoming sample is strictly fresher.
+	SeedEntry* oldest = nullptr;
+	for (auto& entry : _seeds) {
+		if (entry.seed.age > age && (!oldest || entry.seed.age > oldest->seed.age)) {
+			oldest = &entry;
+		}
+	}
+	if (oldest) {
+		oldest->address = address;
+		oldest->seed    = newSeed;
+
+		return Ok();
 	}
 
 	return makeError(TribeError::CapacityExceeded, "TribeModel::addSeed");
@@ -234,9 +269,8 @@ TribeModel::markSeedRejected(Address const& address) noexcept {
 
 
 Result<void, Error>
-TribeModel::addPeer(Address const& address, NodeInfo nodeInfo) noexcept {
+TribeModel::addPeer(Address const& address, NodeInfo nodeInfo, TimestampMs nowMs) noexcept {
 	if (_self.id == nodeInfo.id) {
-		// Never add self to the routing table.
 		return Ok();
 	}
 
@@ -249,6 +283,9 @@ TribeModel::addPeer(Address const& address, NodeInfo nodeInfo) noexcept {
 			peer.liveness.ttl         = _params.ttl;
 			peer.liveness.probability = Peer::CertainlyAlive;
 			peer.liveness.state       = Peer::State::Alive;
+			peer.suspicion.reset();
+			peer.lastHeardMs          = nowMs;
+			peer.lastStateChangeMs    = nowMs;
 		}
 
 		return Ok();
@@ -261,13 +298,15 @@ TribeModel::addPeer(Address const& address, NodeInfo nodeInfo) noexcept {
 	auto res = _members.emplace_back(MemberEntry{
 			.id   = nodeInfo.id,
 			.peer = Peer{
-					.generation = nodeInfo.gen,
-					.address    = address,
-					.liveness   = Peer::Liveness{
+					.generation        = nodeInfo.gen,
+					.address           = address,
+					.liveness          = Peer::Liveness{
 							.ttl         = _params.ttl,
 							.probability = Peer::CertainlyAlive,
 							.state       = Peer::State::Alive,
 					},
+					.lastHeardMs       = nowMs,
+					.lastStateChangeMs = nowMs,
 			},
 	});
 	if (!res) {
@@ -307,7 +346,7 @@ TribeModel::updatePeerAddress(NodeInfo nodeInfo, Address const& newAddress) noex
 
 
 void
-TribeModel::updatePeerGeneration(NodeID peerId, uint32 gen, uint16 ttl) noexcept {
+TribeModel::updatePeerGeneration(NodeID peerId, uint32 gen, uint16 ttl, TimestampMs nowMs) noexcept {
 	auto maybePeer = findMember(peerId);
 	if (!maybePeer) {
 		return;
@@ -319,12 +358,14 @@ TribeModel::updatePeerGeneration(NodeID peerId, uint32 gen, uint16 ttl) noexcept
 		peer.liveness.ttl         = ttl;
 		peer.liveness.probability = Peer::CertainlyAlive;
 		peer.liveness.state       = Peer::State::Alive;
+		peer.suspicion.reset();
+		peer.lastHeardMs          = nowMs;
 	}
 }
 
 
 void
-TribeModel::pronouncePeerDead(NodeInfo nodeInfo) noexcept {
+TribeModel::pronouncePeerDead(NodeInfo nodeInfo, TimestampMs nowMs) noexcept {
 	auto maybePeer = findMember(nodeInfo.id);
 	if (!maybePeer) {
 		return;
@@ -332,7 +373,9 @@ TribeModel::pronouncePeerDead(NodeInfo nodeInfo) noexcept {
 
 	auto& peer = *maybePeer;
 	if (peer.generation <= nodeInfo.gen) {
-		peer.liveness.state = Peer::State::Dead;
+		peer.liveness.state    = Peer::State::Dead;
+		peer.suspicion.reset();
+		peer.lastStateChangeMs = nowMs;
 	}
 }
 
@@ -348,7 +391,6 @@ TribeModel::decayPeerInfo(uint16 ttlDelta, uint32 decayTimeMs, float32 decayRate
 													 : static_cast<uint16>(0);
 	}
 
-	// Remove expired members in place using swap-and-pop.
 	Vector<MemberEntry>::size_type memberIdx = 0;
 	while (memberIdx < _members.size()) {
 		if (isExpired(_members[memberIdx].peer)) {
@@ -358,7 +400,6 @@ TribeModel::decayPeerInfo(uint16 ttlDelta, uint32 decayTimeMs, float32 decayRate
 		}
 	}
 
-	// Remove expired seeds in place using swap-and-pop.
 	Vector<SeedEntry>::size_type seedIdx = 0;
 	while (seedIdx < _seeds.size()) {
 		if (_seeds[seedIdx].seed.ttl == 0) {

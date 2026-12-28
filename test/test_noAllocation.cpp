@@ -16,13 +16,15 @@
 /*******************************************************************************
  * libtribe Unit Test Suite
  *	@file		test/test_noAllocation.cpp
- *	@brief		Verify zero heap allocation across parsing, encoding and protocol handling
+ *	@brief		Verify zero heap allocation across parsing, encoding and TribeEngine
  ******************************************************************************/
 #include "tribe/broadcastModel.hpp"
 #include "tribe/networkAddress.hpp"
 #include "tribe/protocol/messageParser.hpp"
 #include "tribe/protocol/messageWriter.hpp"
 #include "tribe/tribe.hpp"
+
+#include <solace/byteBuffer.hpp>
 
 #include <gtest/gtest.h>
 
@@ -66,11 +68,10 @@ void operator delete(void* p, std::nothrow_t const&) noexcept { std::free(p); }
 void operator delete[](void* p, std::nothrow_t const&) noexcept { std::free(p); }
 
 
-TEST(TestNoAllocation, addressParsingAndCodecDoNotAllocate) {
-	byte          buf[256]{};
-	ByteWriter    writer{wrapMemory(buf)};
-	MessageWriter msgWriter{writer};
-	MessageParser parser{};
+TEST(TestNoAllocation, addressParsingAndVersionedCodecDoNotAllocate) {
+	ByteBuffer<Gossip::MaxMessageSize> buf{};
+	MessageParser                      parser{};
+	GroupID const                      cluster{.value = 7};
 
 	auto const before = allocationCount;
 	{
@@ -80,59 +81,104 @@ TEST(TestNoAllocation, addressParsingAndCodecDoNotAllocate) {
 		ASSERT_TRUE(v6.isOk());
 		ASSERT_TRUE(tryParseAddress("bad-address").isError());
 
-		ASSERT_TRUE(msgWriter.write(ConnectResponseRedirect{*v6, tribe::makeError(TribeError::Overloaded, "full")}).isOk());
-		ByteReader reader{writer.viewWritten()};
-		auto const parsed = parser.parse(reader);
-		ASSERT_TRUE(parsed.isOk());
+		GossipList gossip{};
+		ASSERT_TRUE(gossip.push_back(GossipItem{
+				.kind    = GossipKind::Alive,
+				.node    = NodeInfo{.id = {2}, .gen = 3},
+				.from    = NodeID{.value = 1},
+				.address = *v4,
+		}).isOk());
+		SampleList samples{};
+		ASSERT_TRUE(samples.push_back(PeerSample{
+				.node    = NodeInfo{.id = {3}, .gen = 1},
+				.address = *v6,
+				.age     = 1,
+		}).isOk());
 
-		writer.clear();
-		ASSERT_TRUE(msgWriter.write(PingMessage{{1}, {2}, 2}).isOk());
-		ByteReader pingReader{writer.viewWritten()};
-		ASSERT_TRUE(parser.parse(pingReader).isOk());
+		{
+			ByteWriter    writer{buf};
+			MessageWriter msgWriter{writer, cluster};
+			ASSERT_TRUE(msgWriter.write(PingMessage{
+					.seqNo    = 11,
+					.origin   = NodeInfo{.id = {1}, .gen = 1},
+					.targetId = NodeID{.value = 2},
+					.gossip   = gossip,
+					.sample   = samples,
+			}).isOk());
+			ByteReader reader{buf};
+			ASSERT_TRUE(parser.parse(reader, cluster).isOk());
+		}
 
-		writer.clear();
-		ASSERT_TRUE(msgWriter.write(LeaveMessage{{{1}, 2}, {}}).isOk());
-		ByteReader leaveReader{writer.viewWritten()};
-		ASSERT_TRUE(parser.parse(leaveReader).isOk());
+		{
+			ByteWriter    writer{buf};
+			MessageWriter msgWriter{writer, cluster};
+			ASSERT_TRUE(msgWriter.write(PingRequestMessage{
+					.seqNo         = 12,
+					.origin        = NodeInfo{.id = {1}, .gen = 1},
+					.targetId      = NodeID{.value = 3},
+					.targetAddress = *v6,
+					.gossip        = gossip,
+			}).isOk());
+			ByteReader reader{buf};
+			ASSERT_TRUE(parser.parse(reader, cluster).isOk());
+		}
+
+		{
+			ByteWriter    writer{buf};
+			MessageWriter msgWriter{writer, cluster};
+			ASSERT_TRUE(msgWriter.write(NackMessage{.seqNo = 12, .targetId = NodeID{.value = 3}}).isOk());
+			ByteReader reader{buf};
+			ASSERT_TRUE(parser.parse(reader, cluster).isOk());
+		}
 	}
 	EXPECT_EQ(before, allocationCount);
 }
 
 
-TEST(TestNoAllocation, modelAndProtocolHandlingDoNotAllocate) {
+TEST(TestNoAllocation, tribeEngineAndBroadcastModelDoNotAllocateOnHotPath) {
 	auto const settings = MembershipSettings{
+			.maxPeers        = 8,
+			.targetPeers     = 6,
+			.maxSeeds        = 8,
+			.maxTombstones   = 8,
+			.maxGossipEntries = 8,
 			.isPromiscuous   = true,
 			.allowedToJoin   = true,
 			.allowedRedirect = true,
-			.maxPeers        = 8,
-			.maxSeeds        = 8,
 	};
 
-	auto model          = makeTribeModel(NodeInfo{.id = {1}, .gen = 1}, settings).unwrap();
-	auto broadcastModel = makeBroadcastModel(4).unwrap();
+	auto const selfAddr = makeIPv4Address(10, 0, 0, 1, 5670);
+	auto const peerA    = makeIPv4Address(10, 0, 0, 2, 5670);
+	auto const peerB    = makeIPv4Address(10, 0, 0, 3, 5670);
+	auto const bcast    = makeIPv4Address(239, 0, 0, 1, 5670);
 
-	auto const peerA = makeIPv4Address(10, 0, 0, 2, 5670);
-	auto const peerB = makeIPv4Address(10, 0, 0, 3, 5670);
-	auto const bcast = makeIPv4Address(239, 0, 0, 1, 5670);
+	auto engine         = makeTribeEngine(NodeInfo{.id = {1}, .gen = 1}, selfAddr, settings, 123).unwrap();
+	auto broadcastModel = makeBroadcastModel(4).unwrap();
 
 	auto const before = allocationCount;
 	{
-		ASSERT_TRUE(handleMessage(model, ConnectRequest{{{2}, 1}}, peerA).isOk());
-		ASSERT_TRUE(handleMessage(model, BroadcastMessage{{{3}, 1}}, peerB).isOk());
-		ASSERT_TRUE(handleMessage(model, PingMessage{{2}, {1}, 0}, peerA).isOk());
-		ASSERT_TRUE(handleMessage(model, PongMessage{{1}, {{2}, 2}, 0}, peerA).isOk());
-		ASSERT_TRUE(tick(model, 500, 1).isOk());
+		ASSERT_TRUE(engine.addSeed(peerB, 0).isOk());
+		ASSERT_TRUE(engine.onMessage(10, peerA, ConnectRequest{.nodeInfo = NodeInfo{.id = {2}, .gen = 1}}).isOk());
+		ASSERT_TRUE(engine.onMessage(20, peerB, BroadcastMessage{.nodeInfo = NodeInfo{.id = {3}, .gen = 1}}).isOk());
+		ASSERT_TRUE(engine.onMessage(30, peerA, PingMessage{
+				.seqNo    = 1,
+				.origin   = NodeInfo{.id = {2}, .gen = 1},
+				.targetId = NodeID{.value = 1},
+		}).isOk());
+		ASSERT_TRUE(engine.onMessage(40, peerB, PingMessage{
+				.seqNo    = 2,
+				.origin   = NodeInfo{.id = {9}, .gen = 1},
+				.targetId = NodeID{.value = 1},
+		}, SenderTrust::ClusterMember).isOk());
+		ASSERT_TRUE(engine.onTick(1050).isOk());
+		ASSERT_TRUE(engine.onTick(1600).isOk());
+		static_cast<void>(engine.nextDeadlineMs());
+		ASSERT_TRUE(engine.onMessage(1700, peerA, LeaveMessage{.nodeInfo = NodeInfo{.id = {2}, .gen = 1}}).isOk());
+		ASSERT_TRUE(engine.leave(1800).isOk());
 
-		UpdateEffect::Reply leaveBuf[4]{};
-		auto const          leaveCount = buildLeaveMessages(model, arrayView(leaveBuf));
-		ASSERT_EQ(1U, leaveCount);
-
-		ASSERT_TRUE(handleMessage(model, LeaveMessage{{{2}, 2}, {}}, peerA).isOk());
-		ASSERT_TRUE(update(model, DecayPeerInfo{1, 1000, 0.3f}).isOk());
-
-		ASSERT_TRUE(update(broadcastModel, JoinBroadcastGroup{bcast}).isOk());
-		ASSERT_TRUE(update(broadcastModel, Broadcast{bcast, 1}).isOk());
-		ASSERT_TRUE(update(broadcastModel, LeaveBroadcastGroup{bcast}).isOk());
+		ASSERT_TRUE(update(broadcastModel, JoinBroadcastGroup{.groupAddress = bcast}).isOk());
+		ASSERT_TRUE(update(broadcastModel, Broadcast{.groupAddress = bcast, .rounds = 1}).isOk());
+		ASSERT_TRUE(update(broadcastModel, LeaveBroadcastGroup{.groupAddress = bcast}).isOk());
 	}
 	EXPECT_EQ(before, allocationCount);
 }

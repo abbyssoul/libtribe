@@ -14,15 +14,17 @@
 *  limitations under the License.
 */
 /*******************************************************************************
- * libtribe: Protocol State Machine
+ * libtribe: Partial-View SWIM + Lifeguard Sans-IO Engine
  *	@file		src/tribe.cpp
- *	@brief		Sans-IO gossip message handlers, periodic tick and leave helpers
+ *	@brief		Partial-view SWIM + Lifeguard state machine implementation
  ******************************************************************************/
 #include "tribe/tribe.hpp"
 
 #include "tribe/errorDomain.hpp"
 
 #include <solace/utils.hpp>
+
+#include <cmath>
 
 
 using namespace Solace;
@@ -32,384 +34,1393 @@ namespace tribe {
 
 namespace /* anonymous */ {
 
-bool
-authenticate(NodeInfo const&, MemoryView, MemoryView) noexcept {
-	// TODO(abbyssoul): Plug in caller-provided authentication verifier.
-	return true;
-}
+constexpr int
+gossipPrecedence(GossipKind kind) noexcept {
+	switch (kind) {
+	case GossipKind::Alive:   return 1;
+	case GossipKind::Suspect: return 2;
+	case GossipKind::Dead:    return 3;
+	case GossipKind::Left:    return 4;
+	}
 
+	return 0;
+}
 
 template <typename Vec>
-Result<void, Error>
-emitReply(Vec& out, Address const& dest, Message&& msg) noexcept {
-	auto res = out.emplace_back(UpdateEffect::Reply{.address = dest, .message = mv(msg)});
-	if (!res) {
-		return makeError(TribeError::CapacityExceeded, "tribe::emitReply");
+void
+swapPopVectorAt(Vec& vec, typename Vec::size_type index) noexcept {
+	auto const lastIndex = vec.size() - 1;
+	if (index != lastIndex) {
+		using std::swap;
+		swap(vec.view()[index], vec.view()[lastIndex]);
 	}
+	vec.pop_back();
+}
 
-	return Ok();
+void
+emitSend(StepOutput& out, Address const& dest, Message&& msg) noexcept {
+	if (dest.empty() || out.directives.full()) {
+		return;
+	}
+	static_cast<void>(out.directives.emplace_back(SendDatagram{.destination = dest, .message = mv(msg)}));
+}
+
+void
+emitEvent(StepOutput& out, MembershipEvent&& ev) noexcept {
+	if (out.events.full()) {
+		return;
+	}
+	static_cast<void>(out.events.emplace_back(mv(ev)));
+}
+
+void
+updateMinDeadline(Optional<TimestampMs>& current, TimestampMs candidate) noexcept {
+	if (current.isNone() || candidate < *current) {
+		current = candidate;
+	}
+}
+
+}  // anonymous namespace
+
+
+TribeEngine::TribeEngine(TribeModel&& model,
+						 Address selfAddress,
+						 Vector<TombstoneEntry>&& tombstones,
+						 Vector<GossipQueueEntry>&& gossipQueue,
+						 Vector<NodeID>&& probeRing,
+						 uint64 rngSeed) noexcept
+	: _model{mv(model)}
+	, _tombstones{mv(tombstones)}
+	, _gossipQueue{mv(gossipQueue)}
+	, _probeRing{mv(probeRing)}
+	, _selfAddress{selfAddress}
+	, _rngState{(rngSeed == 0) ? 0x9e3779b97f4a7c15ULL : rngSeed}
+{}
+
+
+TribeEngine&
+TribeEngine::swap(TribeEngine& rhs) noexcept {
+	using std::swap;
+	swap(_model, rhs._model);
+	swap(_tombstones, rhs._tombstones);
+	swap(_gossipQueue, rhs._gossipQueue);
+	swap(_probeRing, rhs._probeRing);
+	swap(_relays, rhs._relays);
+	swap(_pendingProbe, rhs._pendingProbe);
+	swap(_selfAddress, rhs._selfAddress);
+	swap(_rngState, rhs._rngState);
+	swap(_nextProbeAtMs, rhs._nextProbeAtMs);
+	swap(_probeCursor, rhs._probeCursor);
+	swap(_seqCounter, rhs._seqCounter);
+	swap(_localHealthMultiplier, rhs._localHealthMultiplier);
+	swap(_leaving, rhs._leaving);
+
+	return *this;
 }
 
 
-Result<void, Error>
-handleConnectRequest(TribeModel& state,
-					 UpdateEffect& effect,
-					 ConnectRequest const& request,
-					 Address const& srcAddress) noexcept {
-	if (request.nodeInfo.id == state.self().id) {
-		return Ok();
+uint64
+TribeEngine::nextRandom() noexcept {
+	_rngState += 0x9e3779b97f4a7c15ULL;
+	auto z = _rngState;
+	z      = (z ^ (z >> 30U)) * 0xbf58476d1ce4e5b9ULL;
+	z      = (z ^ (z >> 27U)) * 0x94d049bb133111ebULL;
+
+	return z ^ (z >> 31U);
+}
+
+
+SeedToken
+TribeEngine::generateToken() noexcept {
+	SeedToken  token{};
+	auto const lo = nextRandom();
+	auto const hi = nextRandom();
+	for (std::size_t i = 0; i < 8; ++i) {
+		token.bytes[i]     = static_cast<byte>((lo >> (8U * i)) & 0xFFU);
+		token.bytes[i + 8] = static_cast<byte>((hi >> (8U * i)) & 0xFFU);
 	}
 
-	auto const maybeMember          = state.findMember(request.nodeInfo.id);
-	auto const existingMember       = maybeMember.isSome();
-	auto const existingMemberUpdate = existingMember && ((*maybeMember).generation < request.nodeInfo.gen);
+	return token;
+}
 
-	if (existingMemberUpdate || (state.params().allowedToJoin && !state.membersFull())) {
-		if (!authenticate(request.nodeInfo, request.token, request.auth)) {
-			return emitReply(effect.messages, srcAddress,
-							 ConnectResponseRejected{.reason = makeError(TribeError::Unauthorized, "Unauthorized")});
+
+uint64
+TribeEngine::effectiveProbeIntervalMs() const noexcept {
+	return static_cast<uint64>(_model.params().probeIntervalMs) * (1ULL + _localHealthMultiplier);
+}
+
+
+uint64
+TribeEngine::effectiveAckTimeoutMs() const noexcept {
+	return static_cast<uint64>(_model.params().ackTimeoutMs) * (1ULL + _localHealthMultiplier);
+}
+
+
+uint16
+TribeEngine::gossipRetransmitLimit() const noexcept {
+	auto const basis  = static_cast<double>(_model.params().maxPeers + 2U);
+	auto const rounds = static_cast<uint32>(std::ceil(std::log2(basis)));
+	auto const total  = _model.params().retransmitMult * ((rounds > 0U) ? rounds : 1U);
+
+	return (total > 0U) ? static_cast<uint16>(total) : static_cast<uint16>(1);
+}
+
+
+TimestampMs
+TribeEngine::computeSuspicionTimeoutMs(uint32 confirmations) const noexcept {
+	auto const activeEst = static_cast<double>(_model.members().size() + 1U);
+	auto const logN      = std::log10(activeEst);
+	auto const scaleN    = (logN > 1.0) ? logN : 1.0;
+	auto const tMin      = static_cast<double>(_model.params().suspicionMult)
+			* scaleN
+			* static_cast<double>(_model.params().probeIntervalMs);
+	auto const tMax = static_cast<double>(_model.params().suspicionMaxMult) * tMin;
+
+	auto const k = _model.params().suspicionConfirmations;
+	if (confirmations == 0 || k == 0) {
+		return static_cast<TimestampMs>(tMax);
+	}
+
+	auto const c       = (confirmations > k) ? k : confirmations;
+	auto const ratio   = std::log(static_cast<double>(c + 1U)) / std::log(static_cast<double>(k + 1U));
+	auto const reduced = tMax - ((tMax - tMin) * ratio);
+	auto const clamped = (reduced > tMin) ? reduced : tMin;
+
+	return static_cast<TimestampMs>(clamped);
+}
+
+
+void
+TribeEngine::adjustLhm(int delta) noexcept {
+	auto const cap = static_cast<int>(_model.params().maxLocalHealthMultiplier);
+	auto       val = static_cast<int>(_localHealthMultiplier) + delta;
+	if (val < 0) {
+		val = 0;
+	} else if (val > cap) {
+		val = cap;
+	}
+	_localHealthMultiplier = static_cast<uint8>(val);
+}
+
+
+bool
+TribeEngine::isTombstoned(NodeID id, uint32 gen) const noexcept {
+	for (auto const& entry : _tombstones) {
+		if (entry.id == id && entry.incarnation >= gen) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+
+void
+TribeEngine::recordTombstone(NodeID id, uint32 gen, TimestampMs nowMs) noexcept {
+	auto const expiry = nowMs + _model.params().tombstoneTtlMs;
+
+	for (auto& entry : _tombstones) {
+		if (entry.id == id) {
+			if (gen >= entry.incarnation) {
+				entry.incarnation = gen;
+				entry.expiresAtMs = expiry;
+			}
+
+			return;
+		}
+	}
+
+	TombstoneEntry const record{.id = id, .incarnation = gen, .expiresAtMs = expiry};
+	if (!_tombstones.full()) {
+		static_cast<void>(_tombstones.emplace_back(record));
+
+		return;
+	}
+
+	// Evict the tombstone closest to expiring.
+	if (!_tombstones.empty()) {
+		Vector<TombstoneEntry>::size_type oldestIdx = 0;
+		for (Vector<TombstoneEntry>::size_type i = 1; i < _tombstones.size(); ++i) {
+			if (_tombstones[i].expiresAtMs < _tombstones[oldestIdx].expiresAtMs) {
+				oldestIdx = i;
+			}
+		}
+		_tombstones.view()[oldestIdx] = record;
+	}
+}
+
+
+void
+TribeEngine::pruneTombstones(TimestampMs nowMs) noexcept {
+	Vector<TombstoneEntry>::size_type idx = 0;
+	while (idx < _tombstones.size()) {
+		if (nowMs >= _tombstones[idx].expiresAtMs) {
+			swapPopVectorAt(_tombstones, idx);
+		} else {
+			++idx;
+		}
+	}
+}
+
+
+void
+TribeEngine::enqueueGossip(GossipItem const& item) noexcept {
+	auto const limit = gossipRetransmitLimit();
+
+	for (auto& entry : _gossipQueue) {
+		if (entry.item.node.id == item.node.id) {
+			bool const supersedes = (item.node.gen > entry.item.node.gen)
+					|| (item.node.gen == entry.item.node.gen
+						&& gossipPrecedence(item.kind) > gossipPrecedence(entry.item.kind));
+			if (supersedes) {
+				entry.item    = item;
+				entry.txCount = 0;
+				entry.maxTx   = limit;
+			}
+
+			return;
+		}
+	}
+
+	GossipQueueEntry const record{.item = item, .txCount = 0, .maxTx = limit};
+	if (!_gossipQueue.full()) {
+		static_cast<void>(_gossipQueue.emplace_back(record));
+
+		return;
+	}
+
+	// Evict the entry that has already been transmitted the most times.
+	if (!_gossipQueue.empty()) {
+		Vector<GossipQueueEntry>::size_type mostTxIdx = 0;
+		for (Vector<GossipQueueEntry>::size_type i = 1; i < _gossipQueue.size(); ++i) {
+			if (_gossipQueue[i].txCount > _gossipQueue[mostTxIdx].txCount) {
+				mostTxIdx = i;
+			}
+		}
+		_gossipQueue.view()[mostTxIdx] = record;
+	}
+}
+
+
+GossipList
+TribeEngine::packGossip(Optional<NodeID> buddyTarget) noexcept {
+	GossipList packed{};
+
+	// Track which queue indices have been selected for this datagram.
+	InplaceVector<Vector<GossipQueueEntry>::size_type, Gossip::MaxGossipPerPacket> chosen{};
+
+	// Lifeguard Buddy System: if buddyTarget is currently Suspected, always piggyback a
+	// Suspect rumor directly to it (even after the rumor has aged out of _gossipQueue)
+	// so the suspected peer can immediately refute with a higher incarnation.
+	if (buddyTarget) {
+		bool foundInQueue = false;
+		for (Vector<GossipQueueEntry>::size_type i = 0; i < _gossipQueue.size(); ++i) {
+			auto const& e = _gossipQueue[i];
+			if (e.item.node.id == *buddyTarget && e.item.kind == GossipKind::Suspect) {
+				static_cast<void>(chosen.push_back(i));
+				static_cast<void>(packed.push_back(e.item));
+				foundInQueue = true;
+				break;
+			}
 		}
 
-		if (auto res = state.addPeer(srcAddress, request.nodeInfo); !res) {
-			return res;
-		}
-		state.forgetSeed(srcAddress);
-
-		return emitReply(effect.messages, srcAddress,
-						 ConnectResponseAck{.token = request.token, .self = state.self()});
-	}
-
-	if (existingMember) {
-		return Ok();
-	}
-
-	auto const reason = state.params().allowedToJoin
-			? makeError(TribeError::Overloaded, "Site is overloaded")
-			: makeError(TribeError::Forbidden, "Forbidden");
-
-	auto const maybeAltAddress = state.params().allowedRedirect ? state.findRedirectAddress() : Optional<Address>{none};
-	if (maybeAltAddress) {
-		return emitReply(effect.messages, srcAddress,
-						 ConnectResponseRedirect{.altAddress = *maybeAltAddress, .reason = reason});
-	}
-
-	return emitReply(effect.messages, srcAddress, ConnectResponseRejected{.reason = reason});
-}
-
-
-Optional<Address>
-matchSeedForAck(TribeModel const& state, Address const& srcAddress, MemoryView token) noexcept {
-	auto const seedByAddress = state.findSeed(srcAddress);
-	if (seedByAddress) {
-		if ((*seedByAddress).token.view() == token) {
-			return srcAddress;
-		}
-
-		return none;
-	}
-
-	return state.findSeedByToken(token);
-}
-
-
-Result<void, Error>
-handleConnectionAck(TribeModel& state,
-					ConnectResponseAck const& message,
-					Address const& srcAddress) noexcept {
-	auto const maybeSeedAddress = matchSeedForAck(state, srcAddress, message.token);
-	if (!maybeSeedAddress) {
-		return Ok();
-	}
-
-	// Only drop the seed once promoted (or if self/duplicate); keep it if the peer table is currently full.
-	if (auto res = state.addPeer(*maybeSeedAddress, message.self); res) {
-		state.forgetSeed(*maybeSeedAddress);
-	}
-
-	return Ok();
-}
-
-
-Result<void, Error>
-handleConnectionRedirect(TribeModel& state,
-						 ConnectResponseRedirect const& message,
-						 Address const& srcAddress,
-						 SeedToken nextSeedToken) noexcept {
-	if (state.findSeed(srcAddress).isNone()) {
-		return Ok();
-	}
-
-	state.markSeedRejected(srcAddress);
-
-	if (state.params().isPromiscuous && !message.altAddress.empty() && message.altAddress != srcAddress) {
-		// Best-effort seed discovery; ignore if seed table is full of non-rejected entries.
-		static_cast<void>(state.addSeed(message.altAddress, nextSeedToken));
-	}
-
-	return Ok();
-}
-
-
-Result<void, Error>
-handleConnectionRejected(TribeModel& state, Address const& srcAddress) noexcept {
-	if (state.findSeed(srcAddress).isSome()) {
-		state.markSeedRejected(srcAddress);
-	}
-
-	return Ok();
-}
-
-
-Result<void, Error>
-handleLeave(TribeModel& state, LeaveMessage const& message) noexcept {
-	if (message.nodeInfo.id == state.self().id) {
-		return Ok();
-	}
-
-	state.pronouncePeerDead(message.nodeInfo);
-
-	return Ok();
-}
-
-
-Result<void, Error>
-handlePing(TribeModel& state,
-		   UpdateEffect& effect,
-		   PingMessage const& request) noexcept {
-	if (request.originId == state.self().id) {
-		return Ok();
-	}
-
-	if (request.targetId == state.self().id) {
-		auto maybeOrigin = state.findMember(request.originId);
-		if (!maybeOrigin) {
-			return Ok();
-		}
-
-		// Direct or relayed probe from a known member: refresh its liveness and reply directly to origin.
-		state.updatePeerGeneration(request.originId, (*maybeOrigin).generation, state.params().ttl);
-
-		return emitReply(effect.messages, (*maybeOrigin).address,
-						 PongMessage{.originId = request.originId, .targetInfo = state.self(), .ttl = request.ttl});
-	}
-
-	// Indirect ping relay: forward to target if ttl > 0 and target is a known non-dead peer.
-	if (request.ttl > 0) {
-		auto const maybeTarget = state.findMember(request.targetId);
-		if (maybeTarget && !TribeModel::isDead(*maybeTarget)) {
-			auto const nextTtl = static_cast<uint8>(request.ttl - 1);
-
-			return emitReply(effect.messages, (*maybeTarget).address,
-							 PingMessage{.originId = request.originId, .targetId = request.targetId, .ttl = nextTtl});
+		if (!foundInQueue) {
+			if (auto const peer = _model.findMember(*buddyTarget); peer && TribeModel::isSuspected(*peer)) {
+				static_cast<void>(packed.push_back(GossipItem{
+						.kind = GossipKind::Suspect,
+						.node = NodeInfo{.id = *buddyTarget, .gen = (*peer).generation},
+						.from = _model.self().id,
+				}));
+			}
 		}
 	}
 
-	return Ok();
+	if (_gossipQueue.empty()) {
+		return packed;
+	}
+
+	// Fill remaining slots in ascending txCount order (fewest-transmissions-first).
+	while (!packed.full()) {
+		Optional<Vector<GossipQueueEntry>::size_type> bestIdx{none};
+		for (Vector<GossipQueueEntry>::size_type i = 0; i < _gossipQueue.size(); ++i) {
+			if (chosen.contains(i)) {
+				continue;
+			}
+			if (bestIdx.isNone() || _gossipQueue[i].txCount < _gossipQueue[*bestIdx].txCount) {
+				bestIdx = i;
+			}
+		}
+		if (!bestIdx) {
+			break;
+		}
+		static_cast<void>(chosen.push_back(*bestIdx));
+		static_cast<void>(packed.push_back(_gossipQueue[*bestIdx].item));
+	}
+
+	// Increment txCount for selected entries, then prune exhausted entries.
+	for (auto const idx : chosen) {
+		_gossipQueue.view()[idx].txCount += 1U;
+	}
+
+	Vector<GossipQueueEntry>::size_type i = 0;
+	while (i < _gossipQueue.size()) {
+		if (_gossipQueue[i].txCount >= _gossipQueue[i].maxTx) {
+			swapPopVectorAt(_gossipQueue, i);
+		} else {
+			++i;
+		}
+	}
+
+	return packed;
 }
 
 
-Result<void, Error>
-handlePong(TribeModel& state, PongMessage const& response) noexcept {
-	if (response.originId != state.self().id) {
-		return Ok();
+SampleList
+TribeEngine::packSample(Optional<NodeID> excludeId) noexcept {
+	SampleList out{};
+	auto const rate = _model.params().samplingRate;
+	if (rate == 0) {
+		return out;
 	}
 
-	state.updatePeerGeneration(response.targetInfo.id, response.targetInfo.gen, state.params().ttl);
+	auto const maxCount = (rate < Gossip::MaxSamplesPerPacket)
+			? static_cast<std::size_t>(rate)
+			: Gossip::MaxSamplesPerPacket;
 
-	return Ok();
-}
-
-
-Result<void, Error>
-handleBroadcast(TribeModel& state,
-				BroadcastMessage const& message,
-				Address const& srcAddress,
-				SeedToken nextSeedToken) noexcept {
-	if (!state.params().isPromiscuous || message.nodeInfo.id == state.self().id) {
-		return Ok();
-	}
-
-	auto const maybePeer = state.findMember(message.nodeInfo.id);
-	if (maybePeer) {
-		auto const currentTtl = (*maybePeer).liveness.ttl;
-		auto const bumpedTtl  = (currentTtl < state.params().ttl)
-				? static_cast<uint16>(currentTtl + 1)
-				: state.params().ttl;
-		state.updatePeerGeneration(message.nodeInfo.id, message.nodeInfo.gen, bumpedTtl);
-
-		return Ok();
-	}
-
-	// Best-effort discovery: ignore capacity exhaustion if the seed table is already full.
-	static_cast<void>(state.addSeed(srcAddress, nextSeedToken));
-
-	return Ok();
-}
-
-
-Optional<Address>
-findRelayHelper(TribeModel const& state, NodeID excludeId, uint64 tickIndex) noexcept {
-	auto const members = state.members();
+	auto const members = _model.members();
 	auto const count   = members.size();
-	if (count < 2) {
+	if (count > 0) {
+		auto const start = static_cast<ArrayView<MemberEntry const>::size_type>(nextRandom() % count);
+		for (ArrayView<MemberEntry const>::size_type offset = 0;
+			 offset < count && out.size() < maxCount;
+			 ++offset) {
+			auto const& entry = members[(start + offset) % count];
+			if (!TribeModel::isAlive(entry.peer)) {
+				continue;
+			}
+			if (excludeId && entry.id == *excludeId) {
+				continue;
+			}
+			if (entry.peer.address.empty()) {
+				continue;
+			}
+
+			static_cast<void>(out.push_back(PeerSample{
+					.node    = NodeInfo{.id = entry.id, .gen = entry.peer.generation},
+					.address = entry.peer.address,
+					.age     = 0,
+			}));
+		}
+	}
+
+	// If active view has fewer samples than maxCount, top up from passive seeds with known IDs.
+	auto const seeds     = _model.seeds();
+	auto const seedCount = seeds.size();
+	if (seedCount > 0 && out.size() < maxCount) {
+		auto const start = static_cast<ArrayView<SeedEntry const>::size_type>(nextRandom() % seedCount);
+		for (ArrayView<SeedEntry const>::size_type offset = 0;
+			 offset < seedCount && out.size() < maxCount;
+			 ++offset) {
+			auto const& entry = seeds[(start + offset) % seedCount];
+			if (entry.seed.rejected || entry.seed.knownId.isNone() || entry.address.empty()) {
+				continue;
+			}
+			if (excludeId && *entry.seed.knownId == *excludeId) {
+				continue;
+			}
+
+			auto const nextAge = (entry.seed.age < 0xFFFFU)
+					? static_cast<uint16>(entry.seed.age + 1U)
+					: static_cast<uint16>(0xFFFFU);
+			static_cast<void>(out.push_back(PeerSample{
+					.node    = NodeInfo{.id = *entry.seed.knownId, .gen = 0},
+					.address = entry.address,
+					.age     = nextAge,
+			}));
+		}
+	}
+
+	return out;
+}
+
+
+void
+TribeEngine::mergeSamples(SampleList const& samples, TimestampMs nowMs) noexcept {
+	if (!_model.params().isPromiscuous) {
+		return;
+	}
+
+	for (auto const& sample : samples) {
+		if (sample.node.id == _model.self().id || sample.address.empty()) {
+			continue;
+		}
+		if (!_selfAddress.empty() && sample.address == _selfAddress) {
+			continue;
+		}
+		if (_model.findMember(sample.node.id).isSome()) {
+			continue;
+		}
+		if (isTombstoned(sample.node.id, sample.node.gen)) {
+			continue;
+		}
+
+		auto const nextAge = (sample.age < 0xFFFFU) ? static_cast<uint16>(sample.age + 1U) : sample.age;
+		static_cast<void>(_model.addSeed(sample.address, generateToken(), sample.node.id, nextAge, nowMs));
+	}
+}
+
+
+void
+TribeEngine::rebuildProbeRing() noexcept {
+	_probeRing.clear();
+	_probeCursor = 0;
+
+	for (auto const& entry : _model.members()) {
+		if (TribeModel::isDead(entry.peer)) {
+			continue;
+		}
+		if (!_probeRing.full()) {
+			static_cast<void>(_probeRing.push_back(entry.id));
+		}
+	}
+
+	// Fisher-Yates shuffle with deterministic PRNG (SWIM Section 4.3).
+	auto const count = _probeRing.size();
+	if (count > 1) {
+		for (auto i = count - 1; i > 0; --i) {
+			auto const j = static_cast<Vector<NodeID>::size_type>(nextRandom() % (i + 1));
+			using std::swap;
+			swap(_probeRing.view()[i], _probeRing.view()[j]);
+		}
+	}
+}
+
+
+Optional<NodeID>
+TribeEngine::nextProbeTarget() noexcept {
+	if (_model.members().empty()) {
 		return none;
 	}
 
-	auto const start = static_cast<ArrayView<MemberEntry const>::size_type>(tickIndex % count);
-	for (ArrayView<MemberEntry const>::size_type offset = 0; offset < count; ++offset) {
-		auto const& entry = members[(start + offset) % count];
-		if (entry.id != excludeId && TribeModel::isHealthy(entry.peer)) {
-			return entry.peer.address;
+	for (int attempt = 0; attempt < 2; ++attempt) {
+		if (_probeCursor >= _probeRing.size()) {
+			rebuildProbeRing();
+		}
+
+		while (_probeCursor < _probeRing.size()) {
+			auto const candidate = _probeRing[_probeCursor++];
+			auto const maybePeer = _model.findMember(candidate);
+			if (maybePeer && !TribeModel::isDead(*maybePeer)) {
+				return candidate;
+			}
 		}
 	}
 
 	return none;
 }
 
-}  // anonymous namespace
 
-
-Result<UpdateEffect, Error>
-handleMessage(TribeModel& state,
-			  Message const& message,
-			  Address const& srcAddress,
-			  SeedToken nextSeedToken) noexcept {
-	UpdateEffect effect{};
-
-	struct MessageVisitor {
-		TribeModel&    model;
-		UpdateEffect&  out;
-		Address const& address;
-		SeedToken      seedToken;
-
-		Result<void, Error> operator() (ConnectRequest const& msg) const noexcept {
-			return handleConnectRequest(model, out, msg, address);
-		}
-		Result<void, Error> operator() (ConnectResponseAck const& msg) const noexcept {
-			return handleConnectionAck(model, msg, address);
-		}
-		Result<void, Error> operator() (ConnectResponseRedirect const& msg) const noexcept {
-			return handleConnectionRedirect(model, msg, address, seedToken);
-		}
-		Result<void, Error> operator() (ConnectResponseRejected const&) const noexcept {
-			return handleConnectionRejected(model, address);
-		}
-		Result<void, Error> operator() (LeaveMessage const& msg) const noexcept {
-			return handleLeave(model, msg);
-		}
-		Result<void, Error> operator() (PingMessage const& msg) const noexcept {
-			return handlePing(model, out, msg);
-		}
-		Result<void, Error> operator() (PongMessage const& msg) const noexcept {
-			return handlePong(model, msg);
-		}
-		Result<void, Error> operator() (BroadcastMessage const& msg) const noexcept {
-			return handleBroadcast(model, msg, address, seedToken);
-		}
-	};
-
-	if (auto res = std::visit(MessageVisitor{state, effect, srcAddress, nextSeedToken}, message); !res) {
-		return res.moveError();
+void
+TribeEngine::markPeerSuspected(NodeID id, NodeID accuserId, TimestampMs nowMs, StepOutput& out) noexcept {
+	auto maybePeer = _model.findMember(id);
+	if (!maybePeer) {
+		return;
 	}
 
-	return Ok(mv(effect));
+	auto& peer = *maybePeer;
+	if (TribeModel::isDead(peer)) {
+		return;
+	}
+
+	if (TribeModel::isAlive(peer)) {
+		// Ringpop flap dampening: bump score if transitioning again within flapDecayMs.
+		if (peer.lastStateChangeMs > 0 && nowMs >= peer.lastStateChangeMs
+			&& (nowMs - peer.lastStateChangeMs) < _model.params().flapDecayMs
+			&& peer.flapScore < 0xFFFFU) {
+			peer.flapScore += 1U;
+		}
+
+		peer.liveness.state = Peer::State::Suspected;
+		peer.lastStateChangeMs = nowMs;
+		peer.suspicion.reset();
+		peer.suspicion.startedAtMs = nowMs;
+		if (accuserId != _model.self().id && accuserId != NodeID{0}) {
+			static_cast<void>(peer.suspicion.addConfirmer(accuserId));
+		}
+
+		auto const confirmations = static_cast<uint32>(peer.suspicion.confirmers.size());
+		peer.suspicion.deadlineMs = nowMs + computeSuspicionTimeoutMs(confirmations);
+
+		enqueueGossip(GossipItem{
+				.kind = GossipKind::Suspect,
+				.node = NodeInfo{.id = id, .gen = peer.generation},
+				.from = _model.self().id,
+		});
+		emitEvent(out, PeerSuspected{
+				.node          = NodeInfo{.id = id, .gen = peer.generation},
+				.confirmations = confirmations,
+		});
+
+		return;
+	}
+
+	// Already Suspected: check if an independent confirmer shrinks the Dogpile timer.
+	if (accuserId != _model.self().id && accuserId != NodeID{0} && peer.suspicion.addConfirmer(accuserId)) {
+		auto const confirmations = static_cast<uint32>(peer.suspicion.confirmers.size());
+		auto const newDeadline   = peer.suspicion.startedAtMs + computeSuspicionTimeoutMs(confirmations);
+		if (newDeadline < peer.suspicion.deadlineMs) {
+			peer.suspicion.deadlineMs = newDeadline;
+		}
+		emitEvent(out, PeerSuspected{
+				.node          = NodeInfo{.id = id, .gen = peer.generation},
+				.confirmations = confirmations,
+		});
+	}
 }
 
 
-Result<TickEffect, Error>
-tick(TribeModel& state, uint32 elapsedMs, uint64 tickIndex) noexcept {
-	TickEffect effect{};
-
-	// Decay liveness and prune expired dead peers and seeds first so emitted views remain valid.
-	state.decayPeerInfo(1, elapsedMs, state.params().peerInfoDecayRate);
-
-	auto const sampleLimit = (state.params().samplingRate > 0) ? state.params().samplingRate : 1U;
-
-	// Attempt to join active (non-rejected) seeds when partial view still has room.
-	if (!state.membersFull()) {
-		auto const seeds     = state.seeds();
-		auto const seedCount = seeds.size();
-		if (seedCount > 0) {
-			auto const start   = static_cast<ArrayView<SeedEntry const>::size_type>(tickIndex % seedCount);
-			uint32     emitted = 0;
-
-			for (ArrayView<SeedEntry const>::size_type offset = 0;
-				 offset < seedCount && emitted < sampleLimit && !effect.messages.full();
-				 ++offset) {
-				auto const& entry = seeds[(start + offset) % seedCount];
-				if (entry.seed.rejected) {
-					continue;
-				}
-
-				if (auto res = emitReply(effect.messages, entry.address,
-										 ConnectRequest{.nodeInfo = state.self(), .token = entry.seed.token.view()});
-					!res) {
-					return res.moveError();
-				}
-				++emitted;
-			}
-		}
+void
+TribeEngine::markPeerDeadOrLeft(NodeID id,
+								uint32 gen,
+								bool voluntaryLeave,
+								TimestampMs nowMs,
+								StepOutput& out) noexcept {
+	if (id == _model.self().id) {
+		return;
 	}
 
-	// Sample up to samplingRate non-dead members for liveness probes.
-	auto const members     = state.members();
-	auto const memberCount = members.size();
-	if (memberCount > 0) {
-		auto const start   = static_cast<ArrayView<MemberEntry const>::size_type>(tickIndex % memberCount);
-		uint32     sampled = 0;
-
-		for (ArrayView<MemberEntry const>::size_type offset = 0;
-			 offset < memberCount && sampled < sampleLimit && !effect.messages.full();
-			 ++offset) {
-			auto const& entry = members[(start + offset) % memberCount];
-			if (TribeModel::isDead(entry.peer)) {
-				continue;
-			}
-
-			if (auto res = emitReply(effect.messages, entry.peer.address,
-									 PingMessage{.originId = state.self().id, .targetId = entry.id, .ttl = 0});
-				!res) {
-				return res.moveError();
-			}
-			++sampled;
-
-			// For a suspected peer, also issue an indirect probe via a healthy relay peer if available.
-			if (TribeModel::isSuspected(entry.peer) && !effect.messages.full()) {
-				auto const maybeHelper = findRelayHelper(state, entry.id, tickIndex + offset);
-				if (maybeHelper) {
-					if (auto res = emitReply(effect.messages, *maybeHelper,
-											 PingMessage{.originId = state.self().id, .targetId = entry.id, .ttl = 1});
-						!res) {
-						return res.moveError();
-					}
-				}
-			}
-		}
+	auto const maybePeer = _model.findMember(id);
+	if (maybePeer && (*maybePeer).generation > gen) {
+		return;
 	}
 
-	return Ok(mv(effect));
+	recordTombstone(id, gen, nowMs);
+	enqueueGossip(GossipItem{
+			.kind = voluntaryLeave ? GossipKind::Left : GossipKind::Dead,
+			.node = NodeInfo{.id = id, .gen = gen},
+			.from = _model.self().id,
+	});
+
+	if (!maybePeer) {
+		return;
+	}
+
+	if (_pendingProbe.active && _pendingProbe.targetId == id) {
+		_pendingProbe.active = false;
+	}
+
+	if (voluntaryLeave) {
+		emitEvent(out, PeerLeft{.node = NodeInfo{.id = id, .gen = gen}});
+	} else {
+		emitEvent(out, PeerDead{.node = NodeInfo{.id = id, .gen = gen}});
+	}
+
+	_model.forgetPeer(id);
+	emitEvent(out, PeerRemoved{.id = id});
 }
 
 
-std::size_t
-buildLeaveMessages(TribeModel const& state, ArrayView<UpdateEffect::Reply> dest) noexcept {
-	std::size_t written = 0;
-
-	for (auto const& entry : state.members()) {
-		if (written >= dest.size()) {
-			break;
-		}
-		if (TribeModel::isDead(entry.peer)) {
+void
+TribeEngine::applyGossip(GossipList const& gossip,
+						 TimestampMs nowMs,
+						 StepOutput& out) noexcept {
+	for (auto const& item : gossip) {
+		// Buddy / Self-Refutation: if someone suspects or declares us dead at >= our incarnation, refute!
+		if (item.node.id == _model.self().id) {
+			if ((item.kind == GossipKind::Suspect || item.kind == GossipKind::Dead)
+				&& item.node.gen >= _model.self().gen) {
+				auto const newGen = _model.bumpSelfGeneration(item.node.gen);
+				adjustLhm(1);  // Lifeguard: being suspected signals local slowness.
+				enqueueGossip(GossipItem{
+						.kind    = GossipKind::Alive,
+						.node    = _model.self(),
+						.from    = _model.self().id,
+						.address = _selfAddress,
+				});
+				emitEvent(out, SelfRefuted{.newIncarnation = newGen});
+			}
 			continue;
 		}
 
-		dest[written++] = UpdateEffect::Reply{
-				.address = entry.peer.address,
-				.message = LeaveMessage{.nodeInfo = state.self()},
-		};
+		switch (item.kind) {
+		case GossipKind::Alive: {
+			if (isTombstoned(item.node.id, item.node.gen)) {
+				break;
+			}
+
+			auto maybePeer = _model.findMember(item.node.id);
+			if (maybePeer) {
+				auto& peer = *maybePeer;
+				if (item.node.gen > peer.generation) {
+					bool const wasSuspected = TribeModel::isSuspected(peer);
+					peer.generation         = item.node.gen;
+					if (!item.address.empty()) {
+						peer.address = item.address;
+					}
+					peer.liveness.state       = Peer::State::Alive;
+					peer.liveness.ttl         = _model.params().ttl;
+					peer.liveness.probability = Peer::CertainlyAlive;
+					peer.suspicion.reset();
+					peer.lastHeardMs          = nowMs;
+					peer.lastStateChangeMs    = nowMs;
+
+					enqueueGossip(item);
+					if (wasSuspected) {
+						emitEvent(out, PeerRefuted{.node = item.node});
+					}
+				}
+			} else if (_model.params().isPromiscuous && !item.address.empty()
+					   && (_selfAddress.empty() || item.address != _selfAddress)) {
+				// Partial-view discovery: record newly learned live cluster peers in passive seeds.
+				static_cast<void>(_model.addSeed(item.address, generateToken(), item.node.id, 1, nowMs));
+			}
+		} break;
+
+		case GossipKind::Suspect: {
+			if (isTombstoned(item.node.id, item.node.gen)) {
+				break;
+			}
+
+			auto maybePeer = _model.findMember(item.node.id);
+			if (!maybePeer) {
+				break;
+			}
+
+			if (item.node.gen >= (*maybePeer).generation) {
+				if (item.node.gen > (*maybePeer).generation) {
+					(*maybePeer).generation = item.node.gen;
+				}
+				auto const accuser = (item.from != NodeID{0}) ? item.from : _model.self().id;
+				markPeerSuspected(item.node.id, accuser, nowMs, out);
+			}
+		} break;
+
+		case GossipKind::Dead:
+			markPeerDeadOrLeft(item.node.id, item.node.gen, false, nowMs, out);
+			break;
+
+		case GossipKind::Left:
+			markPeerDeadOrLeft(item.node.id, item.node.gen, true, nowMs, out);
+			break;
+		}
+	}
+}
+
+
+void
+TribeEngine::handleConnectRequest(ConnectRequest const& req,
+								  Address const& srcAddress,
+								  SenderTrust trust,
+								  TimestampMs nowMs,
+								  StepOutput& out) noexcept {
+	if (_leaving || req.nodeInfo.id == _model.self().id) {
+		return;
 	}
 
-	return written;
+	if (trust != SenderTrust::ClusterMember) {
+		emitSend(out, srcAddress,
+				 ConnectResponseRejected{.reason = makeError(TribeError::Unauthorized, "Unauthorized")});
+
+		return;
+	}
+
+	if (isTombstoned(req.nodeInfo.id, req.nodeInfo.gen)) {
+		return;
+	}
+
+	auto const maybeMember          = _model.findMember(req.nodeInfo.id);
+	auto const existingMember       = maybeMember.isSome();
+	auto const existingMemberUpdate = existingMember && ((*maybeMember).generation < req.nodeInfo.gen);
+
+	if (existingMemberUpdate || (_model.params().allowedToJoin && !_model.membersFull())) {
+		bool const wasEmpty = _model.members().empty();
+		if (auto res = _model.addPeer(srcAddress, req.nodeInfo, nowMs); !res) {
+			return;
+		}
+		_model.forgetSeed(srcAddress);
+		if (wasEmpty) {
+			_nextProbeAtMs = nowMs + effectiveProbeIntervalMs();
+		}
+
+		if (!existingMember) {
+			emitEvent(out, PeerJoined{.node = req.nodeInfo, .address = srcAddress});
+			enqueueGossip(GossipItem{
+					.kind    = GossipKind::Alive,
+					.node    = req.nodeInfo,
+					.from    = _model.self().id,
+					.address = srcAddress,
+			});
+		}
+
+		emitSend(out, srcAddress, ConnectResponseAck{
+				.token     = req.token,
+				.self      = _model.self(),
+				.peerCount = static_cast<uint32>(_model.members().size()),
+				.capacity  = _model.params().maxPeers,
+				.sample    = packSample(req.nodeInfo.id),
+		});
+
+		return;
+	}
+
+	if (existingMember) {
+		return;
+	}
+
+	auto const reason = _model.params().allowedToJoin
+			? makeError(TribeError::Overloaded, "Site is overloaded")
+			: makeError(TribeError::Forbidden, "Forbidden");
+
+	auto const maybeAlt = _model.params().allowedRedirect ? _model.findRedirectAddress() : Optional<Address>{none};
+	if (maybeAlt) {
+		emitSend(out, srcAddress, ConnectResponseRedirect{.altAddress = *maybeAlt, .reason = reason});
+	} else {
+		emitSend(out, srcAddress, ConnectResponseRejected{.reason = reason});
+	}
+}
+
+
+void
+TribeEngine::handleConnectAck(ConnectResponseAck const& ack,
+							  Address const& srcAddress,
+							  TimestampMs nowMs,
+							  StepOutput& out) noexcept {
+	if (_leaving || ack.self.id == _model.self().id) {
+		return;
+	}
+
+	Optional<Address> matchedSeed{none};
+	if (auto const byAddr = _model.findSeed(srcAddress); byAddr) {
+		if ((*byAddr).token.view() == ack.token) {
+			matchedSeed = srcAddress;
+		}
+	} else {
+		matchedSeed = _model.findSeedByToken(ack.token);
+	}
+
+	if (!matchedSeed) {
+		return;
+	}
+
+	auto const alreadyMember = _model.findMember(ack.self.id).isSome();
+	bool const wasEmpty      = _model.members().empty();
+	if (auto res = _model.addPeer(*matchedSeed, ack.self, nowMs); res) {
+		_model.forgetSeed(*matchedSeed);
+		if (auto peer = _model.findMember(ack.self.id); peer) {
+			(*peer).peerCount = ack.peerCount;
+			(*peer).capacity  = ack.capacity;
+		}
+		if (wasEmpty) {
+			_nextProbeAtMs = nowMs + effectiveProbeIntervalMs();
+		}
+		if (!alreadyMember) {
+			emitEvent(out, PeerJoined{.node = ack.self, .address = *matchedSeed});
+		}
+	}
+
+	mergeSamples(ack.sample, nowMs);
+}
+
+
+void
+TribeEngine::handleConnectRedirect(ConnectResponseRedirect const& redir,
+								   Address const& srcAddress,
+								   TimestampMs nowMs) noexcept {
+	if (_model.findSeed(srcAddress).isNone()) {
+		return;
+	}
+
+	_model.markSeedRejected(srcAddress);
+
+	if (_model.params().isPromiscuous && !redir.altAddress.empty() && redir.altAddress != srcAddress
+		&& (_selfAddress.empty() || redir.altAddress != _selfAddress)) {
+		static_cast<void>(_model.addSeed(redir.altAddress, generateToken(), none, 0, nowMs));
+	}
+}
+
+
+void
+TribeEngine::handleConnectRejected(Address const& srcAddress) noexcept {
+	if (_model.findSeed(srcAddress).isSome()) {
+		_model.markSeedRejected(srcAddress);
+	}
+}
+
+
+void
+TribeEngine::handlePing(PingMessage const& ping,
+						Address const& srcAddress,
+						SenderTrust trust,
+						TimestampMs nowMs,
+						StepOutput& out) noexcept {
+	if (_leaving || ping.origin.id == _model.self().id) {
+		return;
+	}
+
+	if (ping.targetId != _model.self().id && ping.targetId != NodeID{0}) {
+		return;
+	}
+
+	auto maybeMember = _model.findMember(ping.origin.id);
+	bool const isKnownMember = maybeMember.isSome();
+
+	// Security & worldview invariant:
+	// - Untrusted non-member Pings are silently ignored (zero noise / zero amplification).
+	// - Authenticated fellow cluster members receive an Ack WITHOUT modifying our active view.
+	if (!isKnownMember && trust != SenderTrust::ClusterMember) {
+		return;
+	}
+
+	if (isKnownMember) {
+		auto& peer = *maybeMember;
+		peer.lastHeardMs = nowMs;
+		if (ping.origin.gen > peer.generation) {
+			bool const wasSuspected = TribeModel::isSuspected(peer);
+			peer.generation         = ping.origin.gen;
+			peer.liveness.state     = Peer::State::Alive;
+			peer.liveness.ttl       = _model.params().ttl;
+			peer.liveness.probability = Peer::CertainlyAlive;
+			peer.suspicion.reset();
+			peer.lastStateChangeMs  = nowMs;
+			if (wasSuspected) {
+				emitEvent(out, PeerRefuted{.node = ping.origin});
+			}
+		}
+	}
+
+	applyGossip(ping.gossip, nowMs, out);
+	mergeSamples(ping.sample, nowMs);
+
+	auto const buddyHint = isKnownMember ? Optional<NodeID>{ping.origin.id} : Optional<NodeID>{none};
+	emitSend(out, srcAddress, AckMessage{
+			.seqNo     = ping.seqNo,
+			.responder = _model.self(),
+			.gossip    = packGossip(buddyHint),
+			.sample    = packSample(ping.origin.id),
+	});
+}
+
+
+void
+TribeEngine::handlePingRequest(PingRequestMessage const& req,
+							   Address const& srcAddress,
+							   SenderTrust trust,
+							   TimestampMs nowMs,
+							   StepOutput& out) noexcept {
+	if (_leaving || req.origin.id == _model.self().id || req.targetId == _model.self().id) {
+		return;
+	}
+	if (req.targetAddress.empty()) {
+		return;
+	}
+
+	bool const isKnownOrigin = _model.findMember(req.origin.id).isSome();
+	if (!isKnownOrigin && trust != SenderTrust::ClusterMember) {
+		return;
+	}
+
+	applyGossip(req.gossip, nowMs, out);
+
+	if (_relays.full()) {
+		return;
+	}
+
+	auto const localSeq = ++_seqCounter;
+	static_cast<void>(_relays.emplace_back(PendingRelay{
+			.originSeqNo   = req.seqNo,
+			.localSeqNo    = localSeq,
+			.originAddress = srcAddress,
+			.targetId      = req.targetId,
+			.deadlineMs    = nowMs + effectiveAckTimeoutMs(),
+	}));
+
+	emitSend(out, req.targetAddress, PingMessage{
+			.seqNo    = localSeq,
+			.origin   = _model.self(),
+			.targetId = req.targetId,
+			.gossip   = packGossip(req.targetId),
+			.sample   = {},
+	});
+}
+
+
+void
+TribeEngine::handleAck(AckMessage const& ack,
+					   SenderTrust trust,
+					   TimestampMs nowMs,
+					   StepOutput& out) noexcept {
+	if (_leaving || ack.responder.id == _model.self().id) {
+		return;
+	}
+
+	// 1. Check if this Ack satisfies an in-flight relay PingReq we forwarded for another node.
+	for (InplaceVector<PendingRelay, MaxPendingRelays>::size_type i = 0; i < _relays.size(); ++i) {
+		auto const& relay = _relays[i];
+		if (relay.localSeqNo == ack.seqNo && relay.targetId == ack.responder.id) {
+			emitSend(out, relay.originAddress, AckMessage{
+					.seqNo     = relay.originSeqNo,
+					.responder = ack.responder,
+					.gossip    = packGossip(),
+					.sample    = {},
+			});
+
+			auto const lastIdx = _relays.size() - 1;
+			if (i != lastIdx) {
+				using std::swap;
+				swap(_relays.view()[i], _relays.view()[lastIdx]);
+			}
+			_relays.pop_back();
+			break;
+		}
+	}
+
+	// 2. Check if this Ack satisfies our own in-flight direct or indirect probe.
+	bool matchedLocalProbe = false;
+	if (_pendingProbe.active && _pendingProbe.seqNo == ack.seqNo && _pendingProbe.targetId == ack.responder.id) {
+		matchedLocalProbe    = true;
+		_pendingProbe.active = false;
+		adjustLhm(-1);  // Lifeguard: successful probe improves local health.
+	}
+
+	auto maybePeer = _model.findMember(ack.responder.id);
+	if (maybePeer) {
+		auto& peer = *maybePeer;
+		peer.lastHeardMs = nowMs;
+
+		if (matchedLocalProbe || ack.responder.gen > peer.generation) {
+			bool const wasSuspected = TribeModel::isSuspected(peer);
+			if (ack.responder.gen > peer.generation) {
+				peer.generation = ack.responder.gen;
+			}
+			peer.liveness.state       = Peer::State::Alive;
+			peer.liveness.ttl         = _model.params().ttl;
+			peer.liveness.probability = Peer::CertainlyAlive;
+			peer.suspicion.reset();
+			peer.lastStateChangeMs    = nowMs;
+
+			if (wasSuspected) {
+				emitEvent(out, PeerRefuted{.node = NodeInfo{.id = ack.responder.id, .gen = peer.generation}});
+			}
+		}
+	}
+
+	if (maybePeer.isSome() || matchedLocalProbe || trust == SenderTrust::ClusterMember) {
+		applyGossip(ack.gossip, nowMs, out);
+		mergeSamples(ack.sample, nowMs);
+	}
+}
+
+
+void
+TribeEngine::handleNack(NackMessage const& nack) noexcept {
+	if (_pendingProbe.active && _pendingProbe.indirectPhase
+		&& _pendingProbe.seqNo == nack.seqNo && _pendingProbe.targetId == nack.targetId) {
+		_pendingProbe.nacksReceived += 1U;
+	}
+}
+
+
+void
+TribeEngine::handleLeave(LeaveMessage const& leaveMsg, TimestampMs nowMs, StepOutput& out) noexcept {
+	if (leaveMsg.nodeInfo.id == _model.self().id) {
+		return;
+	}
+
+	markPeerDeadOrLeft(leaveMsg.nodeInfo.id, leaveMsg.nodeInfo.gen, true, nowMs, out);
+}
+
+
+void
+TribeEngine::handleBroadcast(BroadcastMessage const& bcast,
+							 Address const& srcAddress,
+							 TimestampMs nowMs) noexcept {
+	if (!_model.params().isPromiscuous || bcast.nodeInfo.id == _model.self().id) {
+		return;
+	}
+	if (isTombstoned(bcast.nodeInfo.id, bcast.nodeInfo.gen)) {
+		return;
+	}
+
+	if (auto maybePeer = _model.findMember(bcast.nodeInfo.id); maybePeer) {
+		if (bcast.nodeInfo.gen >= (*maybePeer).generation) {
+			_model.updatePeerGeneration(bcast.nodeInfo.id, bcast.nodeInfo.gen, _model.params().ttl, nowMs);
+		}
+
+		return;
+	}
+
+	if (!srcAddress.empty() && (_selfAddress.empty() || srcAddress != _selfAddress)) {
+		static_cast<void>(_model.addSeed(srcAddress, generateToken(), bcast.nodeInfo.id, 0, nowMs));
+	}
+}
+
+
+void
+TribeEngine::advancePendingProbe(TimestampMs nowMs, StepOutput& out) noexcept {
+	if (!_pendingProbe.active || nowMs < _pendingProbe.deadlineMs) {
+		return;
+	}
+
+	if (!_pendingProbe.indirectPhase) {
+		// Direct probe timed out: select up to indirectProbeCount healthy helpers for PingReq.
+		auto const k       = _model.params().indirectProbeCount;
+		auto const members = _model.members();
+		auto const count   = members.size();
+		uint32     sent    = 0;
+
+		if (k > 0 && count > 1) {
+			auto const start = static_cast<ArrayView<MemberEntry const>::size_type>(nextRandom() % count);
+			for (ArrayView<MemberEntry const>::size_type offset = 0; offset < count && sent < k; ++offset) {
+				auto const& helper = members[(start + offset) % count];
+				if (helper.id == _pendingProbe.targetId || !TribeModel::isHealthy(helper.peer)) {
+					continue;
+				}
+
+				emitSend(out, helper.peer.address, PingRequestMessage{
+						.seqNo         = _pendingProbe.seqNo,
+						.origin        = _model.self(),
+						.targetId      = _pendingProbe.targetId,
+						.targetAddress = _pendingProbe.targetAddress,
+						.gossip        = packGossip(),
+				});
+				++sent;
+			}
+		}
+
+		if (sent > 0) {
+			_pendingProbe.indirectPhase    = true;
+			_pendingProbe.helpersContacted = sent;
+			_pendingProbe.nacksReceived    = 0;
+			_pendingProbe.deadlineMs       = nowMs + (effectiveAckTimeoutMs() * 2U);
+
+			return;
+		}
+
+		// No helpers available: direct timeout directly triggers suspicion and LHM bump.
+		auto const failedTarget = _pendingProbe.targetId;
+		_pendingProbe.active    = false;
+		adjustLhm(1);
+		markPeerSuspected(failedTarget, _model.self().id, nowMs, out);
+
+		return;
+	}
+
+	// Indirect probe window expired with no Ack.
+	auto const failedTarget = _pendingProbe.targetId;
+	bool const missedNacks  = _pendingProbe.nacksReceived < _pendingProbe.helpersContacted;
+	_pendingProbe.active    = false;
+
+	if (missedNacks) {
+		adjustLhm(1);  // Lifeguard: missing expected NACKs implies local health degradation.
+	}
+	markPeerSuspected(failedTarget, _model.self().id, nowMs, out);
+}
+
+
+void
+TribeEngine::advancePendingRelays(TimestampMs nowMs, StepOutput& out) noexcept {
+	InplaceVector<PendingRelay, MaxPendingRelays>::size_type i = 0;
+	while (i < _relays.size()) {
+		if (nowMs >= _relays[i].deadlineMs) {
+			emitSend(out, _relays[i].originAddress, NackMessage{
+					.seqNo    = _relays[i].originSeqNo,
+					.targetId = _relays[i].targetId,
+			});
+
+			auto const lastIdx = _relays.size() - 1;
+			if (i != lastIdx) {
+				using std::swap;
+				swap(_relays.view()[i], _relays.view()[lastIdx]);
+			}
+			_relays.pop_back();
+		} else {
+			++i;
+		}
+	}
+}
+
+
+void
+TribeEngine::advanceSuspicions(TimestampMs nowMs, StepOutput& out) noexcept {
+	// Collect expired suspected peers first so forgetting peers does not invalidate iteration.
+	InplaceVector<NodeInfo, StepOutput::MaxEvents> expired{};
+	for (auto const& entry : _model.members()) {
+		if (TribeModel::isSuspected(entry.peer) && nowMs >= entry.peer.suspicion.deadlineMs) {
+			if (!expired.full()) {
+				static_cast<void>(expired.push_back(NodeInfo{.id = entry.id, .gen = entry.peer.generation}));
+			}
+		}
+	}
+
+	for (auto const& deadNode : expired) {
+		markPeerDeadOrLeft(deadNode.id, deadNode.gen, false, nowMs, out);
+	}
+}
+
+
+void
+TribeEngine::advanceSeedJoins(TimestampMs nowMs, StepOutput& out) noexcept {
+	// Proactively connect from passive seeds only up to targetPeers (preserving headroom up to maxPeers).
+	if (_model.members().size() >= _model.params().effectiveTargetPeers()) {
+		return;
+	}
+
+	// Prune exhausted seeds BEFORE emitting ConnectRequests so borrowed SeedToken views stay stable.
+	InplaceVector<Address, 16> exhaustedSeeds{};
+	for (auto const& entry : _model.seeds()) {
+		if (!entry.seed.rejected && entry.seed.ttl == 0 && nowMs >= entry.seed.retryAfterMs) {
+			if (!exhaustedSeeds.full()) {
+				static_cast<void>(exhaustedSeeds.push_back(entry.address));
+			}
+		}
+	}
+	for (auto const& addr : exhaustedSeeds) {
+		_model.forgetSeed(addr);
+	}
+
+	auto const sampleLimit = (_model.params().samplingRate > 0U) ? _model.params().samplingRate : 1U;
+	uint32     sent        = 0;
+
+	for (auto& entry : _model.seeds()) {
+		if (sent >= sampleLimit || out.directives.full()) {
+			break;
+		}
+		if (entry.seed.rejected || entry.seed.ttl == 0 || nowMs < entry.seed.retryAfterMs) {
+			continue;
+		}
+
+		emitSend(out, entry.address, ConnectRequest{
+				.nodeInfo = _model.self(),
+				.token    = entry.seed.token.view(),
+				.auth     = {},
+		});
+
+		entry.seed.ttl         -= 1U;
+		entry.seed.retryAfterMs = nowMs + _model.params().seedRetryMs;
+		++sent;
+	}
+}
+
+
+void
+TribeEngine::startNextProbe(TimestampMs nowMs, StepOutput& out) noexcept {
+	if (_pendingProbe.active || nowMs < _nextProbeAtMs || _model.members().empty()) {
+		return;
+	}
+
+	auto const maybeTargetId = nextProbeTarget();
+	if (!maybeTargetId) {
+		return;
+	}
+
+	auto const maybePeer = _model.findMember(*maybeTargetId);
+	if (!maybePeer) {
+		return;
+	}
+
+	auto const seq = ++_seqCounter;
+	_pendingProbe  = PendingProbe{
+			.active        = true,
+			.indirectPhase = false,
+			.seqNo         = seq,
+			.targetId      = *maybeTargetId,
+			.targetAddress = (*maybePeer).address,
+			.deadlineMs    = nowMs + effectiveAckTimeoutMs(),
+	};
+	_nextProbeAtMs = nowMs + effectiveProbeIntervalMs();
+
+	emitSend(out, (*maybePeer).address, PingMessage{
+			.seqNo    = seq,
+			.origin   = _model.self(),
+			.targetId = *maybeTargetId,
+			.gossip   = packGossip(*maybeTargetId),
+			.sample   = packSample(*maybeTargetId),
+	});
+}
+
+
+Result<void, Error>
+TribeEngine::addSeed(Address const& address, TimestampMs nowMs) noexcept {
+	return _model.addSeed(address, generateToken(), none, 0, nowMs);
+}
+
+
+Optional<TimestampMs>
+TribeEngine::nextDeadlineMs() const noexcept {
+	if (_leaving) {
+		return none;
+	}
+
+	Optional<TimestampMs> next{none};
+
+	if (_pendingProbe.active) {
+		updateMinDeadline(next, _pendingProbe.deadlineMs);
+	}
+
+	for (auto const& relay : _relays) {
+		updateMinDeadline(next, relay.deadlineMs);
+	}
+
+	for (auto const& entry : _model.members()) {
+		if (TribeModel::isSuspected(entry.peer)) {
+			updateMinDeadline(next, entry.peer.suspicion.deadlineMs);
+		}
+	}
+
+	if (!_model.members().empty()) {
+		updateMinDeadline(next, _nextProbeAtMs);
+	}
+
+	if (_model.members().size() < _model.params().effectiveTargetPeers()) {
+		for (auto const& entry : _model.seeds()) {
+			if (!entry.seed.rejected) {
+				updateMinDeadline(next, entry.seed.retryAfterMs);
+			}
+		}
+	}
+
+	return next;
+}
+
+
+Result<StepOutput, Error>
+TribeEngine::onMessage(TimestampMs nowMs,
+					   Address const& srcAddress,
+					   Message const& message,
+					   SenderTrust trust) noexcept {
+	StepOutput out{};
+	pruneTombstones(nowMs);
+
+	struct Visitor {
+		TribeEngine&   engine;
+		Address const& src;
+		SenderTrust    senderTrust;
+		TimestampMs    now;
+		StepOutput&    output;
+
+		void operator() (ConnectRequest const& m) const noexcept {
+			engine.handleConnectRequest(m, src, senderTrust, now, output);
+		}
+		void operator() (ConnectResponseAck const& m) const noexcept {
+			engine.handleConnectAck(m, src, now, output);
+		}
+		void operator() (ConnectResponseRedirect const& m) const noexcept {
+			engine.handleConnectRedirect(m, src, now);
+		}
+		void operator() (ConnectResponseRejected const&) const noexcept {
+			engine.handleConnectRejected(src);
+		}
+		void operator() (PingMessage const& m) const noexcept {
+			engine.handlePing(m, src, senderTrust, now, output);
+		}
+		void operator() (PingRequestMessage const& m) const noexcept {
+			engine.handlePingRequest(m, src, senderTrust, now, output);
+		}
+		void operator() (AckMessage const& m) const noexcept {
+			engine.handleAck(m, senderTrust, now, output);
+		}
+		void operator() (NackMessage const& m) const noexcept {
+			engine.handleNack(m);
+		}
+		void operator() (LeaveMessage const& m) const noexcept {
+			engine.handleLeave(m, now, output);
+		}
+		void operator() (BroadcastMessage const& m) const noexcept {
+			engine.handleBroadcast(m, src, now);
+		}
+	};
+
+	std::visit(Visitor{*this, srcAddress, trust, nowMs, out}, message);
+
+	return Ok(mv(out));
+}
+
+
+Result<StepOutput, Error>
+TribeEngine::onTick(TimestampMs nowMs) noexcept {
+	StepOutput out{};
+	if (_leaving) {
+		return Ok(mv(out));
+	}
+
+	pruneTombstones(nowMs);
+	advancePendingRelays(nowMs, out);
+	advancePendingProbe(nowMs, out);
+	advanceSuspicions(nowMs, out);
+	advanceSeedJoins(nowMs, out);
+	startNextProbe(nowMs, out);
+
+	return Ok(mv(out));
+}
+
+
+Result<StepOutput, Error>
+TribeEngine::leave(TimestampMs /*nowMs*/) noexcept {
+	StepOutput out{};
+	_leaving             = true;
+	_pendingProbe.active = false;
+	_relays.clear();
+
+	enqueueGossip(GossipItem{
+			.kind = GossipKind::Left,
+			.node = _model.self(),
+			.from = _model.self().id,
+	});
+
+	for (auto const& entry : _model.members()) {
+		if (TribeModel::isDead(entry.peer)) {
+			continue;
+		}
+		emitSend(out, entry.peer.address, LeaveMessage{.nodeInfo = _model.self()});
+	}
+
+	return Ok(mv(out));
+}
+
+
+Result<TribeEngine, Error>
+makeTribeEngine(MemoryManager& memManager,
+				NodeInfo self,
+				Address selfAddress,
+				MembershipSettings const& settings,
+				uint64 rngSeed) noexcept {
+	auto maybeModel = makeTribeModel(memManager, self, settings);
+	if (!maybeModel) {
+		return maybeModel.moveError();
+	}
+
+	auto maybeTombstones = makeVector<TombstoneEntry>(memManager, settings.maxTombstones);
+	if (!maybeTombstones) {
+		return maybeTombstones.moveError();
+	}
+
+	auto maybeGossip = makeVector<GossipQueueEntry>(memManager, settings.maxGossipEntries);
+	if (!maybeGossip) {
+		return maybeGossip.moveError();
+	}
+
+	auto maybeRing = makeVector<NodeID>(memManager, settings.maxPeers);
+	if (!maybeRing) {
+		return maybeRing.moveError();
+	}
+
+	return Ok(TribeEngine{
+			maybeModel.moveResult(),
+			selfAddress,
+			maybeTombstones.moveResult(),
+			maybeGossip.moveResult(),
+			maybeRing.moveResult(),
+			rngSeed,
+	});
+}
+
+
+Result<TribeEngine, Error>
+makeTribeEngine(NodeInfo self,
+				Address selfAddress,
+				MembershipSettings const& settings,
+				uint64 rngSeed) noexcept {
+	return makeTribeEngine(getSystemHeapMemoryManager(), self, selfAddress, settings, rngSeed);
 }
 
 }  // End of namespace tribe
