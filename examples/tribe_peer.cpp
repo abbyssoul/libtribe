@@ -18,6 +18,9 @@
  *	@file		examples/tribe_peer.cpp
  *	@brief		Driver combining TribeEngine, standalone Asio, libclime, libkvic and HMAC-SHA256
  ******************************************************************************/
+#include "datagramSocket.hpp"
+#include "hmacSha256.hpp"
+
 #include "tribe/ostream.hpp"
 #include "tribe/protocol/messageParser.hpp"
 #include "tribe/protocol/messageWriter.hpp"
@@ -26,13 +29,11 @@
 #include <clime/parser.hpp>
 #include <kvic/kvic.hpp>
 #include <solace/byteBuffer.hpp>
-#include <solace/hashing/sha2.hpp>
 #include <solace/inplaceVector.hpp>
 #include <solace/output_utils.hpp>
 #include <solace/version.hpp>
 
 #include <asio/io_context.hpp>
-#include <asio/ip/udp.hpp>
 #include <asio/signal_set.hpp>
 #include <asio/steady_timer.hpp>
 
@@ -46,14 +47,18 @@
 
 using namespace Solace;
 using namespace tribe;
+using namespace tribe::example;
 
 
 namespace /* anonymous */ {
 
 Version const         AppVersion{0, 1, 0};
 constexpr std::size_t MaxCliSeeds       = 16;
-constexpr std::size_t HmacTagSize       = 32;
-constexpr std::size_t MaxWireDatagram   = Gossip::MaxMessageSize + HmacTagSize;
+
+/// Batches to receive before timers and signals get their turn.
+constexpr std::size_t MaxBatchesInARow  = 4;
+/// Time between two looks at what the socket lost.
+constexpr std::chrono::seconds LossReportPeriod{10};
 
 /// Driver-owned configuration loaded from optional libkvic .cfg file and overridden by libclime CLI flags.
 struct PeerConfig {
@@ -75,105 +80,13 @@ struct PeerConfig {
 	uint32                              seedRetryMs{500};
 	uint32                              maxBootstrapBackoffMs{10000};
 	uint32                              durationMs{0};
+	SocketSettings                      socket{};
 	bool                                allowRedirect{true};
 	bool                                promiscuous{true};
 	bool                                allowJoin{true};
 	bool                                noLeave{false};
 	InplaceVector<Address, MaxCliSeeds> seeds{};
 };
-
-
-/// Compute RFC 2104 HMAC-SHA256 over @p payload using @p key (using libsolace's built-in Sha256).
-ByteBuffer<HmacTagSize>
-computeHmacSha256(MemoryView key, MemoryView payload) {
-	constexpr std::size_t BlockSize = 64;
-	byte                  keyBlock[BlockSize]{};
-
-	if (key.size() > BlockSize) {
-		hashing::Sha256 kh;
-		kh.update(key);
-		auto const digest = kh.digest();
-		for (std::size_t i = 0; i < HmacTagSize; ++i) {
-			keyBlock[i] = digest.view()[i];
-		}
-	} else {
-		for (std::size_t i = 0; i < key.size(); ++i) {
-			keyBlock[i] = key[i];
-		}
-	}
-
-	byte ipad[BlockSize]{};
-	byte opad[BlockSize]{};
-	for (std::size_t i = 0; i < BlockSize; ++i) {
-		ipad[i] = static_cast<byte>(keyBlock[i] ^ 0x36U);
-		opad[i] = static_cast<byte>(keyBlock[i] ^ 0x5CU);
-	}
-
-	hashing::Sha256 inner;
-	inner.update(wrapMemory(ipad, BlockSize));
-	inner.update(payload);
-	auto const innerDigest = inner.digest();
-
-	hashing::Sha256 outer;
-	outer.update(wrapMemory(opad, BlockSize));
-	outer.update(innerDigest.view());
-	auto const outerDigest = outer.digest();
-
-	return ByteBuffer<HmacTagSize>{outerDigest.view()};
-}
-
-
-bool
-constantTimeEquals(MemoryView lhs, MemoryView rhs) noexcept {
-	if (lhs.size() != rhs.size()) {
-		return false;
-	}
-	byte diff = 0;
-	for (MemoryView::size_type i = 0; i < lhs.size(); ++i) {
-		diff |= static_cast<byte>(lhs[i] ^ rhs[i]);
-	}
-
-	return diff == 0;
-}
-
-
-asio::ip::udp::endpoint
-toAsioEndpoint(Address const& addr) {
-	if (addr.isIPv6()) {
-		asio::ip::address_v6::bytes_type raw{};
-		for (std::size_t i = 0; i < Address::IPv6Length; ++i) {
-			raw[i] = addr.bytes[i];
-		}
-
-		return {asio::ip::make_address_v6(raw), addr.port};
-	}
-
-	asio::ip::address_v4::bytes_type raw{};
-	for (std::size_t i = 0; i < Address::IPv4Length; ++i) {
-		raw[i] = addr.bytes[i];
-	}
-
-	return {asio::ip::make_address_v4(raw), addr.port};
-}
-
-
-Address
-fromAsioEndpoint(asio::ip::udp::endpoint const& ep) noexcept {
-	auto const ip = ep.address();
-	if (ip.is_v6()) {
-		auto const raw = ip.to_v6().to_bytes();
-		byte       octets[Address::IPv6Length]{};
-		for (std::size_t i = 0; i < Address::IPv6Length; ++i) {
-			octets[i] = raw[i];
-		}
-
-		return makeIPv6Address(octets, ep.port());
-	}
-
-	auto const raw = ip.to_v4().to_bytes();
-
-	return makeIPv4Address(raw[0], raw[1], raw[2], raw[3], ep.port());
-}
 
 
 /// Load base defaults from a libkvic config file; backing storage is returned in @p storage so views stay alive.
@@ -211,6 +124,9 @@ loadConfigFile(StringView path, std::string& storage, PeerConfig& config) {
 	if (auto v = cfg.getAs<uint32>("sample"); v)           { config.samplingRate = *v; }
 	if (auto v = cfg.getAs<uint32>("seed-retry-ms"); v)    { config.seedRetryMs = *v; }
 	if (auto v = cfg.getAs<uint32>("duration-ms"); v)      { config.durationMs = *v; }
+	if (auto v = cfg.getAs<uint32>("receive-buffer"); v)   { config.socket.receiveBufferBytes = *v; }
+	if (auto v = cfg.getAs<uint32>("send-buffer"); v)      { config.socket.sendBufferBytes = *v; }
+	if (auto v = cfg.getAs<bool>("batch-calls"); v)        { config.socket.useBatchCalls = *v; }
 	if (auto v = cfg.getAs<bool>("allow-redirect"); v)     { config.allowRedirect = *v; }
 	if (auto v = cfg.getAs<bool>("promiscuous"); v)        { config.promiscuous = *v; }
 	if (auto v = cfg.getAs<bool>("allow-join"); v)         { config.allowJoin = *v; }
@@ -236,23 +152,21 @@ class AsioTribeNode {
 public:
 	AsioTribeNode(asio::io_context& io,
 				  Address const& bindAddr,
+				  SocketSettings const& socketSettings,
 				  MembershipSettings const& settings,
 				  NodeInfo selfInfo,
 				  StringView clusterSecret,
 				  bool sendLeaveOnStop,
 				  InplaceVector<Address, MaxCliSeeds> const& initialSeeds)
-		: _socket{io}
+		: _socket{io, bindAddr, socketSettings}
 		, _deadlineTimer{io}
+		, _lossTimer{io}
 		, _startTime{std::chrono::steady_clock::now()}
 		, _clusterId{settings.clusterId}
 		, _clusterSecret{clusterSecret}
+		, _boundAddress{_socket.localAddress()}
+		, _wantedReceiveBuffer{socketSettings.receiveBufferBytes}
 		, _sendLeaveOnStop{sendLeaveOnStop} {
-		auto const ep = toAsioEndpoint(bindAddr);
-		_socket.open(ep.protocol());
-		_socket.set_option(asio::ip::udp::socket::reuse_address(true));
-		_socket.bind(ep);
-		_boundAddress = fromAsioEndpoint(_socket.local_endpoint());
-
 		auto const rngSeed = (static_cast<uint64>(selfInfo.id.value) << 32U) ^ _boundAddress.port ^ 0x517CC1B727220A95ULL;
 		auto maybeEngine = makeTribeEngine(selfInfo, _boundAddress, settings, rngSeed);
 		if (!maybeEngine) {
@@ -276,12 +190,21 @@ public:
 				  << " targetPeers=" << _engine.model().params().effectiveTargetPeers()
 				  << " bootstraps=" << _engine.bootstraps().size()
 				  << " auth=" << (_clusterSecret.empty() ? "open" : "hmac-sha256")
+				  << " receiveBuffer=" << _socket.receiveBufferBytes()
+				  << " sendBuffer=" << _socket.sendBufferBytes()
 				  << std::endl;
+		if (_socket.receiveBufferBytes() < _wantedReceiveBuffer) {
+			std::cerr << "[WARN] The system limits the receive buffer to " << _socket.receiveBufferBytes()
+					  << " bytes instead of " << _wantedReceiveBuffer
+					  << ". Bursts can get lost: raise net.core.rmem_max on Linux\n";
+		}
 
 		startReceive();
+		armLossTimer();
 		auto const out = _engine.onTick(nowMs());
 		if (out) {
 			executeStep(*out);
+			_socket.flush();
 		}
 		armTimer();
 	}
@@ -292,11 +215,13 @@ public:
 		}
 		_stopping = true;
 		_deadlineTimer.cancel();
+		_lossTimer.cancel();
 
 		if (_sendLeaveOnStop) {
 			auto const out = _engine.leave(nowMs());
 			if (out) {
 				executeStep(*out);
+				_socket.flush();
 				std::cout << "[LEAVE] node=" << _engine.self().id.value
 						  << " notified=" << (*out).directives.size() << std::endl;
 			}
@@ -305,8 +230,8 @@ public:
 					  << " exiting without LeaveMessage" << std::endl;
 		}
 
-		asio::error_code ec;
-		_socket.close(ec);
+		reportTraffic();
+		_socket.close();
 	}
 
 private:
@@ -316,14 +241,15 @@ private:
 		return static_cast<TimestampMs>(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count());
 	}
 
+	/// Encode a datagram into the batch of the socket. The caller has to flush it.
 	void sendDatagram(SendDatagram const& dir) {
 		if (dir.destination.empty()) {
 			return;
 		}
 
-		ByteBuffer<MaxWireDatagram> outBuf{};
-		ByteWriter                  writer{outBuf};
-		MessageWriter               msgWriter{writer, _clusterId};
+		auto          buffer = _socket.nextDatagram();
+		ByteWriter    writer{buffer};
+		MessageWriter msgWriter{writer, _clusterId};
 		if (auto const res = msgWriter.write(dir.message); !res) {
 			std::cerr << "[WARN] Encode failed: " << res.getError() << '\n';
 
@@ -331,7 +257,7 @@ private:
 		}
 
 		if (!_clusterSecret.empty()) {
-			auto const tag = computeHmacSha256(_clusterSecret.view(), outBuf.data());
+			auto const tag = computeHmacSha256(_clusterSecret.view(), writer.viewWritten());
 			if (auto const res = writer.write(tag.data()); !res) {
 				std::cerr << "[WARN] Failed to append HMAC tag: " << res.getError() << '\n';
 
@@ -339,13 +265,58 @@ private:
 			}
 		}
 
-		auto const       written = outBuf.data();
-		asio::error_code ec;
-		_socket.send_to(asio::buffer(written.dataAddress(), written.size()),
-						toAsioEndpoint(dir.destination), 0, ec);
-		if (ec) {
-			std::cerr << "[WARN] send_to(" << dir.destination << ") failed: " << ec.message() << '\n';
+		_socket.enqueue(dir.destination, writer.viewWritten().size());
+	}
+
+	/// What was lost, or nothing: one line for each datagram would make it worse.
+	void reportLosses() {
+		auto const& now     = _socket.counters();
+		auto const  dropped = _socket.kernelDrops().orElse(0U);
+		if (dropped != _reportedDrops) {
+			std::cerr << "[WARN] node=" << _engine.self().id.value
+					  << " receive buffer full, datagrams lost: " << (dropped - _reportedDrops) << '\n';
 		}
+		if (now.sendBufferFull != _reported.sendBufferFull) {
+			std::cerr << "[WARN] node=" << _engine.self().id.value << " send buffer full, datagrams not sent: "
+					  << (now.sendBufferFull - _reported.sendBufferFull) << '\n';
+		}
+		if (now.sendErrors != _reported.sendErrors) {
+			std::cerr << "[WARN] node=" << _engine.self().id.value << " datagrams not sent: "
+					  << (now.sendErrors - _reported.sendErrors) << ", last: " << now.lastSendError.message() << '\n';
+		}
+		_reported      = now;
+		_reportedDrops = dropped;
+	}
+
+	void reportTraffic() {
+		reportLosses();
+		auto const& total = _socket.counters();
+		std::cout << "[NET] node=" << _engine.self().id.value
+				  << " received=" << total.received
+				  << " receiveCalls=" << total.receiveCalls
+				  << " receiveErrors=" << total.receiveErrors
+				  << " oversized=" << total.oversized
+				  << " kernelDrops=";
+		if (auto const drops = _socket.kernelDrops(); drops) {
+			std::cout << *drops;
+		} else {
+			std::cout << "unknown";
+		}
+		std::cout << " sent=" << total.sent
+				  << " sendCalls=" << total.sendCalls
+				  << " sendBufferFull=" << total.sendBufferFull
+				  << " sendErrors=" << total.sendErrors << std::endl;
+	}
+
+	void armLossTimer() {
+		_lossTimer.expires_after(LossReportPeriod);
+		_lossTimer.async_wait([this](asio::error_code const& ec) {
+			if (ec || _stopping) {
+				return;
+			}
+			reportLosses();
+			armLossTimer();
+		});
 	}
 
 	void logEvents(StepOutput const& out) const {
@@ -400,10 +371,16 @@ private:
 
 		auto const maybeDeadline = _engine.nextDeadlineMs();
 		if (!maybeDeadline) {
+			_armedDeadline = none;
 			_deadlineTimer.cancel();
 
 			return;
 		}
+		// Setting a timer takes system calls, and most datagrams do not change the deadline.
+		if (_armedDeadline && *_armedDeadline == *maybeDeadline) {
+			return;
+		}
+		_armedDeadline = *maybeDeadline;
 
 		auto const targetTime = _startTime + std::chrono::milliseconds{*maybeDeadline};
 		_deadlineTimer.expires_at(targetTime);
@@ -412,40 +389,46 @@ private:
 				return;
 			}
 
+			_armedDeadline = none;
 			auto const out = _engine.onTick(nowMs());
 			if (out) {
 				executeStep(*out);
+				_socket.flush();
 			}
 			armTimer();
 		});
 	}
 
 	void startReceive() {
-		auto rxView = _rxBuf.storage();
-		_socket.async_receive_from(
-				asio::buffer(rxView.dataAddress(), rxView.size()),
-				_rxSender,
-				[this](asio::error_code const& ec, std::size_t bytesReceived) {
-					if (ec) {
-						if (!_stopping && ec != asio::error::operation_aborted) {
-							std::cerr << "[WARN] receive error: " << ec.message() << '\n';
-							startReceive();
-						}
+		_socket.asyncWaitReadable([this](asio::error_code const& ec) {
+			if (_stopping || ec == asio::error::operation_aborted) {
+				return;
+			}
+			if (ec) {
+				std::cerr << "[WARN] waiting for datagrams failed: " << ec.message() << '\n';
+			}
 
-						return;
-					}
-
-					onDatagram(fromAsioEndpoint(_rxSender), bytesReceived);
-					if (!_stopping) {
-						startReceive();
-					}
-				});
+			receiveBatches();
+			startReceive();
+		});
 	}
 
-	void onDatagram(Address const& srcAddr, std::size_t bytesReceived) {
-		_rxBuf.resetSize(bytesReceived);
-		auto        payload = _rxBuf.data();
-		SenderTrust trust   = SenderTrust::ClusterMember;
+	void receiveBatches() {
+		for (std::size_t i = 0; i < MaxBatchesInARow; ++i) {
+			auto const now   = nowMs();
+			auto const count = _socket.receive([this, now](Address const& source, MemoryView datagram) {
+				onDatagram(now, source, datagram);
+			});
+			_socket.flush();
+			if (count < DatagramSocket::BatchSize) {
+				break;
+			}
+		}
+		armTimer();
+	}
+
+	void onDatagram(TimestampMs now, Address const& srcAddr, MemoryView payload) {
+		SenderTrust trust = SenderTrust::ClusterMember;
 
 		if (!_clusterSecret.empty()) {
 			if (payload.size() <= HmacTagSize) {
@@ -475,24 +458,26 @@ private:
 					  << " alt=" << redir.altAddress << std::endl;
 		}
 
-		auto const out = _engine.onMessage(nowMs(), srcAddr, *maybeMsg, trust);
+		auto const out = _engine.onMessage(now, srcAddr, *maybeMsg, trust);
 		if (out) {
 			executeStep(*out);
 		}
-		armTimer();
 	}
 
 private:
-	asio::ip::udp::socket                 _socket;
+	DatagramSocket                        _socket;
 	asio::steady_timer                    _deadlineTimer;
+	asio::steady_timer                    _lossTimer;
 	std::chrono::steady_clock::time_point _startTime;
 	GroupID                               _clusterId{};
 	StringView                            _clusterSecret{};
 	TribeEngine                           _engine;
 	MessageParser                         _parser{};
 	Address                               _boundAddress{};
-	ByteBuffer<MaxWireDatagram>           _rxBuf{};
-	asio::ip::udp::endpoint               _rxSender{};
+	Optional<TimestampMs>                 _armedDeadline{};
+	SocketCounters                        _reported{};
+	uint32                                _reportedDrops{0};
+	uint32                                _wantedReceiveBuffer{0};
 	bool                                  _sendLeaveOnStop{true};
 	bool                                  _stopping{false};
 };
@@ -563,6 +548,15 @@ main(int argc, char const* argv[]) {
 										 &config.ackTimeoutMs},
 										{{"k", "sample"}, "Peer samples piggybacked per message (default: 3)",
 										 &config.samplingRate},
+										{{"R", "receive-buffer"}, "Bytes of the socket's receive buffer, 0 = system default "
+																  "(default: 4 MiB)",
+										 &config.socket.receiveBufferBytes},
+										{{"S", "send-buffer"}, "Bytes of the socket's send buffer, 0 = system default "
+															   "(default: 1 MiB)",
+										 &config.socket.sendBufferBytes},
+										{{"B", "batch-calls"}, "Receive and send many datagrams with one system call, "
+															   "if the system can (default: true)",
+										 &config.socket.useBatchCalls},
 										{{"r", "allow-redirect"}, "Redirect joins when at peer capacity",
 										 &config.allowRedirect},
 										{{"P", "promiscuous"}, "Accept discovered/redirected/sampled seeds",
@@ -625,6 +619,7 @@ main(int argc, char const* argv[]) {
 		AsioTribeNode    node{
 				io,
 				*maybeBind,
+				config.socket,
 				settings,
 				NodeInfo{.id = {.value = config.nodeId}, .gen = startGen},
 				config.clusterSecret,

@@ -9,6 +9,7 @@ Verifies:
 4. Peer 3 exits without LeaveMessage (--no-leave), and Peer 2 detects the crash via SWIM + Lifeguard
    (Alive -> Suspected -> Dead -> removed).
 5. Peer 2 exits gracefully with LeaveMessage, and Peer 1 records PeerLeft + PeerRemoved immediately.
+6. Peer 1 uses one system call for each datagram, the others batches. None of them loses datagrams.
 """
 import os
 import re
@@ -53,6 +54,7 @@ def main() -> int:
             f"allow-redirect: true\n"
             f"promiscuous: true\n"
             f"duration-ms: 4800\n"
+            f"batch-calls: false\n"
         )
 
     try:
@@ -147,6 +149,12 @@ def main() -> int:
     check("[LEAVE] node=2" in out2, "Peer 2 sent graceful Leave")
     check("[STATE] node=1 peer=2 Alive->Left" in out1, "Peer 1 received graceful Leave from Peer 2")
     check("[MEMBER-] node=1 peer=2" in out1, "Peer 1 removed gracefully departed Peer 2")
+
+    # 5. Batched and single system calls work together, and nothing was lost.
+    for name, out in (("Peer 1", out1), ("Peer 2", out2), ("Peer 3", out3)):
+        net = re.search(r"\[NET\] .* received=(\d+) .* kernelDrops=(\w+) sent=(\d+) .* sendErrors=(\d+)", out)
+        check(net is not None and int(net[1]) > 0 and int(net[3]) > 0, f"{name} reported its traffic")
+        check(net is not None and net[2] in ("0", "unknown") and net[4] == "0", f"{name} lost no datagrams")
 
     if not all_ok:
         print("--- peer1 stdout ---\n" + out1, file=sys.stderr)

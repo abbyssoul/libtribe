@@ -1,6 +1,6 @@
 # Plan: a cluster of 1,000,000 peers
 
-**Status:** plan of 28 December 2026. Steps 1, 2 and 3 are done, see [Baseline](#baseline) and [Step 3](#3-an-overlay-that-heals-done). Steps 4–7 are open.
+**Status:** plan of 28 December 2026. Steps 1, 2 and 3 are done, see [Baseline](#baseline) and [Step 3](#3-an-overlay-that-heals-done). [Step 5](#5-a-driver-for-production) has begun. Steps 4, 6 and 7 are open.
 
 **The goal** is a cluster of 1,000,000 nodes in total, with 100,000 on the way. A node never holds the whole cluster. It
 holds a partial view, whose size is set by the memory it can spare. So the cost of a node must depend on the size of its
@@ -188,12 +188,14 @@ most of its time on clients that had given up.
 
 `examples/tribe_peer.cpp` is the reference, so its limits get copied:
 
-- **Batches:** one system call for each datagram now. Use `recvmmsg` and `sendmmsg`, and read until the socket is empty.
-- **Buffers:** the default receive buffer is 208 KiB. A burst is lost, and lost probes look like dead peers. Set
-  `SO_RCVBUF`, and report the drops the kernel counted.
+- **Batches (done):** `recvmmsg` and `sendmmsg` move up to 64 datagrams with one system call on Linux. Other systems still
+  use one call for each. Timers and signals get their turn after 4 batches. See `examples/datagramSocket.hpp`.
+- **Buffers (done):** the driver asks for 4 MiB to receive and 1 MiB to send (`--receive-buffer`, `--send-buffer`), and
+  warns if the system grants less to receive. It reports what the kernel dropped every 10 s, and all counters at the end.
+  **Raise `net.core.rmem_max`**, or the kernel silently keeps 208 KiB, see [below](#what-buffers-and-batches-changed).
+- **Sending never waits (done):** what does not fit into a full socket is dropped and counted.
 - **Logging must not stop the protocol.** Events are written to stdout with `std::endl`. When nobody read apsiod's log, it
   stopped for all clients. Here the node would be declared dead. Use a queue that discards.
-- **Sending must not wait** for a full socket.
 - **HMAC** takes 1.6 µs for a full ping with libsolace's `Sha256`, in each direction. Keep the prepared key, and use the
   processor's SHA instructions.
 - **Metrics:** members, seeds, rumours that wait, probes that failed, local health, and drops.
@@ -201,6 +203,36 @@ most of its time on clients that had given up.
   `leave()` does not reach all of them, and the driver can miss `PeerDead`. Let the driver ask for the rest.
 
 **Done when** a node takes 500,000 pings/s on one core, and a log that nobody reads changes nothing.
+
+#### What buffers and batches changed
+
+One `tribe_peer` on one core, pings with 8 rumours and no HMAC through the loopback device, sent by `tribe_flood`. All pings
+of a burst are sent at once, in a virtual machine with 4 processors. One run each:
+
+| Pings answered of a burst | 3,000 | 9,000 | 30,000 |
+| --- | --- | --- | --- |
+| Before | 18% | 15% | 5% |
+| Batches, `net.core.rmem_max` at its default of 208 KiB | 27% | 22% | 6% |
+| Batches, and a buffer of 4 MiB | 100% | 100% | 45% |
+
+- **The buffer is what helps in a storm**, not the batches. The kernel counts about 960 bytes for a small datagram and
+  2,300 for the largest, so 208 KiB hold 444 of the small ones and 185 of the largest.
+- **Batches save 10% to 20% of the processor cycles** for a ping and its `Ack`: about 8,500 instead of 10,000 at 100,000
+  pings/s. With HMAC it is about 4%. Entering the kernel was the smaller part: about two thirds of the cycles are spent on
+  the way of each datagram through the kernel, and none of its functions takes more than 6%.
+- **500,000 pings/s are not reached.** One core answered 440,000 to 470,000/s at best, against 360,000 to 390,000/s before,
+  and 110,000 to 230,000/s with HMAC. HMAC is the next thing to change. After that, decoding costs most in the program.
+- Do not make the buffer much larger: pings that wait for longer than `ackTimeoutMs` are answered for nothing. 4 MiB hold
+  about 8,700 small datagrams, or some 20 ms of work.
+- Compare cycles, not pings/s: the clock of a notebook changes with its temperature, and results differed by a factor of 2.
+
+```shell
+sudo sysctl -w net.core.rmem_max=4194304
+make flood
+build/Release/bin/tribe_peer --bind 127.0.0.1:5670
+build/Release/bin/tribe_flood --target 127.0.0.1:5670 --burst 9000
+build/Release/bin/tribe_flood --target 127.0.0.1:5670 --seconds 5
+```
 
 ### 6. Version 2 of the wire format
 

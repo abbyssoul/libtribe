@@ -55,5 +55,8 @@ Apply them to library code, examples and tests. Keep changes local and require C
   Try `--delay-ms 50` as well: with 10 ms, a storm of join requests and most one-sided links do not show.
   Run one at a time, it uses all cores. The order in which datagrams of one step arrive must stay random: sorted by
   sender, the cluster looked better at finding deaths than it is.
+- The driver in `examples/` gets copied, so it must never wait: not to receive, and not to send. Measure it with
+  `make flood` and `build/Release/bin/tribe_flood`, in processor cycles for each ping (`perf stat`), as the clock changes.
+  `DatagramSocket` has two ways, batched calls and one call for each datagram: test both, only Linux uses the first.
 - Follow [CONTRIBUTING.md](CONTRIBUTING.md) for tests and checks: register new test files in `test/CMakeLists.txt`
   and run `make test` and `make codecheck`.

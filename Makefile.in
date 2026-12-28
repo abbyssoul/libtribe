@@ -20,7 +20,7 @@ ifdef CONAN_PROFILE
     CONAN_INSTALL_PROFILE = --profile:host "$(CONAN_PROFILE)"
 endif
 
-.PHONY: all build-config lib tests test examples simulator simulator-optimised install doc
+.PHONY: all build-config lib tests test examples simulator simulator-optimised flood flood-optimised install doc
 all: lib
 
 # Unreleased dependencies must be in the Conan cache first: see ci/export-deps.sh.
@@ -54,6 +54,13 @@ simulator:
 
 simulator-optimised: build-config
 	cmake --build $(BUILD_DIR) --target tribe_sim --parallel
+
+# A peer and a load generator to measure the driver with.
+flood:
+	$(MAKE) dbg= sanitize= coverage= profile= flood-optimised
+
+flood-optimised: build-config
+	cmake --build $(BUILD_DIR) --target tribe_peer tribe_flood --parallel
 
 install: lib
 	cmake --install $(BUILD_DIR)

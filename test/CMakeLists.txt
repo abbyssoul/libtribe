@@ -50,6 +50,13 @@ if(TRIBE_BUILD_EXAMPLES)
   add_executable(tribe_sim EXCLUDE_FROM_ALL scale/tribe_sim.cpp)
   target_link_libraries(tribe_sim PRIVATE tribe_scale libclime::libclime)
 
-  add_dependencies(test_${PROJECT_NAME} tribe_sim)
+  # Sends load to a real tribe_peer, through the same socket.
+  add_executable(tribe_flood EXCLUDE_FROM_ALL scale/tribe_flood.cpp)
+  target_link_libraries(tribe_flood PRIVATE tribe_driver libclime::libclime Threads::Threads)
+
+  target_sources(test_${PROJECT_NAME} PRIVATE test_datagramSocket.cpp)
+  target_link_libraries(test_${PROJECT_NAME} tribe_driver)
+
+  add_dependencies(test_${PROJECT_NAME} tribe_sim tribe_flood)
   add_test(NAME simulator_small_cluster COMMAND tribe_sim --nodes 200 --seconds 5 --join-seconds 1 --threads 2)
 endif()

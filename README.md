@@ -152,6 +152,15 @@ Two examples are built by `make examples`:
     --promiscuous --cluster-secret demo-secret
 ```
 
+`tribe_peer` asks for a receive buffer of 4 MiB, as datagrams of a burst are lost when it is full. Linux grants no more than
+`net.core.rmem_max`, which is 208 KiB by default. The peer warns about that when it starts:
+
+```shell
+sudo sysctl -w net.core.rmem_max=4194304
+```
+
+`make flood` builds `tribe_flood` as well, which sends pings to a running peer and counts the answers.
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/coding_convention.md](docs/coding_convention.md).
