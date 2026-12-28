@@ -131,14 +131,15 @@ struct GossipQueueEntry {
 
 /// In-flight direct/indirect probe state tracked by the local failure detector.
 struct PendingProbe {
-	bool           active{false};
-	bool           indirectPhase{false};
-	Solace::uint32 seqNo{0};
-	NodeID         targetId{};
-	Address        targetAddress{};
-	TimestampMs    deadlineMs{0};
-	Solace::uint32 helpersContacted{0};
-	Solace::uint32 nacksReceived{0};
+	bool                                                        active{false};
+	bool                                                        indirectPhase{false};
+	Solace::uint32                                              seqNo{0};
+	NodeID                                                      targetId{};
+	Address                                                     targetAddress{};
+	TimestampMs                                                 deadlineMs{0};
+	Solace::uint32                                              helpersContacted{0};
+	Solace::uint32                                              nacksReceived{0};
+	Solace::InplaceVector<Address, Gossip::MaxSamplesPerPacket> sentSamples{};
 };
 
 /// In-flight indirect probe relay request being serviced for another peer.
@@ -257,6 +258,7 @@ public:
 
 private:
 	Solace::uint64 nextRandom() noexcept;
+	Solace::uint64 jitterDelayMs(Solace::uint64 baseMs) noexcept;
 	SeedToken      generateToken() noexcept;
 	Solace::uint16 gossipRetransmitLimit() const noexcept;
 	TimestampMs    computeSuspicionTimeoutMs(Solace::uint32 confirmations) const noexcept;
@@ -278,19 +280,27 @@ private:
 
 	void enqueueGossip(GossipItem const& item) noexcept;
 	GossipList packGossip(Solace::Optional<NodeID> buddyTarget = Solace::none) noexcept;
-	SampleList packSample(Solace::Optional<NodeID> excludeId = Solace::none) noexcept;
+	SampleList packSample(Solace::Optional<NodeID> excludeId = Solace::none,
+						  bool preferActive = false,
+						  Solace::InplaceVector<Address, Gossip::MaxSamplesPerPacket>* outSentSeeds = nullptr) noexcept;
 
-	void mergeSamples(SampleList const& samples, TimestampMs nowMs) noexcept;
+	void mergeSamples(
+			SampleList const& samples,
+			TimestampMs nowMs,
+			Solace::InplaceVector<Address, Gossip::MaxSamplesPerPacket> const* swapVictims = nullptr) noexcept;
 	void applyGossip(GossipList const& gossip,
 					 TimestampMs nowMs,
 					 StepOutput& out) noexcept;
 
 	/// Stop tracking a peer that is alive: no tombstone and no rumor.
 	void releasePeer(NodeID id, StepOutput& out) noexcept;
+	/// Pick a random alive active-view member's address (excluding @p excludeId), or empty if none.
+	Address pickRandomAliveMemberAddress(Solace::Optional<NodeID> excludeId = Solace::none) noexcept;
 	/// Let go of a random live peer, so that @p newcomer can take its place. None if the view has no headroom.
-	Solace::Optional<PeerSample> splitEdgeFor(Address const& newcomer, StepOutput& out) noexcept;
+	Solace::Optional<PeerSample> splitEdgeFor(Address const& newcomer, TimestampMs nowMs, StepOutput& out) noexcept;
 
 	void rebuildProbeRing() noexcept;
+	void prioritizeProbeTarget(NodeID id) noexcept;
 	Solace::Optional<NodeID> nextProbeTarget() noexcept;
 	void markPeerSuspected(NodeID id, NodeID accuserId, TimestampMs nowMs, StepOutput& out) noexcept;
 	void markPeerDeadOrLeft(NodeID id,

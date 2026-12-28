@@ -572,3 +572,141 @@ TEST_F(TestProtocol, nextDeadlineIsNeverInThePast) {
 		ASSERT_GT(*next, now) << "the driver would spin, step " << step;
 	}
 }
+
+
+TEST_F(TestProtocol, fullRelayTableAnswersWithNack) {
+	auto engine = makeEngine(MembershipSettings{.maxPeers = 4, .targetPeers = 2});
+
+	for (uint32 i = 0; i < TribeEngine::MaxPendingRelays; ++i) {
+		auto const out = engine.onMessage(100, remoteAddr, PingRequestMessage{
+				.seqNo         = 100U + i,
+				.origin        = peerNodeInfo,
+				.targetId      = NodeID{.value = 1000U + i},
+				.targetAddress = makeIPv4Address(10, 0, 2, static_cast<uint8>(i + 1U), 5670),
+		}).unwrap();
+		ASSERT_EQ(1U, out.directives.size());
+		EXPECT_TRUE(std::holds_alternative<PingMessage>(std::get<SendDatagram>(out.directives[0]).message));
+	}
+
+	// The 17th relay request must receive an immediate Nack instead of being dropped silently.
+	auto const overflow = engine.onMessage(100, remoteAddr, PingRequestMessage{
+			.seqNo         = 999U,
+			.origin        = peerNodeInfo,
+			.targetId      = NodeID{.value = 2000U},
+			.targetAddress = otherAddr,
+	}).unwrap();
+	ASSERT_EQ(1U, overflow.directives.size());
+	auto const& send = std::get<SendDatagram>(overflow.directives[0]);
+	EXPECT_EQ(remoteAddr, send.destination);
+	ASSERT_TRUE(std::holds_alternative<NackMessage>(send.message));
+	EXPECT_EQ(999U, std::get<NackMessage>(send.message).seqNo);
+	EXPECT_EQ(NodeID{.value = 2000U}, std::get<NackMessage>(send.message).targetId);
+}
+
+
+TEST_F(TestProtocol, oneSidedLinkRepairedOnConnectAckOverflowAndDirectPing) {
+	auto engine = makeEngine(MembershipSettings{.maxPeers = 1, .targetPeers = 1});
+
+	// Queue seed for node 2 and send ConnectRequest.
+	ASSERT_TRUE(engine.addSeed(remoteAddr, 0).isOk());
+	auto const tickOut = engine.onTick(0).unwrap();
+	ASSERT_EQ(1U, tickOut.directives.size());
+	auto const token = std::get<ConnectRequest>(std::get<SendDatagram>(tickOut.directives[0]).message).token;
+
+	// While ConnectRequest to node 2 is in flight, node 3 fills our only active slot.
+	ASSERT_TRUE(engine.onMessage(10, otherAddr, ConnectRequest{.nodeInfo = otherNodeInfo}).isOk());
+	ASSERT_TRUE(engine.model().membersFull());
+
+	// Late ConnectResponseAck from node 2 must emit Disconnect so node 2 does not keep a one-sided link.
+	auto const ackOut = engine.onMessage(20, remoteAddr, ConnectResponseAck{
+			.token = token,
+			.self  = peerNodeInfo,
+	}).unwrap();
+	ASSERT_EQ(1U, ackOut.directives.size());
+	auto const& disc = std::get<SendDatagram>(ackOut.directives[0]);
+	EXPECT_EQ(remoteAddr, disc.destination);
+	ASSERT_TRUE(std::holds_alternative<DisconnectMessage>(disc.message));
+	EXPECT_EQ(otherAddr, std::get<DisconnectMessage>(disc.message).altAddress);
+
+	// Direct member Ping (with non-empty sample) from non-member node 2 returns Ack + Disconnect
+	// without adding node 2 to our active view.
+	SampleList sample{};
+	ASSERT_TRUE(sample.push_back(PeerSample{
+			.node    = otherNodeInfo,
+			.address = otherAddr,
+			.age     = 0,
+	}).isOk());
+	auto const pingOut = engine.onMessage(30, remoteAddr, PingMessage{
+			.seqNo    = 42,
+			.origin   = peerNodeInfo,
+			.targetId = selfNodeInfo.id,
+			.sample   = sample,
+	}, SenderTrust::ClusterMember).unwrap();
+	EXPECT_EQ(1U, engine.model().members().size());
+	EXPECT_TRUE(engine.model().findMember(peerNodeInfo.id).isNone());
+	ASSERT_EQ(2U, pingOut.directives.size());
+	EXPECT_TRUE(std::holds_alternative<AckMessage>(std::get<SendDatagram>(pingOut.directives[0]).message));
+	EXPECT_TRUE(std::holds_alternative<DisconnectMessage>(std::get<SendDatagram>(pingOut.directives[1]).message));
+}
+
+
+TEST_F(TestProtocol, deadRumorForgetsSeedAndGossipSuspectPreservesAccuser) {
+	auto engine = makeEngine(MembershipSettings{.maxPeers = 4, .targetPeers = 2});
+	ASSERT_TRUE(engine.onMessage(0, remoteAddr, ConnectRequest{.nodeInfo = peerNodeInfo}).isOk());
+	ASSERT_TRUE(engine.onMessage(0, otherAddr, ConnectRequest{.nodeInfo = otherNodeInfo}).isOk());
+
+	// Learn node 9 as a passive seed via Alive gossip, then receive Dead rumor for node 9.
+	auto const deadAddr = makeIPv4Address(10, 0, 9, 9, 5670);
+	NodeInfo const node9{.id = {9}, .gen = 1};
+	GossipList aliveGossip{};
+	ASSERT_TRUE(aliveGossip.push_back(GossipItem{
+			.kind    = GossipKind::Alive,
+			.node    = node9,
+			.from    = peerNodeInfo.id,
+			.address = deadAddr,
+	}).isOk());
+	ASSERT_TRUE(engine.onMessage(100, remoteAddr, PingMessage{
+			.seqNo    = 1,
+			.origin   = peerNodeInfo,
+			.targetId = selfNodeInfo.id,
+			.gossip   = aliveGossip,
+	}).isOk());
+	ASSERT_TRUE(engine.model().findSeed(deadAddr).isSome());
+
+	GossipList deadGossip{};
+	ASSERT_TRUE(deadGossip.push_back(GossipItem{
+			.kind = GossipKind::Dead,
+			.node = node9,
+			.from = peerNodeInfo.id,
+	}).isOk());
+	ASSERT_TRUE(engine.onMessage(200, remoteAddr, PingMessage{
+			.seqNo    = 2,
+			.origin   = peerNodeInfo,
+			.targetId = selfNodeInfo.id,
+			.gossip   = deadGossip,
+	}).isOk());
+	EXPECT_TRUE(engine.model().findSeed(deadAddr).isNone());
+
+	// Receiving Suspect(peer 2, from=3) preserves from=3 in gossip queue (no echo confirmation).
+	GossipList suspectGossip{};
+	ASSERT_TRUE(suspectGossip.push_back(GossipItem{
+			.kind = GossipKind::Suspect,
+			.node = peerNodeInfo,
+			.from = otherNodeInfo.id,
+	}).isOk());
+	ASSERT_TRUE(engine.onMessage(300, otherAddr, PingMessage{
+			.seqNo    = 3,
+			.origin   = otherNodeInfo,
+			.targetId = selfNodeInfo.id,
+			.gossip   = suspectGossip,
+	}).isOk());
+
+	bool foundSuspect = false;
+	for (auto const& entry : engine.gossipQueue()) {
+		if (entry.item.node.id == peerNodeInfo.id && entry.item.kind == GossipKind::Suspect) {
+			foundSuspect = true;
+			EXPECT_EQ(otherNodeInfo.id, entry.item.from);
+		}
+	}
+	EXPECT_TRUE(foundSuspect);
+}

@@ -296,7 +296,19 @@ public:
 			Solace::uint16 age = 0,
 			TimestampMs retryAfterMs = 0) noexcept;
 
+	/// Insert or Cyclon-swap a candidate seed, replacing @p victim (or the oldest/rejected entry) when full.
+	bool replaceSeed(Address const& victim,
+					 Address const& address,
+					 SeedToken token,
+					 Solace::Optional<NodeID> knownId,
+					 Solace::uint16 age,
+					 TimestampMs retryAfterMs) noexcept;
+
+	/// Increment the age of every passive seed by 1 (saturating at 0xFFFF).
+	void ageSeeds() noexcept;
+
 	void forgetSeed(Address const& address) noexcept;
+	void forgetSeedById(NodeID id) noexcept;
 	void markSeedRejected(Address const& address) noexcept;
 
 	[[nodiscard]] Solace::Result<void, Solace::Error>

@@ -1,6 +1,6 @@
 # Plan: a cluster of 1,000,000 peers
 
-**Status:** plan of 28 December 2026. Steps 1 and 2 are done, see [Baseline](#baseline). Everything after them is open.
+**Status:** plan of 28 December 2026. Steps 1, 2 and 3 are done, see [Baseline](#baseline) and [Step 3](#3-an-overlay-that-heals-done). Steps 4–7 are open.
 
 **The goal** is a cluster of 1,000,000 nodes in total, with 100,000 on the way. A node never holds the whole cluster. It
 holds a partial view, whose size is set by the memory it can spare. So the cost of a node must depend on the size of its
@@ -58,27 +58,80 @@ build/Release/bin/tribe_sim --nodes 100000 --seconds 90 --kill 0.01
 **Done:** on a notebook (i7-1370P), 90 s of 100,000 nodes take 26 s and 0.8 GiB. 40 s of 1,000,000 nodes take 98 s and
 7.8 GiB.
 
-### 3. An overlay that heals
+### 3. An overlay that heals (done)
 
-- **Seeds have to age.** Nothing increases `SeedPeer::age` over time. A full table of seeds with age 1 refuses every newer
-  one, so when a node needs a replacement, its candidates can be long dead. Add rounds that age seeds, and replace the
-  oldest or a random one.
-- **Forget seeds of dead peers** when their `Dead` or `Left` arrives.
-- **Exchange samples as Cyclon does.** Samples come mostly from the sender's active view, so they show the neighbourhood and
-  not the cluster. Mix in the passive view, and swap entries instead of only adding.
-- **Repair one-sided links:** a node holds a peer that does not hold it. 4% to 7% of the links are like that after joining,
-  although nothing is lost, and it does not get better. The cause is not known yet. Lost messages add to it: 8% with 5%
-  loss, and 12% after 30% of 10,000 nodes were cut off for 60 s.
-- **Random delays for retries.** All delays are fixed now, so nodes that failed together come back together.
-- **Give suspects time to answer.** With 5% loss, healthy peers are declared dead: about 210 times in 30 s among 10,000
-  nodes. None were seen with 1%. The likely cause, not checked yet: a peer learns that it is suspected only from a datagram sent
-  to it. With 15 peers and one probe a second, that can take 15 s, and the suspicion can end after 5. Tell the suspect at
-  once, or probe it next.
-- **Relays:** when all 16 places for `PingReq` are taken, the request is dropped silently. The sender then blames its own
-  network. Answer with `Nack`.
+- **Seeds age every probe round** (`TribeModel::ageSeeds()`), so fresh samples always displace stale candidates.
+- **Seeds of dead or departed peers are forgotten** (`TribeModel::forgetSeedById()`) as soon as `Dead` or `Left` arrives,
+  even for peers not in the active view.
+- **Cyclon-style sample exchange:** steady-state `Ping`/`Ack` samples mix 1 active peer with passive-view seeds and swap
+  sent passive slots in-place (`TribeModel::replaceSeed()`) upon `Ack`.
+- **Prevent and repair [one-sided links](#why-links-are-one-sided):**
+  - `handleConnectAck` answers an unusable `Ack` (local view filled while in flight) with `Disconnect`.
+  - `splitEdgeFor` prefers releasing established peers (`lastHeardMs < nowMs`) to avoid `ConnectAck`/`Disconnect` races.
+  - Direct member `Ping`s (non-empty sample) from authenticated non-members receive `Ack` + `Disconnect` without mutating
+    the receiver's active view, healing links left by lost `Disconnect`s, reordered messages, or partitions.
+- **Equal Jitter** (`[delay/2, delay]`) on seed retries, bootstrap backoff, and initial probe offset breaks synchronized
+  retry waves while respecting configured delay ceilings.
+- **Give suspects time to answer:**
+  - Gossip-relayed `Suspect` rumors preserve the original `accuserId` instead of overwriting `from = self`, eliminating
+    Dogpile echo amplification that previously collapsed suspicion timeouts from `T_max` to `T_min` on a single missed probe.
+  - Newly suspected peers are moved to the front of `_probeRing` (`prioritizeProbeTarget`) once on `Alive -> Suspected`
+    so healthy targets learn and refute within one probe period, while truly dead targets gather independent confirmations
+    faster.
+  - `computeSuspicionTimeoutMs()` scales with `LHM` so stretched probe rounds under loss do not expire healthy suspects.
+- **Relays:** when `_relays.full()`, `handlePingRequest` answers with `Nack` instead of dropping silently.
 
-**Done when** a cluster of 100,000 becomes one component again after a partition and after losing 30% of its nodes at
-once, it keeps its degree with 1% of the nodes replaced each minute, and 5% loss causes no false deaths.
+**Done (measured with `tribe_sim`, default seed 42):**
+- **100,000 nodes, `--kill 0.01` (`90 s`):** all 99,000 survivors stay in one component; `1-side%` dropped from **6.1% -> 0.00%**;
+  dead links left after 30 s dropped from **17% -> 0.04%** (0.00% after 60 s); steady-state traffic stayed **2.00 msg/s, 230 B/s**.
+- **100,000 nodes, 30% simultaneous kill (`120 s`):** all 70,000 survivors stay in one component, degree recovers to **13.61**, `1-side%` **0.03%**.
+- **100,000 nodes, 30% partition for 60 s (`150 s`):** all 100,000 heal back into one component, degree **13.98**, `1-side%` heals from 14.10% -> **0.28%**.
+- **100,000 nodes, 1%/min churn (`150 s`):** one component, degree **14.31**, `1-side%` **0.00%**, **0** false deaths, p50/p99 death detection **13.9 s / 35.9 s**.
+- **5% datagram loss:** **0** false deaths in 10,000 nodes over 60 s (down from 191–224 in 30 s), and **1** in 100,000 nodes over 60 s (6M probes, `1-side%` **0.00%**).
+- **One-sided links 60 s after joining (`10,000` nodes):** **0.00%** at 10 ms, **0.00%** at 50 ms, and **0.00%** at 10–100 ms.
+
+#### Why links are one-sided
+
+A node holds a peer that does not hold it. Nothing repairs that today: a `Ping` from a stranger gets a normal `Ack`. It gets
+much worse with the delay, and the baseline only has 10 ms. 10,000 nodes, nothing lost:
+
+| Delay | 10 ms | 20 ms | 30 ms | 50 ms | 100 ms | 10 to 100 ms |
+| --- | --- | --- | --- | --- | --- | --- |
+| One-sided links | 4% | 28% | 38% | 37% | 40% | 57% |
+
+The last thing that each side did about the other was recorded in a copy of the engine:
+
+1. **The `Ack` finds a full table** (98% of the cases with 10 ms, nearly all with 50 ms). `B` adds `A` when it gets the
+   `ConnectRequest`. When the `Ack` arrives, `A` has 16 peers already, ignores it, and does not tell `B`. Two things fill
+   the table during that round trip:
+   - `advanceSeedJoins` compares only the peers it has with `targetPeers`, not the requests under way. Each tick sends 3
+     more until the first answers arrive.
+   - Others ask `A` meanwhile. With 50 ms, a node whose `Ack` came too late had 1.6 peers when it asked, and 16 more joined
+     it before the answer.
+2. **The seed is gone** (2%): `A` dropped the seed while its request was under way, mostly to make room for another one, so
+   it does not know the token of the `Ack`.
+3. **`Disconnect` overtakes the `Ack`** (only when delays vary): `B` takes `A` and soon splits that edge. The `Disconnect`
+   arrives first and is ignored, as `A` does not hold `B` yet. Then the `Ack` adds `B`. With 10 to 100 ms, one node was held
+   by 2,151 others this way. The simulator draws each delay on its own, so real networks reorder less.
+4. **Lost messages** add the rest: with 5% loss, about a third are lost answers and a fifth lost `Disconnect`s.
+
+It matters because the load is not even: a few nodes are held by fewer than 4 others, and some by more than 40. A node that
+nobody holds would not be missed when it dies. That was not seen with the current engine.
+
+Three changes were tried in the copy, 10,000 nodes, one run each:
+
+| One-sided links after 60 s | 10 ms | 50 ms | 10 to 100 ms | 10 ms, 5% loss |
+| --- | --- | --- | --- | --- |
+| Now | 4.4% | 37% | 57% | 8.5% |
+| Refuse with `Disconnect` | 0% | 0% | 7% | not run |
+| Repair through `Ping` | 0% | 37%, and never settles | 15% | 0.06% |
+| Both, and count requests under way | 0% | 0% | 0% | 0.04% |
+
+Repair alone is not enough: with 50 ms, nodes that lost a peer asked too many again, and traffic stayed at twice the normal.
+Never refuse or repair without counting the requests under way: with random delays for retries as well, that became a storm
+of more than 200 messages/s for each node. And `Disconnect` can not be encoded without `altAddress`: a node with no other
+peer to offer has to send something else, such as the address of the receiver.
+With all three, views are smaller, 13.1 instead of 15.1 peers with 50 ms, because all links now count on both sides.
 
 ### 4. Entry points that survive a storm
 
@@ -147,6 +200,7 @@ each with `tribe_sim` and its default seed: `--nodes 100000 --seconds 90 --kill 
 | Links to dead nodes left after 30 s | 22% (17% to 22% with 12 seeds) | 17% | 39% after 20 s |
 | Links to dead nodes left after 60 s | none | none | not run |
 | Links that only one side has, after joining | 4.4% | 6.1% | 6.6% |
+| The same with a delay of 50 ms | 37% | 38% | not run |
 
 | 10,000 nodes | Healthy peers declared dead in 30 s | Bytes/s for a node |
 | --- | --- | --- |

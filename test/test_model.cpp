@@ -241,3 +241,29 @@ TEST(TestTribeModel, findRedirectAddressPrefersHealthyLeastLoadedPeer) {
 
 	EXPECT_EQ(addr2, model.findRedirectAddress());
 }
+
+
+TEST(TestTribeModel, ageSeedsAndReplaceSeedCyclonSwap) {
+	auto model = makeTribeModel(NodeInfo{.id = {10}, .gen = 0}, MembershipSettings{.maxSeeds = 2}).unwrap();
+
+	auto const seedA = tryParseAddress("10.1.2.3:7654").unwrap();
+	auto const seedB = tryParseAddress("10.1.2.4:7654").unwrap();
+	auto const seedC = tryParseAddress("10.1.2.5:7654").unwrap();
+
+	ASSERT_TRUE(model.addSeed(seedA, SeedToken{}, NodeID{.value = 1}, 0, 0).isOk());
+	ASSERT_TRUE(model.addSeed(seedB, SeedToken{}, NodeID{.value = 2}, 0, 0).isOk());
+
+	model.ageSeeds();
+	EXPECT_EQ(1U, (*model.findSeed(seedA)).age);
+	EXPECT_EQ(1U, (*model.findSeed(seedB)).age);
+
+	// Cyclon swap replaces the specified victim slot even when table is full.
+	EXPECT_TRUE(model.replaceSeed(seedA, seedC, SeedToken{}, NodeID{.value = 3}, 1, 0));
+	EXPECT_TRUE(model.findSeed(seedA).isNone());
+	EXPECT_TRUE(model.findSeed(seedC).isSome());
+
+	// Forget dead seed by NodeID.
+	model.forgetSeedById(NodeID{.value = 2});
+	EXPECT_TRUE(model.findSeed(seedB).isNone());
+	EXPECT_EQ(1U, model.seeds().size());
+}

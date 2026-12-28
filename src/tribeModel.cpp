@@ -246,6 +246,92 @@ TribeModel::addSeed(Address const& address,
 }
 
 
+bool
+TribeModel::replaceSeed(Address const& victim,
+						Address const& address,
+						SeedToken token,
+						Optional<NodeID> knownId,
+						uint16 age,
+						TimestampMs retryAfterMs) noexcept {
+	if (address.empty()) {
+		return false;
+	}
+
+	// Refresh existing entry if already tracked.
+	if (auto existing = findSeed(address); existing) {
+		if (age < (*existing).age) {
+			(*existing).age = age;
+		}
+		if (knownId && (*existing).knownId.isNone()) {
+			(*existing).knownId = knownId;
+		}
+
+		return true;
+	}
+
+	SeedPeer const newSeed{
+			.ttl          = _params.seedTtl,
+			.token        = token,
+			.knownId      = knownId,
+			.age          = age,
+			.retryAfterMs = retryAfterMs,
+			.rejected     = false,
+	};
+
+	if (!_seeds.full()) {
+		return _seeds.emplace_back(SeedEntry{.address = address, .seed = newSeed}).isOk();
+	}
+
+	// 1. Prefer evicting a rejected seed.
+	for (auto& entry : _seeds) {
+		if (entry.seed.rejected) {
+			entry.address = address;
+			entry.seed    = newSeed;
+
+			return true;
+		}
+	}
+
+	// 2. Cyclon swap: replace the entry we just handed off to the peer.
+	if (!victim.empty()) {
+		for (auto& entry : _seeds) {
+			if (entry.address == victim) {
+				entry.address = address;
+				entry.seed    = newSeed;
+
+				return true;
+			}
+		}
+	}
+
+	// 3. Evict the oldest seed if its age is at least as old as the incoming sample.
+	SeedEntry* oldest = nullptr;
+	for (auto& entry : _seeds) {
+		if (entry.seed.age >= age && (!oldest || entry.seed.age > oldest->seed.age)) {
+			oldest = &entry;
+		}
+	}
+	if (oldest) {
+		oldest->address = address;
+		oldest->seed    = newSeed;
+
+		return true;
+	}
+
+	return false;
+}
+
+
+void
+TribeModel::ageSeeds() noexcept {
+	for (auto& entry : _seeds) {
+		if (entry.seed.age < 0xFFFFU) {
+			entry.seed.age += 1U;
+		}
+	}
+}
+
+
 void
 TribeModel::forgetSeed(Address const& address) noexcept {
 	auto const count = _seeds.size();
@@ -254,6 +340,19 @@ TribeModel::forgetSeed(Address const& address) noexcept {
 			swapPopAt(_seeds, i);
 
 			return;
+		}
+	}
+}
+
+
+void
+TribeModel::forgetSeedById(NodeID id) noexcept {
+	Vector<SeedEntry>::size_type i = 0;
+	while (i < _seeds.size()) {
+		if (_seeds[i].seed.knownId && *_seeds[i].seed.knownId == id) {
+			swapPopAt(_seeds, i);
+		} else {
+			++i;
 		}
 	}
 }
