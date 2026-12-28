@@ -5,28 +5,34 @@
 [license-shield]: https://img.shields.io/badge/License-Apache%202.0-blue.svg
 [license-link]: https://opensource.org/licenses/Apache-2.0
 
-Sans-IO C++23 library for **partial-view Group Membership** and **Failure Detection** using a SWIM-inspired
-gossip protocol.
+Sans-IO C++23 library for **Partial-View SWIM + Lifeguard** Group Membership and Failure Detection.
 
 > library: a collection of types, functions, classes, etc. implementing a set of facilities (abstractions) meant
 > to be potentially used as part of more than one program. From
 > [C++ Core Guidelines Glossary](https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines#glossary)
 
-This library implements a membership protocol inspired by
-["SWIM: Scalable Weakly-consistent Infection-style Process Group Membership Protocol"](https://research.cs.cornell.edu/projects/Quicksilver/public_pdfs/SWIM.pdf)
-with a **partial-view** core design: each node tracks at most `maxPeers` peers in its local view (and `maxSeeds`
-candidate seeds), using redirects when at capacity and sampling for presence rather than assuming any single
-node holds a complete cluster table.
+`libtribe` implements a modern **partial-view** SWIM membership engine informed by
+[SWIM](https://research.cs.cornell.edu/projects/Quicksilver/public_pdfs/SWIM.pdf),
+[HashiCorp Lifeguard](https://arxiv.org/abs/1707.00788), Uber Ringpop, Apple `swift-cluster-membership`, and
+HyParView/Cyclon:
 
-See [docs/intro.md](docs/intro.md) for motivation, [docs/protocol.md](docs/protocol.md) for the protocol design,
-and [docs/coding_convention.md](docs/coding_convention.md) for C++23 coding conventions.
+- **Partial-view by design**: bounded active view (`maxPeers`) with outbound headroom (`targetPeers <= maxPeers`),
+  bounded passive view (`maxSeeds`), capacity redirects, and Cyclon-style peer sampling.
+- **Lifeguard failure detection**: Local Health Multiplier (`LHM`), indirect `PingReq` relays with explicit `Nack`,
+  Dogpile logarithmic suspicion timeouts, Buddy System fast refutation, and Ringpop anti-zombie tombstones.
+- **Security-aware unknown-peer probing**: transport-verified `SenderTrust` allows authenticated non-member peers to
+  receive `Ack` without mutating the receiver's active view, while silently dropping untrusted traffic.
+- **Strictly Sans-IO & zero hot-path allocation**: no sockets, threads, clocks, or hidden config I/O inside the
+  library; all containers are fixed-capacity and pre-allocated via `Solace::MemoryManager`.
+
+See [docs/intro.md](docs/intro.md) for motivation, [docs/protocol.md](docs/protocol.md) for the full v1 protocol
+specification, and [docs/coding_convention.md](docs/coding_convention.md) for C++23 coding conventions.
 
 ## Usage
 
-`libtribe` is strictly Sans-IO: it performs no network I/O, allocates no memory on the hot path, and owns no
-threads or clocks. The application receives datagrams from its I/O layer (BSD sockets, Asio, io_uring, etc.),
-parses them with `tribe::MessageParser`, passes them to `tribe::handleMessage`, and transmits any returned
-outbound replies using `tribe::MessageWriter`.
+The driver owns networking, timers, clocks, transport authentication, and configuration loading. Feed incoming
+datagrams to `TribeEngine::onMessage`, advance timers with `TribeEngine::onTick` using `nextDeadlineMs()`, and
+transmit any returned `SendDatagram` directives:
 
 ```cpp
 #include <tribe/protocol/messageParser.hpp>
@@ -34,29 +40,33 @@ outbound replies using `tribe::MessageWriter`.
 #include <tribe/tribe.hpp>
 
 Solace::Result<void, tribe::Error>
-onDatagram(tribe::TribeModel& model,
+onDatagram(tribe::TribeEngine& engine,
+           tribe::TimestampMs nowMs,
            tribe::Address const& srcAddress,
            Solace::MemoryView datagram,
+           tribe::SenderTrust trust,
            auto&& sendDatagram) {
 	Solace::ByteReader reader{datagram};
-	auto maybeMessage = tribe::MessageParser{}.parse(reader);
+	auto const clusterId = engine.model().params().clusterId;
+	auto maybeMessage = tribe::MessageParser{}.parse(reader, clusterId);
 	if (!maybeMessage) {
 		return maybeMessage.moveError();
 	}
 
-	auto maybeEffect = tribe::handleMessage(model, *maybeMessage, srcAddress);
-	if (!maybeEffect) {
-		return maybeEffect.moveError();
+	auto maybeOut = engine.onMessage(nowMs, srcAddress, *maybeMessage, trust);
+	if (!maybeOut) {
+		return maybeOut.moveError();
 	}
 
 	Solace::ByteBuffer<tribe::Gossip::MaxMessageSize> outBuf{};
-	for (auto const& reply : (*maybeEffect).messages) {
+	for (auto const& directive : (*maybeOut).directives) {
+		auto const& send = std::get<tribe::SendDatagram>(directive);
 		Solace::ByteWriter   writer{outBuf};
-		tribe::MessageWriter msgWriter{writer};
-		if (auto const res = msgWriter.write(reply.message); !res) {
+		tribe::MessageWriter msgWriter{writer, clusterId};
+		if (auto const res = msgWriter.write(send.message); !res) {
 			return res;
 		}
-		sendDatagram(reply.address, outBuf.data());
+		sendDatagram(send.destination, outBuf.view(0, writer.position()));
 	}
 
 	return Solace::Ok();
@@ -70,7 +80,9 @@ Dependencies are managed with **Conan 2** (`conanfile.py`):
 - [libsolace](https://github.com/abbyssoul/libsolace) (`>= 0.5.1`) — fixed-capacity containers, views, `ByteReader`/`ByteWriter`, `Result`, `Error`
 - [libtextparse](https://github.com/abbyssoul/libtextparse) (`>= 0.1.0`) — exact, allocation-free numeric/text parsing
 - [libclime](https://github.com/abbyssoul/libclime) (`>= 0.6.0`, examples only) — zero-allocation CLI parsing
-- GoogleTest (`1.18.0`, unit tests only)
+- [libkvic](https://github.com/abbyssoul/libkvic) (`>= 0.1.0`, examples only) — zero-allocation RFC 822 config parsing
+- Standalone `asio` (`1.38.2`, examples only)
+- GoogleTest (`1.18.0`, unit & deterministic simulator tests only)
 
 Export unreleased dependencies to the local Conan cache before building:
 
@@ -93,7 +105,7 @@ Requires C++23 or newer (GCC 13+, Clang 16+, MSVC 19.3+), CMake 3.15+, and Conan
 # Build the library:
 make
 
-# Build and run unit tests (including example checks):
+# Build and run unit tests, deterministic simulator, and live Asio cluster test:
 make test
 
 # Build examples:
@@ -110,20 +122,23 @@ conan create . -s compiler.cppstd=23
 
 Two examples are built by `make examples`:
 
-- `message_decoder` — decodes a binary gossip datagram from a file or stdin using `libclime`.
-- `tribe_peer` — a live UDP cluster node combining `libtribe`, standalone `Asio`, and `libclime` that joins seeds,
-  maintains a partial view, follows redirects when peers are at `maxPeers`, detects crashed peers, and sends
-  voluntary `LeaveMessage` on shutdown:
+- `message_decoder` — decodes a versioned binary gossip datagram from a file or stdin using `libclime`.
+- `tribe_peer` — a live UDP cluster node combining `libtribe`, standalone `Asio`, `libkvic` (optional `.cfg`
+  configuration file), `libclime` (CLI overrides), and optional RFC 2104 HMAC-SHA256 cluster authentication
+  (`--cluster-secret`):
 
 ```shell
-# Terminal 1: seed peer with partial-view capacity 1 and redirects enabled
-./build/Debug/bin/tribe_peer --id 1 --bind 127.0.0.1:5670 --max-peers 1 --allow-redirect --promiscuous
+# Terminal 1: seed peer with partial-view capacity 1, redirects enabled, and HMAC auth
+./build/Debug/bin/tribe_peer --id 1 --bind 127.0.0.1:5670 --max-peers 1 --target-peers 1 \
+    --allow-redirect --promiscuous --cluster-secret demo-secret
 
 # Terminal 2: peer 2 joins peer 1
-./build/Debug/bin/tribe_peer --id 2 --bind 127.0.0.1:5671 --seed 127.0.0.1:5670 --promiscuous
+./build/Debug/bin/tribe_peer --id 2 --bind 127.0.0.1:5671 --seed 127.0.0.1:5670 \
+    --promiscuous --cluster-secret demo-secret
 
 # Terminal 3: peer 3 contacts peer 1, gets redirected to peer 2, and joins peer 2
-./build/Debug/bin/tribe_peer --id 3 --bind 127.0.0.1:5672 --seed 127.0.0.1:5670 --promiscuous
+./build/Debug/bin/tribe_peer --id 3 --bind 127.0.0.1:5672 --seed 127.0.0.1:5670 \
+    --promiscuous --cluster-secret demo-secret
 ```
 
 ## Contributing

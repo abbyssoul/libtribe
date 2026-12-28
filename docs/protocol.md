@@ -1,411 +1,303 @@
-# RFC: Weakly consistent Group membership and discovery protocol
+# libtribe Protocol Specification (v1)
 
-This document defines a protocol used by applications that wish to form a communication group,
-discover existing group membership and failure of other group members.
-The protocol is an implementation of previously described SWIM protocol with minor changes.
+This document specifies the **Partial-View SWIM + Lifeguard** group membership and failure detection protocol
+implemented by `libtribe`.
 
+## 1. Motivation and Core Design
 
-# Motivation
-In distributed systems participants may not be pre-determined. That is to say that it is not possible to have a static
-list of all the nodes forming a communication group - cluster. This property is critical, as individual nodes may be
-taken out for service or replaced. This also enables scalability of the cluster as new nodes can be added as required.
-Given that nodes can join and leave the group in any order and at any time (unpredictably), it is thus required for any
-node to keep track of peers that the node can communicate with.
+In dynamic distributed systems, the set of participating nodes is not fixed: nodes join, crash, restart, or leave
+continuously. Tracking every node in a large cluster at every member creates unbounded memory growth and turns
+membership maintenance into significant network overhead. On resource-constrained deployments or large dynamic
+clusters, keeping a global membership table on every node is undesirable.
 
-On the other hand it may not be practical to keep track of all the members for extremely large clusters. If nodes join
-and leave group at a steady rate and each such event requires message exchange - number of such messages will grow with
-the size of a cluster limiting available bandwidth resources that are required for usuful work of the cluster.
-Huge cluster are not the only kind of systems that has such need. It may also be beneficial to use membership
-protocol on a resource constrained systems aka IoT devices.
+`libtribe` therefore adopts a **partial-view** architecture as a first-class invariant:
 
-That is why this implementation of SWIM includes a notion of peer capacity - that is maximum number of peers one given
-node can have / track. Note that this setting not required for to be the same for each peer. This trade-off makes this
-implementation a weakly consistent/ probability based one, as it it possible for a given node to be tracked only by one
-other peer to be consider a part of the group.
+- Every node maintains a strictly bounded **active view** of at most `maxPeers` peers and a bounded **passive view**
+  of at most `maxSeeds` candidate peers (plus bounded tombstone and gossip queues).
+- Except for trivial single-node or tiny clusters, every node's view is assumed to be **partial**. Nodes sample for
+  presence and health rather than attempting to probe or store the entire cluster.
+- Membership connections are explicit and capacity-governed. A node is part of the cluster when it holds active-view
+  edges into the connected overlay; continuous peer sampling repairs the overlay as peers churn.
 
-Key observation here is that for a node to be part of a group it must be in a list of peers of at list one other node.
-It is not enough for a node to know other peers. This peers must know about that node as 'connections' are symmetrical.
+### 1.1 Two-Tier Partial View and Active-View Headroom
 
+Inspired by HyParView, Cyclon, and SWIM, each node separates known peers into two fixed-capacity tables:
 
-# Messages
-The propoed protocol is based on idea of gossip and is designed to be used over datagram oriented communications.
-No provision is made for a message to carry any field for the size of the whole message. This serves to minimise the
-total size of the datagram. In case if protocol is used over communication protocol that does not readely provide
-message size (such as TCP stream, or serial communication), a protocol message should be wrapped into additional data
-frame. Such modification are out of scope of this document.
+1. **Active View (`members`, capacity `maxPeers`)**: peers actively probed for liveness and included in gossip and
+   indirect probing.
+2. **Passive View (`seeds`, capacity `maxSeeds`)**: candidate peer addresses discovered from initial bootstrap seeds,
+   `ConnectResponseRedirect`, `Broadcast`, or piggybacked `SampleList` entries. Each seed carries a freshness `age`,
+   a retry counter `ttl`, a `retryAfterMs` backoff timestamp, a random `token`, and a `rejected` flag.
 
-All messages start with a one byte-code of the message type. If byte-code can not be recognised - that is first byte
-of the received datagram is not a valid message code - the whole datagram must be considered ill formed and dropped.
-Given that protocol supports direct and indirect messages - that is a message from nodeA to nodeB can be relayed by nodeC
-as in the case of an indirect ping - most messages carry target node ID and source node ID.
+To prevent the overlay from saturating all nodes at `maxPeers` and causing join storms or redirects to dead-end,
+`MembershipSettings` distinguishes **`targetPeers`** from **`maxPeers`** (`targetPeers <= maxPeers`):
 
-    Broadcast[1]    src[NodeInfo]
-    Leave[1]        src[NodeInfo]   target[NodeInfo]    token[]
-    JoinReq[1]      src[NodeInfo]   target[NodeInfo]    token[]     auth[]
-    JoinNak[1]      src[NodeInfo]   target[NodeInfo]    token[]     domain[8] code[8] etag[s]
-    JoinRedirect[1] src[NodeInfo]   target[NodeInfo]    token[]     domain[8] code[8] etag[s] alt[NodeInfo] address[]
-    JoinAck[1]      src[NodeInfo]   target[NodeInfo]    token[]     desc: NodeInfo
-    PingRequest[1]  src[NodeInfo]   target[NodeInfo]    token[]     ttl[1] gossip[]
-    PingRespose[1]  src[NodeInfo]   target[NodeInfo]    token[]     ttl[1] gossip[]
+- A node **proactively initiates outbound `ConnectRequest`s** from its passive view only while
+  `members.size() < targetPeers`.
+- The remaining `maxPeers - targetPeers` slots are preserved as **headroom for incoming `ConnectRequest`s** from
+  newly joining or healing peers.
+- Once a node reaches `maxPeers`, additional incoming `ConnectRequest`s are either redirected
+  (`ConnectResponseRedirect` pointing to the healthiest, least-loaded active peer when `allowedRedirect` is enabled)
+  or rejected (`ConnectResponseRejected`).
 
-All messages carry a field `src` of type `NodeInfo` used to identify message sender.
+### 1.2 Sans-IO and Driver-Owned Configuration
 
+`libtribe` is strictly **Sans-IO**:
 
-### Node identify
-Node identify is represented by a 32bit number. This can be a persistent identified or node may chose not to have a
-persistent identity.
-Each time a node loses communication with the group - as in a case of network particion or temporary network drop -
-a node may be 'sustepected' by other peers in the group. Peer sustpecting a node of being down - decciminate this
-suspecions using gossip. If suspected node receives such gossip - it must refute this rumor by increasing its own
-`generation` number and anouncing its new generation number to th group via gossip mechanism.
+- The library performs **no network I/O**, starts **no threads**, reads **no system clocks**, and reads **no
+  configuration files, environment variables, or CLI flags**.
+- The application driver owns sockets, timers, cryptographic framing, logging, and configuration loading (for
+  example via `libkvic` and `libclime`), passing plain `MembershipSettings` structs and monotonic millisecond
+  timestamps (`TimestampMs`) into `TribeEngine`.
+- Every hot-path operation (`onMessage`, `onTick`, `leave`, `MessageParser::parse`, `MessageWriter::write`) performs
+  **zero dynamic heap allocations**. All buffers and tables are allocated once via `MemoryManager&` during
+  `makeTribeEngine` or reside in fixed-capacity `Solace::InplaceVector` / `Solace::ByteBuffer` storage.
 
+---
 
-In addition, each node maintains a counter for number of times its local model has been updated. This counter is
-included with each message so receiving node has an opportunity to select only changes since the last update.
+## 2. Membership Model and State Transitions
 
-`NodeInfo` is a 16 byte struct in the form of:
+### 2.1 Node Identity and Incarnation
 
-    nodeId[4]
-    gen[4]
-    comm_seq[8]
+Each node is identified by `NodeInfo`:
 
-Communicating this information each recepient of a message has opportunity to identify change of generation of a node and
-record it's comm sequence. When this comm_seq is communicated back to the node - it is used to figure out last
-'confirmed' message id.
+- `id` (`NodeID`, `uint32`): logical identifier of the node (`0` is reserved / wildcard target).
+- `gen` (`uint32`): monotonically increasing **incarnation number** owned solely by the node itself.
 
-All messages directed at another node also has `target` nodeInfo field. Its main purpose is to allow recepients to
-filter out messages from unknown sources. Alternatively this field may be used for peer-to-peer routing. It may alos be
-used by recepient to check what generation on the node sender is aware of. In case if a node is suspected to be
-unavailable and need to refute suspecion - it needs to increment generation and make sure its generation is greater then
-the one in the `target` field of the gossip message. There is no action required if the target message feauteres older
-gerenation.
-`comm_seq` field serves to communicate to target what is the lates message received by the source.
-
-
-### Token
-All direct communitaions messages include `token` field. this is an equivalent of `cookies` in HTTP messages and is
-expected to be returned in response as is.
-Basic use case is to distinguish connection attempts that a single node may issues and avoid spurious 'ack' messages
-from seed imposters when no connection request has been actually issued.
-
-`Poing` message is expected to return 'toke' passed in the `ping` message to make sure there is no spoofed 'pong` or
-unsolicited responses.
-
-`Leave` message is using `token` field in a different way as, this message expects no reply. `Token` here is
-the token sent by the source during `connection` request phase. This imlies that a node can only resounably send `leave`
-message to peers is previously has connected to.
-
-
-## Message details
-Message are divided into communication categories with regards to the state of the session. This are
- * Joining a new group
- * Leaving a existing group
- * Ongoing communication/gossip
- * Broadcast
-
-
-### Joining a group
-  Joining a group is done by a node wishing to join, that is not already a member of the group it wishes to join,
-by sending a `JoinReq` to another node, known to be a member of the target group. It is up to that group member to decide if to admit a new member into the group
-based on local its configuration. It is assumed for the purpose of this sections that a new node already has some details about the group,
-such as an initial list of group members it can contact to request admission. Such nodes referred to as `seed`.
-
-    JoinReq[1]      src[NodeInfo]   target[NodeInfo]    token[]     auth[]
-
-  A request sent from a non-group member to the group member node in order to join recipient's group.
-With this request a sender introduces itself to a recipient and request to join it's group. The recipient will handle
-such request in ocordence with it's local configuration. Handling options include:
- - Ignore the request. It is desirable in some situations to configure a node not to respond to join request even if
- a node could have otherwise accepted such request. For example - if node must be taken our for maintenance or
- it is in the process of leaving the group - it should not accept new requests.
- - Reject request (see `JoinNak`).
- - Reject with redirection (see `JoinRedirect`).
- - Accept the request to join. (see `JoinAck`).
-
-    JoinNak[1]      src[NodeInfo]   target[NodeInfo]    token[]     domain[8] code[8] etag[s]
-
-  This message informs the request sender that it's request to join has been rejected and provides a reason for rejection.
-It is up to the requester to decide what to do next.
-Fields `domain` `code` and `etag` string form a common error reporting structure used by the protocol to report errors where the can be transmitted.
-Note that a request can be rejected if an authentication is required and the request was sent with no authentication credentials.
-In this case a code can indicate the actual reason and etag can represent a hint for a connection token.
-
-    JoinRedirect[1] address[] domain[8] code[8] etag[s]
-
-Similarly to `JoinNak`, but provides an alternative address requester can try to dial in order to join the group.
-Note that this response imply that the request would have been accepted by the recipient if not for some run-time condition such as being at capacity.
-
-
-    JoinAck[1] desc[NodeInfo]
-
-  A connection request has been accepted and recipient acknowledged that a sender is now part of its group.
-This message can be think of as a 'welcome to the group' message containing useful group details (maybe sampled)
-
-
-### Leaving a group
-It is a responsibility of each node to estimate group membership. Thus when node decides to leave the group - no message
-is technically required. However the detection takes time and results in number of gossip rounds for information to be
-propagated through a cluster. In order to simplify the process and save some bandwidth - a node may chose to send a "leave"
-message, informing other group members that it is voluntarily leaving the group.
-
-    Leave[1] src[NodeInfo]
-
-Informs the group that node has left the group voluntarily.
-
-### Ongoing gossip
-After a node has successfully joined a group it can participate in a group gossip - a way to distribute information among peers.
-All of the gossip is piggy-back on two main messages - ping request and ping response.
-
-    PingRequest[1] srcId[NodeID] targetId[NodeID] ttl[1] payload[]
-
-This message communicates that requester wished to check the status / health of a request target and, in case target is
-present to share some information, e.g. gossip.
-`src` - is the Id of the requester for target node to reply to. Note since message can be relayed to the target by other nodes
-source IP address from which the message been received is not guaranteed to be the IP of the requester (src node id)
-`target` - Id of the target node to check the status of.
-`ttl` - in uint8 indicating if message is to be relayed. If it is 0 - the message is direct from source to the target. Otherwise
-if the recipient of the message is not its target - it is allowed to forward the message to the target (if the target is in the routing table of the recipient)
-subtracting 1 from ttl. Note message should not be forwarded if ttl==1 and recipient does not know target's address.
-`payload` - is a gossip info that the source request wishes to share with the target. This info typically includes announcements
-of the dead peers, peers that left the group, newly joined peers etc. It can also include crypto key-chain updates as
-defined by extensions.
-
-    PingRespose[1] srcId[NodeID] targetId[NodeID] ttl[1] payload[]
-
-If the recipient of the message is the target of the ping request - it can reply with the `PingRespose` message back to
-the targetId (which is not guaranteed to be the IP address where the message been received from).
-
-`srcId` - is the id of the node that requested the ping.
-`targetId` - is the Id of the ping target. That is the node replying with `PingRespose` message.
-`ttl` - value from `PingRequest`. Note ping target is required to reply to the requester directly so ttl can not be
-used here to route the message, however it may be useful for requester to estimate number of hops the request took.
-`payload` - the data that target wishes to share with the requester.
-
-
-### Broadcast
-In addition to direct peer-to-peer communication, protocol has provisions for UDP broadcasting capabilities to facilitate peer discovery.
-Note that broadcast may not be supported by network environment (disable on switches) and should not be relayed upon as a sole means of peer discovery.
-Furthermore - broadcast may not be enabled on a peer level due to security considerations.
-Thus broadcast message is only designed to announce presence of a node that can be used as a seed.
-
-    Broadcast[1] self[NodeInfo]
-
-Broadcasting this message announces presence of a node described in the `self` field of the message.
-recipients of this message interested in Communication with the source of this message will contact the node directly.
-
-
-## Communication session example:
-In this example a node 'new node {321}'@10.3.2.1:2823 is joining a peer group via seed node 'seed peer {37}' @ 10.3.2.17:1717.
-```
-New Node -> Seed Peer:
-    JoinReq {id: 321, gen: 0, com_seq: 2} {id: 37, gen: 2, com_seq: 0} token[0] auth[0] addr: "tcp:10.3.2.1:2823"
-New Node <- Seed Peer:
-    JoinNak {id: 37, gen: 2, com_seq: 881} {id: 321, gen: 0, com_seq: 2} 7115 "Auth-expected" "0x1232173fdsaf"
-New Node -> Seed Peer:
-    JoinReq {id: 321, gen: 0, com_seq: 2} {id: 37, gen: 2, com_seq: 0} token[0] auth:"{some auth}" addr: "tcp:10.3.2.1:2823"
-New Node <- Seed Peer:
-    JoinAck {id: 37, gen: 2, com_seq: 881} {id: 321, gen: 0, com_seq: 2}
-....
-
-New Node -> Peer: PingRequest src:{id: 321, gen: 0} target: {id: 221, gen: 3} seq: 6253 ttl:0 { deadPeers: [84], }
-New Node <- Peer: PingRespose src:{id: 321, gen: 0} target: {id: 221, gen: 3} seq: 6253 ttl:0 { capacity: 3, peers: 2, sample: {
-members: [{id: 321, gen: 0}, {id: 763, gen: 7}]
-}
-}
-
-New Node -> Seed Peer: Leave[1] src[NodeInfo]
+Only the node itself may increment its own `gen`. Higher `gen` always supersedes lower `gen` for the same `NodeID`.
+For equal `gen`, state precedence is strictly ordered:
 
 ```
+Alive (0) < Suspected (1) < Dead (2) < Left (3)
+```
 
+### 2.2 Peer States, Flap Dampening, and Tombstones
 
-### Little things
-Protocol behaviour under boundary condition.
+Each peer in the active view carries a liveness state (`Peer::State`):
 
-Protocol is design to be used with minimal set of guarantes from the network. Most importantly, in-order delivery is
-not expected, but message integrety is required. For example, a node connecting to another node can be expected to send
-multiple connection request messages.
-To help with handling of replayed messages - a each message contains nodeId and comm_seq - Id of the node sending the message and
-always incrementing number, roughly representing number of messages sent. Each recepient of a message records latest comm_seq number from a node
-and only accpets messages with number heigher then already recorded for that node.
+- **`Alive`**: healthy, responding to probes.
+- **`Suspected`**: missed direct and indirect probes (or suspected by another member); carries a `SuspicionState`
+  with `startedAtMs`, `deadlineMs`, and a bounded set of independent `confirmers`.
+- **`Dead`**: suspicion expired without refutation, or declared dead via gossip.
+- **`Left`**: voluntarily departed via `LeaveMessage` or `Left` gossip.
 
-Implementation must also take into account security considerations such as unsolicited messages. For example -
-a node might receive Connection Ack message when it did not send a connection request. It would be a mistake to accept
-such connection confirmation and add node to the list of connected peers.
+Two anti-oscillation mechanisms inspired by Uber Ringpop harden state transitions:
 
+- **Flap Dampening**: transitioning `Alive -> Suspected` within `flapDecayMs` of the previous state change
+  increments `Peer::flapScore`.
+- **Anti-Zombie Tombstones**: whenever a peer transitions to `Dead` or `Left` at incarnation `g`, `(id, g)` is stored
+  in the bounded `_tombstones` cache for `tombstoneTtlMs`. Stale `Alive` or `Suspect` rumors with `gen <= g` are
+  rejected so delayed packets cannot resurrect a dead node. A restarted node with `gen > g` supersedes the tombstone.
 
-All messages sent by a node contain nodeId and its generation. All messages where recepient Id and nodeId are the same - are ignored.
-(No messages from self to self).
+---
 
-Model of a tribe is a node-local representation of the peers network and its state. This represenation is not
-complete, but eventually consistent. Or at least sufficient for local decision by a node.
+## 3. Failure Detection and Lifeguard Extensions
 
-Model consistes of 3 groups of node:
-- Bootstrap nodes - a list of network addresses to attemp to connect to in order to get network info.
-- Seed - network nodes (address and (nodeId, generation)) - discovered during node lifetime.
-- Members/peers - a list of network nodes (address and (nodeId, generation)) that this (owner of a model) node - has explicitly connected to.
+`libtribe` implements SWIM failure detection enhanced with all three core **HashiCorp Lifeguard** extensions plus
+**Cyclon-style peer sampling**.
 
-Invariant of this model:
-    - same network address can be in only one list.
-    - Same nodeId can only be in one list.
-    - number of seed is less then or equal to configurable max number of seeds.
-    - number of peers is less then or equal to configurable max number of peers.
+### 3.1 Shuffled Round-Robin Probing
 
-The model of the network is updated by each valid message received. As a result of a model update a
-number of new messages can be issued by a node. In that sence the model is similar to actor model where a model
-is a updated through exchange of messages and in resource to a message a number (usually 0 or 1) messages are produced.
-Each processed message changes model and how next message is going to be processed.
+Instead of picking purely random targets (which suffers long tail detection latencies), active peers are placed in
+`_probeRing` and shuffled via a deterministic Fisher-Yates shuffle (`SplitMix64` PRNG seeded by the driver). Every
+`effectiveProbeIntervalMs()`, `TribeEngine` pops the next live target and sends a direct `PingMessage` with a unique
+monotonic `seqNo`.
 
-#### Broadcast
-When a broadcast message received from a new node - remote address of the messsage is added to seeds along with
-nodeId in that message.
+### 3.2 Direct Probe, Indirect `PingReq`, and Explicit `Nack`
 
-If source address of the broadcasted message is *in* the bootstrap list of addresses (not in seeds and not in peers):
-    => Bootstrap address promoted to seed node, given we have nodeId and address.
-Else If broadcasted nodeID is *in* a list of seeds (not in bootstrap and not in peers):
-    - If broadcasted generation is < seed's - ignore.
-    - Else:
-        - If broadcast source address is the same as the seed's one => ignore
-        - Else => update seed address (?)
-Else If broadcasted nodeId is *in* the list of peers:
-    - If broadcasted generation is < peer's - ignore.
-    - Else:
-        - If the address is the same => record generation update, and ignore.
-        - Else:
-            - If peer 'alive' - ignore address change (???)
-            - Else: => peer 'sustepected' to change address.
-Else (broadcasted nodeId is not known):
-    - If recepient is (isPromiscuous: `true`) and number(seeds) < maxSeeds:
-        => Add nodeId and source address to the list of seeds.
-    - Else => ignore
+1. **Direct phase**: Sender transmits `PingMessage` to target `T` and arms a deadline at `now + effectiveAckTimeoutMs()`.
+2. **Indirect phase**: If no `AckMessage` arrives before the direct deadline, the sender selects up to
+   `indirectProbeCount` (`k`) random active peers (excluding `T`) and sends each a `PingRequestMessage` containing
+   `targetId` and **`targetAddress`**. Carrying `targetAddress` is essential in a partial-view overlay because a
+   chosen relay may not have `T` in its own active view.
+3. **Relay forwarding & `Nack`**: Each relay sends a `PingMessage` to `targetAddress` and tracks a `PendingRelay`.
+   - If `T` replies with `AckMessage`, the relay forwards an `AckMessage` back to the originator.
+   - If `T` does not reply before the relay's `effectiveAckTimeoutMs()`, the relay sends an explicit **`NackMessage`**
+     back to the originator.
+4. **End of indirect phase**: If no `AckMessage` arrives by the indirect deadline, the originator marks `T` as
+   `Suspected`. If **fewer than all expected `NackMessage`s** arrived from healthy relays, the originator infers its
+   own network or CPU may be congested and **increments its Local Health Multiplier (LHM)**.
 
+### 3.3 Local Health Multiplier (LHM)
 
-### Connection Request (recv)
-Nodes connect to other nodes to form a network of tracked peers by sending 'connection request' to the peer a node
-wants to connect to. Explicit connection process allows to establish initial network reachability of the target node.
-When a node receive connection request it *should* check that id of the node is indeed it's id.
-Node receiving a request may be at capacity - meaning it has no space in peers table to add new entry. 
-In this case a new peer requesting connection my be added to the list of seed to be connected to if one of the members dies
-or disconnects - forming a queue. Note that that queue may be full as well - in which case connection request is dropped.
-Node also has a configurable option to redirect connecting node to an alternative peer. In this case peer with highest chance to be alive and the least estimated number of
-traked peers is chosen.
+Each node maintains an integer Local Health Multiplier `LHM` in `[0, 8]` (`MaxLhm = 8`):
 
-It is possible that a connection request is received from a bootstrap node or seed node. In which case if connection
-is successful - a node is 'promoted' to member status.
-It is also possible that a connection request is received from an existing member that may/may not been marked as 'sustepected'.
-In this case a generation is compared. It is possible that a request is a retrasmitted/out of order message. It is
-also possible that an nodeId restarted and attempts to re-join that network not knowing its latest generation number.
+- **Timeout scaling**: both the probe interval and ACK timeout scale as:
+  ```
+  effectiveProbeIntervalMs = probeIntervalMs * (1 + LHM)
+  effectiveAckTimeoutMs    = ackTimeoutMs    * (1 + LHM)
+  ```
+- **Increment (`+1`)** when:
+  - A direct + indirect probe cycle times out without an `Ack`.
+  - Expected `Nack`s from indirect relays are missing (signals local packet loss or CPU stall).
+  - The node receives a `Suspect` or `Dead` rumor about itself and must self-refute.
+- **Decrement (`-1`)** when a direct or indirect probe succeeds with an `Ack`.
 
+This prevents a temporarily overloaded or GC-paused node from falsely declaring healthy peers dead.
 
-If connection request received and (allowedAcceptConnection: true):
-    - If (hasCapacity: true):
-        => Validate connection credentials and if valid - accept connection by responding with own ID, token passed,
-        and known peer table.
-    - Else:
-        - If (allowedToRedirect: true):
-            - Found a peer to redirect to
-                => respond with redirect response
-            - Else:
-                => respond with NAK, add to seeds(?)
-        - Else:
-            => respond with NAK
-Else:
-    => respond with NAK (ignore?)
+### 3.4 Dogpile Suspicion Timeout
 
+When a peer enters `Suspected` state, its timeout starts conservatively at `T_max` and shrinks logarithmically as
+independent peers confirm the suspicion (`C` = number of independent confirmers, `K = suspicionConfirmations`):
 
-### Connection Ack
-When a node wishes to connect with another node - it sends a connection request with a token. When a recepient of such
-request accepts a connection - it acknoledges request and returns the same token. This way node requiring a connection can
-verify that the node replyes to the right request.
+```
+T_min = suspicionMult * probeIntervalMs * ceil(log2(N + 1))
+T_max = suspicionMaxMult * T_min
+T_susp(C) = max(T_min, T_max - (T_max - T_min) * log(C + 1) / log(K + 1))
+```
 
-If message.nodeId in seeds AND message.token == seed[nodeId].token:
-    => Connection been accepted, promote seed to peers and take its table from the message and add all
-    of peers peers to this.seeds. (up to the limit and filtering out known members)
-Else:
-    => ignore (Note: it is possible to receive unsolicited `ack` messages and
-    it is critical from security perspective that such messages are ignored)
+Single-node false suspicions wait longer (`T_max`), while genuine crashes corroborated by multiple peers converge
+quickly toward `T_min`.
 
-### Connection NAck
-When a node that received a connection request can not accomodate that request - either accept or redirect to anothere peer -
-such node might chose to response with Nack message, communicating that request can not be suttisfied at that time.
-No distinction is made if this is a temporary issues or not. Peer network is assumed to be dynamic - so the same connection request may be
-suttisfied later when a node configuration or capacity changes.
-Note that if a seed rejects connection request - it is marked as 'rejected' in the node seeds table. This is important to
-filter out this seed in the future when a successful connection Ack message's table is merged in.
+### 3.5 Buddy System and Self-Refutation
 
-If message.nodeId in seeds AND message.token == seed[nodeId].token:
-    => Connection been rejected, demote seed to 'rejected' seed. If new seed is discovered and there is no free space
-    to store it in the seeds list - 'rejected' seed will be replaced.
-Else:
-    => ignore (Note: it is possible to receive unsolicited `nack` messages and
-    it is critical from security perspective that such messages are ignored)
+Whenever a node sends a `Ping` or `Ack` to a peer `P` that is currently marked `Suspected` in its active view,
+`packGossip(buddyTarget = P)` **always** prioritizes a `Suspect(P, gen)` item in the datagram — even if the general
+gossip item has already exhausted its broadcast retransmissions.
 
+When `P` receives a `Suspect` or `Dead` item about itself with `item.gen >= self.gen`:
 
-### Connection Redirect
-Redirect message is treated the same way as Nack message with one notable exception - this NACK message contains alternative address
-that the node may chose to consider. If node security settings allows it (isPromiscuous: `true`) - suggested redirect node added to the list of node seeds.
+1. `P` bumps its own incarnation to `max(self.gen, item.gen) + 1`.
+2. `P` increments its LHM by `+1`.
+3. `P` enqueues an `Alive(self)` rumor and emits a `SelfRefuted` event.
+4. Because `applyGossip` runs before crafting the `Ack`, `P`'s immediate `Ack` already carries the higher
+   incarnation and refutation gossip back to the suspecting peer.
 
-If message.nodeId in seeds AND message.token == seed[nodeId].token:
-    => Connection been rejected, demote seed to 'rejected' seed.
-        - If (isPromiscuous: `true`):
-            => take redirect nodeId and address and add it to the list of seeds. (or replace message.nodeId with it if number(seeds) >= maxSeeds)
-Else:
-    => ignore (Note: it is possible to receive unsolicited `nack` messages and
-    it is critical from security perspective that such messages are ignored)
+### 3.6 Infection-Style Gossip and Cyclon Peer Sampling
 
+- **Gossip Queue**: bounded `_gossipQueue` (capacity `maxGossipEntries`). Entries are piggybacked onto `Ping`,
+  `PingReq`, and `Ack` packets in **fewest-transmissions-first** order (`MaxGossipPerPacket = 8`) and pruned once
+  transmitted `retransmitMult * ceil(log2(N + 1))` times. When full, the most-transmitted entry is evicted.
+- **Peer Sampling**: `ConnectResponseAck`, `Ping`, and `Ack` carry up to `MaxSamplesPerPacket = 4` `PeerSample`
+  entries (`node`, `address`, `age`) selected from active peers (`age = 0`) and passive seeds (`age + 1`).
+  Recipients merge unknown samples into their passive view (`seeds`), evicting rejected or oldest entries when at
+  `maxSeeds` capacity.
 
-### Leave
-When a node leaves the network - it has an option to send a courteous 'good-buy' message, letting peers know that
-the node is no longer available. Alternatively a node can leave network without notifeing peers in which case failure detection mechanism
-will detect the fact that node is no longer available and this information will be spread in the network discovering actual state.
-"Good manners" of termination in this case has advantage to concer network trafic and keep failure detection bandwith free.
-Note that `leave` message is broadcast in nature and not targeted at any one of the node peers.
+---
 
-If message.nodeId in peers:
-    => Mark peer as dead. ( A list of dead peers will be propogated with ping/pong messages in the next round)
-Else:
-    => ignore (No need to gossip about not-existing/unknown peers)
+## 4. Unknown-Peer `Ping` Security and Worldview Invariant
 
+In a partial-view cluster listening on UDP, a node will inevitably receive `Ping` and `PingReq` datagrams from peers
+that are **not** in its local active view — for example:
 
-### Ping request
-Main mechanism used by the protocol for failure detection is to send 'ping' messages to check if node is still reachable and responsive.
-When a node receives 'ping' message from a peer it is expected to reply with 'pong' message in a timely manner to indicate that it is still available.
-This opportunity can also be used to communicate extra information about the state of the network, such as peers that left the network and peers that are pronounce dead -
-aka 'gossip'.
+- Relay `K` forwarding an indirect `PingReq` to target `T`, where `T` does not track `K`.
+- Another cluster member whose partial view includes `A` while `A`'s partial view does not include it.
+- Unauthenticated scanners, misconfigured nodes from another environment, or spoofed UDP traffic.
 
-If message.nodeId in peers:
-    => Reply with 'pong' and share latest dead / left gossip.
-Else (if allowed to reley ping messages) and message.ttl > 1:
-    - If message target is in peers
-        => forward message to the target node.
-Else:
-    => Ignore.
+Handling unknown-peer messages must balance four competing constraints:
 
+1. **Bounded memory footprint**: a node must never grow its membership tables beyond `maxPeers` / `maxSeeds` in
+   response to unsolicited traffic.
+2. **Partial and dynamic network topology**: peers join, leave, and probe asynchronously across partial views;
+   requiring symmetric active-view edges before answering an indirect probe would break indirect failure detection.
+3. **Low network noise**: membership traffic is overhead that competes with the application's actual workload;
+   unauthenticated packets must never trigger replies or gossip amplification.
+4. **Cluster security**: non-members must be ignored completely; only peers that cryptographically prove they belong
+   to the same cluster may interact with the membership protocol.
 
-### Pong
-When a node receives 'ping' request it is expected to reply with 'pong' message if it is target of the message and is responsive.
-This message also an opportunity to spread gossip. Special care must be taken to make sure that duplicated or delayed messages don't disturt the view of the system.
+### 4.1 Transport-Layer `SenderTrust`
 
-If message.nodeId in peers:
-    => Update node probability of being 'alive'.
-    => Take gossip about 'dead' and 'left' nodes.
-Else:
-    => Ignore.
+Consistent with the Sans-IO principle, cryptographic authentication (e.g., HMAC-SHA256 over a shared cluster secret,
+AEAD, or DTLS) lives in the application driver's transport envelope rather than hardcoding a single cipher suite
+inside `libtribe`. After verifying the datagram's authentication tag and cluster ID, the driver passes
+`SenderTrust` into `TribeEngine::onMessage`:
 
+- `SenderTrust::Untrusted`: sender did **not** present valid cryptographic proof of cluster membership (or transport
+  authentication is disabled/unverified).
+- `SenderTrust::ClusterMember`: driver cryptographically verified that the sender belongs to this cluster.
 
-## mDNS
-In the realm of dynamic discovery of services on the local area network - a standart exist: multicast mDNS.
-It features similar concept requirering newly joining service to anounce its presence via UDP broadcast. The messages
-exchange re-use standard DNS message structure whihc enables creation of interoperable implementations.
+### 4.2 Exact Handling Matrix
 
-There is some overlap in the functionality provided by the protocol proposed here and mDNS as far as discovery goes.
-Main difference between two approacher is monitoring and membership.
-mDNS - relyes on UDP broadcast capability which may be disables on some networks such as cloud infrastructrue and public networks.
-Tribe takes this into account and rely on peer-to-peer communication for information distribution.
+| Message from `src` | `src` in active view? | `SenderTrust` | Engine Action | Mutates Active View? |
+| :--- | :--- | :--- | :--- | :--- |
+| `Ping` | Yes | Any | Update `lastHeardMs`, apply gossip/samples, reply `Ack` | Refreshes existing peer |
+| `Ping` | **No** | **`Untrusted`** | **Silently drop** (0 replies, 0 events) | **No** |
+| `Ping` | **No** | **`ClusterMember`** | Reply `Ack` (with gossip/samples) | **No (strict invariant)** |
+| `PingReq` | Yes | Any | Apply gossip, relay `Ping` to `targetAddress` | No |
+| `PingReq` | **No** | **`Untrusted`** | **Silently drop** (0 relays) | **No** |
+| `PingReq` | **No** | **`ClusterMember`** | Apply gossip, relay `Ping` to `targetAddress` | **No** |
+| `ConnectRequest` | No | `Untrusted` (when `requireAuthenticatedJoin` is true) | Silently drop | No |
+| `ConnectRequest` | No | Authorized | Admit if `< maxPeers`; else `Redirect` or `Rejected` | Only via explicit Join |
 
-mDNS has no goal of traking membership. An address is resolved at the time of use. When a client want to consume a service
-discovered via mDNS, it relies on cached value which may be expired if service is no longer available. In that aspect - mDNS
-adopted very different tradeoff - a view of the system provided to clients may not reflect actual state of the system
-and adjustments are made at time of used. In that sense this approach accepts 'false advertising'.
-Although it may not be possible to avoid such effects in a distributed system, tribe choses to minimise the time when
-non longer available services are reported as present at the cost of extra communicatons. This approach is better suited
-for a dynamic environment where services presence changes frequiently.
+### 4.3 No Auto-Join / No Auto-Heal on `Ping`
+
+When node `A` receives a `Ping` from an authenticated unknown peer `B` (`SenderTrust::ClusterMember`), `A` happily
+acknowledges liveness with an `Ack` — allowing indirect probes and cross-view health checks to succeed — **without
+altering `A`'s worldview**:
+
+- `A` does **not** add `B` to `A`'s active view (`members`), because `A` may already be at `maxPeers` or preserving
+  headroom.
+- `A` does **not** evict an existing member to make room for `B`.
+- If `B` wishes to be actively tracked by `A`, `B` must send an explicit `ConnectRequest` and go through `A`'s normal
+  capacity check (`maxPeers`), admission policy (`allowedToJoin`), and redirect flow (`ConnectResponseRedirect`).
+
+---
+
+## 5. Wire Protocol (Version 1)
+
+All protocol messages are framed inside a single datagram with a maximum payload budget of
+**`Gossip::MaxMessageSize = 1200` bytes** (safe under standard IPv4 and IPv6 path MTUs without UDP fragmentation).
+All multi-byte integers are encoded in **big-endian (network) byte order**.
+
+### 5.1 Common 6-Byte Header
+
+Every datagram begins with a fixed 6-byte header (`MessageHeader`):
+
+```
+ 0               1               2               3               4               5
++---------------+---------------+---------------+---------------+---------------+---------------+
+|  version (1B) |   type (1B)   |                     clusterId (4B, uint32)                    |
++---------------+---------------+---------------+---------------+---------------+---------------+
+```
+
+- `version`: must equal `Gossip::ProtocolVersion` (`1`). Any other value returns `TribeError::UnsupportedVersion`.
+- `type`: message type code (`Gossip::MessageType`, `0x01`..`0x0A`). Unknown codes return `TribeError::InvalidMessage`.
+- `clusterId`: 32-bit cluster group identifier (`GroupID`). When `MessageParser::parse(src, expectedCluster)` is
+  supplied a non-zero `expectedCluster`, mismatches return `TribeError::ClusterMismatch` before parsing the payload.
+
+### 5.2 Primitive Encodings
+
+- **`NodeInfo`** (8 bytes): `id[4]` (`uint32`) + `gen[4]` (`uint32`).
+- **`Address`**: `family[1]` (`0` = empty, `1` = IPv4, `2` = IPv6) + `addr[4 or 16]` + `port[2]` (`uint16`).
+- **`Bytes` (`token`, `auth`, `etag`)**: `len[2]` (`uint16`) + `data[len]`.
+- **`Error`**: `domain[8]` (`uint64`) + `code[4]` (`uint32`) + `tag[Bytes]`.
+- **`GossipItem`**: `kind[1]` (`0=Alive, 1=Suspect, 2=Dead, 3=Left`) + `node[NodeInfo]` + `from[4]` (`NodeID`) +
+  `address[Address]`.
+- **`GossipList`**: `count[1]` (`<= 8`) + `count * GossipItem`.
+- **`PeerSample`**: `node[NodeInfo]` + `address[Address]` + `age[2]` (`uint16`).
+- **`SampleList`**: `count[1]` (`<= 4`) + `count * PeerSample`.
+
+### 5.3 Message Types
+
+| Type | Code | Payload Fields (after 6-byte header) | Purpose |
+| :--- | :--- | :--- | :--- |
+| `ConnectRequest` | `0x01` | `nodeInfo[NodeInfo]`, `token[Bytes]`, `auth[Bytes]` | Explicit request to join receiver's active view |
+| `ConnectResponseAck` | `0x02` | `token[Bytes]`, `self[NodeInfo]`, `peerCount[4]`, `capacity[4]`, `sample[SampleList]` | Join accepted; echoes `token` + peer sample |
+| `ConnectResponseRedirect` | `0x03` | `altAddress[Address]`, `reason[Error]` | Receiver at capacity; suggests healthier/less-loaded peer |
+| `ConnectResponseRejected` | `0x04` | `reason[Error]` | Join rejected with structured error |
+| `Ping` | `0x05` | `seqNo[4]`, `origin[NodeInfo]`, `targetId[4]`, `gossip[GossipList]`, `sample[SampleList]` | Direct liveness probe + piggybacked gossip & peer samples |
+| `PingRequest` | `0x06` | `seqNo[4]`, `origin[NodeInfo]`, `targetId[4]`, `targetAddress[Address]`, `gossip[GossipList]` | Indirect probe request routed via relay to `targetAddress` |
+| `Ack` | `0x07` | `seqNo[4]`, `responder[NodeInfo]`, `gossip[GossipList]`, `sample[SampleList]` | Probe acknowledgement + piggybacked gossip & peer samples |
+| `Nack` | `0x08` | `seqNo[4]`, `responder[NodeInfo]`, `targetId[4]` | Lifeguard negative ack when relay's probe to target timed out |
+| `Leave` | `0x09` | `nodeInfo[NodeInfo]` | Graceful voluntary departure notification |
+| `Broadcast` | `0x0A` | `nodeInfo[NodeInfo]` | Optional LAN discovery seed announcement |
+
+---
+
+## 6. Engine Integration Loop
+
+A driver integrates `TribeEngine` using a single wakeup timer and a single datagram receive handler:
+
+1. Construct the engine once with `makeTribeEngine(memManager, selfInfo, selfAddr, settings, rngSeed)`.
+2. Register initial bootstrap seeds with `engine.addSeed(seedAddr, nowMs)`.
+3. On each received datagram:
+   - Verify transport framing / HMAC (if configured) to obtain `SenderTrust` and inner payload.
+   - Parse the payload with `MessageParser::parse(reader, clusterId)`.
+   - Call `engine.onMessage(nowMs, srcAddr, msg, trust)`.
+   - Execute emitted `StepOutput::directives` (`SendDatagram`) and handle `StepOutput::events` (`PeerJoined`,
+     `PeerSuspected`, `PeerRefuted`, `PeerDead`, `PeerLeft`, `PeerRemoved`, `SelfRefuted`).
+   - Re-arm the single timer to `engine.nextDeadlineMs()`.
+4. When the timer fires at `nowMs`, call `engine.onTick(nowMs)`, process `StepOutput`, and re-arm to
+   `engine.nextDeadlineMs()`.
+5. On graceful shutdown, call `engine.leave(nowMs)` and transmit the returned `LeaveMessage` directives before
+   closing the socket.
