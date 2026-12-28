@@ -210,3 +210,8 @@ that a new message type can not forget it.
   is strictly bounded at `O(activePeers * T_probe)`.
 - **Ringpop-style flap dampening:** track rapid `Alive <-> Suspected` oscillation (`flapScore`) so flapping links are
   observable and can be penalized in redirect/probe decisions.
+- **Linux `nf_conntrack` & UDP receive buffers on real hardware (observed in 100k-peer homelab testing):**
+  hosts running Docker/Kubernetes enable `nf_conntrack`, whose default table (`262,144`) overflows under high-fanout UDP
+  gossip and fails outbound `sendto()` with `EPERM`, while default 212 KiB `SO_RCVBUF` drops tens of thousands of packets
+  on bootstrap sockets during join storms. In production, bypass conntrack for gossip UDP ports (`raw` table `NOTRACK`)
+  and raise `net.core.rmem_max` / `SO_RCVBUF` on entry-point sockets.

@@ -90,6 +90,28 @@ build/Release/bin/tribe_sim --nodes 100000 --seconds 90 --kill 0.01
 - **5% datagram loss:** **0** false deaths in 10,000 nodes over 60 s (down from 191–224 in 30 s), and **1** in 100,000 nodes over 60 s (6M probes, `1-side%` **0.00%**).
 - **One-sided links 60 s after joining (`10,000` nodes):** **0.00%** at 10 ms, **0.00%** at 50 ms, and **0.00%** at 10–100 ms.
 
+#### Real-hardware homelab load test (Step 3, 3 physical hosts over LAN)
+
+Measured with a sharded `epoll` multi-peer harness (one real non-blocking kernel UDP socket and `TribeEngine` per peer,
+HMAC-SHA256 enabled, 4 cross-host bootstrap endpoints) across `carbon-ghost` (20 cores, `rmem_max` 212 KiB),
+`tiny-core-srv.local` (8 cores, Docker), and `mighty-core-srv.local` (28 cores, Docker):
+
+| Real peers (total) | Partial views (`carbon` / `tiny` / `mighty`) | Joined | RSS/host | Steady LAN traffic (total) | False deaths | What broke / limited scaling |
+| --- | --- | --- | --- | --- | --- | --- |
+| **1,000** | `16/12`, `8/6`, `24/18` | 1,000 / 1,000 (< 10 s) | 7–8 MB | ~2k pkt/s (~0.22 MB/s) | **0** | Nothing (`0` drops, `0` suspects) |
+| **10,000** | `16/12`, `8/6`, `32/24` | 10,000 / 10,000 (< 15 s) | 27–37 MB | ~20k pkt/s (~2.0 MB/s) | **0** | Default `Solace::getSystemHeapMemoryManager()` 16 MiB cap (~2k–3.2k engines); fixed by passing an explicitly budgeted `MemoryManager`. After that: `0` drops, `0` suspects |
+| **100,000** | `16/12` on all 3 hosts (20 s join) | 100,000 / 100,000 (< 25 s) | 262 MB | ~225k pkt/s (~22 MB/s; ~300k peak) | **0** | 1) **44,205 kernel `RcvbufErrors`** on `carbon-ghost` during join storm (2 bootstrap sockets with 212 KiB `rmem_max`). 2) **`nf_conntrack` saturated (`262,144/262,144`)** on both Docker servers (~20k outbound `sendto` `EPERM` drops/host) |
+| **100,000** | `16/12`, `8/6`, `8/6` (20 s join, pre-filled conntrack) | 100,000 / 100,000 (< 25 s) | 228–262 MB | ~238k pkt/s (~22 MB/s; ~319k peak) | **0** | >205k combined kernel drops (`55.8k` `RcvbufErrors` + `149.8k` conntrack `EPERM`); triggered 1,127 suspicions & 492 self-refutations, still **0** false deaths |
+
+Key takeaways confirmed on real hardware:
+- **Step 4 (join storm offloading) & Step 5 (`SO_RCVBUF` + batched `recvmmsg`/`sendmmsg`) are the real next bottlenecks**
+  at 100k+: bootstrap sockets dropped 44k–56k datagrams in the kernel receive buffer during a 20 s ramp.
+- **Linux `nf_conntrack` is a silent killer for high-fanout UDP gossip on Docker/Kubernetes hosts:** 33k peers × 15 links
+  exhausted `nf_conntrack_max = 262,144`, causing kernel `sendto` `EPERM` drops. Production deployments must exempt the
+  gossip UDP port range with `iptables -t raw -j NOTRACK` (or raise `nf_conntrack_max`).
+- **Default `ulimit -Sn = 1024`** on Ubuntu servers must be raised (`ulimit -n`) for multi-socket harnesses, and callers
+  hosting thousands of engines in one process must supply a sized `Solace::MemoryManager`.
+
 #### Why links are one-sided
 
 A node holds a peer that does not hold it. Nothing repairs that today: a `Ping` from a stranger gets a normal `Ack`. It gets

@@ -122,16 +122,16 @@ private:
 
 	/// In front of each datagram in a mailbox.
 	struct Header {
-		Solace::uint32 to;
-		Solace::uint32 from;
-		Solace::uint32 number;  ///< Of the datagrams of this sender.
-		Solace::uint32 size;
+		Solace::uint32 to{0};
+		Solace::uint32 from{0};
+		Solace::uint32 number{0};  ///< Of the datagrams of this sender.
+		Solace::uint32 size{0};
 	};
 
 	struct Mail {
-		Header              header;
-		Solace::uint32      turn;  ///< Random, so that no sender is always the first.
-		Solace::byte const* payload;
+		Header              header{};
+		Solace::uint32      turn{0};  ///< Random, so that no sender is always the first.
+		Solace::byte const* payload{nullptr};
 	};
 
 	struct Node {
