@@ -126,6 +126,7 @@ std::size_t
 engineMemory(SimulationSettings const& settings) noexcept {
 	auto const& membership = settings.membership;
 	auto const  engine     = (membership.maxPeers * (sizeof(MemberEntry) + sizeof(NodeID)))
+			+ (2U * SlotIndex::cellsFor(membership.maxPeers) * sizeof(SlotIndex::Cell))
 			+ (membership.maxSeeds * sizeof(SeedEntry)) + (membership.maxTombstones * sizeof(TombstoneEntry))
 			+ (membership.maxGossipEntries * sizeof(GossipQueueEntry));
 

@@ -574,6 +574,68 @@ TEST_F(TestProtocol, nextDeadlineIsNeverInThePast) {
 }
 
 
+TEST_F(TestProtocol, nextDeadlineIsThatOfTheSuspicionThatEndsFirst) {
+	// The probe never ends and nobody is looked for, so only suspicions have deadlines.
+	constexpr TimestampMs Never = 1'000'000'000U;
+	auto engine = makeEngine(MembershipSettings{.maxPeers = 16, .targetPeers = 0, .ackTimeoutMs = Never});
+
+	uint32       gen          = 1;
+	uint32       withSuspects = 0;
+	uint32       random       = 1;
+	TimestampMs  now          = 1000;
+	auto const   next         = [&random](uint32 limit) {
+		random = random * 1664525U + 1013904223U;
+
+		return random / 65536U % limit;
+	};
+	auto const   addressOf    = [](uint32 id) { return makeIPv4Address(10, 0, 1, static_cast<uint8>(id), 5670); };
+	auto const   teller       = NodeInfo{.id = {100}, .gen = 1};
+	ASSERT_TRUE(engine.onMessage(0, otherAddr, ConnectRequest{.nodeInfo = teller}).isOk());  // Never leaves
+	for (int step = 0; step < 5000; ++step) {
+		now += 3000;
+		NodeInfo const peer{.id = {2U + next(8)}, .gen = ++gen};
+		auto const     known = engine.model().findMember(peer.id);
+		GossipList     gossip{};
+		switch (next(6)) {
+		case 0:
+			ASSERT_TRUE(engine.onMessage(now, addressOf(peer.id.value), DisconnectMessage{.nodeInfo = peer}).isOk());
+			break;
+		case 1:
+		case 2:
+			ASSERT_TRUE(engine.onMessage(now, addressOf(peer.id.value), ConnectRequest{.nodeInfo = peer}).isOk());
+			break;
+		case 3:
+			ASSERT_TRUE(gossip.push_back(GossipItem{
+					.kind = GossipKind::Alive, .node = peer, .from = peer.id, .address = addressOf(peer.id.value)}).isOk());
+			break;
+		default:
+			ASSERT_TRUE(gossip.push_back(GossipItem{
+					.kind = GossipKind::Suspect,
+					.node = NodeInfo{.id = peer.id, .gen = known ? (*known).generation : 0U},
+					.from = NodeID{.value = 50U + next(5)}}).isOk());
+			break;
+		}
+		ASSERT_TRUE(engine.onMessage(now, otherAddr,
+				PingMessage{.seqNo = 1, .origin = teller, .targetId = selfNodeInfo.id, .gossip = gossip}).isOk());
+		ASSERT_TRUE(engine.onTick(now).isOk());
+
+		Optional<TimestampMs> first{none};
+		for (auto const& entry : engine.model().members()) {
+			if (TribeModel::isSuspected(entry.peer) && (!first || entry.peer.suspicion.deadlineMs < *first)) {
+				first = entry.peer.suspicion.deadlineMs;
+			}
+		}
+		if (first) {
+			++withSuspects;
+			ASSERT_EQ(*first, *engine.nextDeadlineMs()) << "at step " << step;
+		} else if (auto const deadline = engine.nextDeadlineMs(); deadline) {
+			ASSERT_GE(*deadline, Never) << "at step " << step;
+		}
+	}
+	EXPECT_LT(1000U, withSuspects);
+}
+
+
 TEST_F(TestProtocol, fullRelayTableAnswersWithNack) {
 	auto engine = makeEngine(MembershipSettings{.maxPeers = 4, .targetPeers = 2});
 
@@ -650,7 +712,7 @@ TEST_F(TestProtocol, oneSidedLinkRepairedOnConnectAckOverflowAndDirectPing) {
 }
 
 
-TEST_F(TestProtocol, deadRumorForgetsSeedAndGossipSuspectPreservesAccuser) {
+TEST_F(TestProtocol, deadRumorForgetsSeedAndSuspectRumorIsNotEchoed) {
 	auto engine = makeEngine(MembershipSettings{.maxPeers = 4, .targetPeers = 2});
 	ASSERT_TRUE(engine.onMessage(0, remoteAddr, ConnectRequest{.nodeInfo = peerNodeInfo}).isOk());
 	ASSERT_TRUE(engine.onMessage(0, otherAddr, ConnectRequest{.nodeInfo = otherNodeInfo}).isOk());
@@ -687,7 +749,7 @@ TEST_F(TestProtocol, deadRumorForgetsSeedAndGossipSuspectPreservesAccuser) {
 	}).isOk());
 	EXPECT_TRUE(engine.model().findSeed(deadAddr).isNone());
 
-	// Receiving Suspect(peer 2, from=3) preserves from=3 in gossip queue (no echo confirmation).
+	// Receiving Suspect(peer 2, from=3) queues nothing, so nobody counts it twice (no echo confirmation).
 	GossipList suspectGossip{};
 	ASSERT_TRUE(suspectGossip.push_back(GossipItem{
 			.kind = GossipKind::Suspect,
@@ -701,14 +763,9 @@ TEST_F(TestProtocol, deadRumorForgetsSeedAndGossipSuspectPreservesAccuser) {
 			.gossip   = suspectGossip,
 	}).isOk());
 
-	bool foundSuspect = false;
 	for (auto const& entry : engine.gossipQueue()) {
-		if (entry.item.node.id == peerNodeInfo.id && entry.item.kind == GossipKind::Suspect) {
-			foundSuspect = true;
-			EXPECT_EQ(otherNodeInfo.id, entry.item.from);
-		}
+		EXPECT_FALSE(entry.item.node.id == peerNodeInfo.id && entry.item.kind == GossipKind::Suspect);
 	}
-	EXPECT_TRUE(foundSuspect);
 }
 
 
@@ -742,6 +799,61 @@ TEST_F(TestProtocol, requestsUnderWayCountAgainstTheTarget) {
 
 	// Nobody answered in time. Those places are free again.
 	EXPECT_GT(requestsAt(1020), 0U);
+}
+
+
+TEST_F(TestProtocol, onlySomeRequestsAreUnderWayAtATime) {
+	auto engine = makeEngine(MembershipSettings{.maxPeers = 128, .targetPeers = 96, .maxJoinsUnderWay = 4});
+
+	// As while many join: each moment brings another address. At least half of seedRetryMs = 2000 passes before
+	// anybody is asked again.
+	uint32     requests = 0;
+	Address    asked{};
+	auto const hearOfOneMore = [&](uint8 number) {
+		TimestampMs const now = TimestampMs{number} * 10U;
+		ASSERT_TRUE(engine.addSeed(makeIPv4Address(10, 0, 1, number, 5670), now).isOk());
+		auto const out = engine.onTick(now).unwrap();
+		for (auto const& directive : out.directives) {
+			auto const& sent = std::get<SendDatagram>(directive);
+			if (std::holds_alternative<ConnectRequest>(sent.message)) {
+				++requests;
+				asked = sent.destination;
+			}
+		}
+	};
+	for (uint8 i = 1; i <= 20; ++i) {
+		hearOfOneMore(i);
+	}
+	EXPECT_EQ(4U, requests);
+
+	// An answer makes room for one more.
+	auto const token = (*engine.model().findSeed(asked)).token;
+	ASSERT_TRUE(engine.onMessage(200, asked, ConnectResponseAck{.token = token.view(), .self = peerNodeInfo}).isOk());
+	ASSERT_EQ(1U, engine.model().members().size());
+	hearOfOneMore(21);
+	hearOfOneMore(22);
+	EXPECT_EQ(5U, requests);
+}
+
+
+TEST_F(TestProtocol, seedWhoseAnswerIsDueKeepsItsPlace) {
+	auto       engine   = makeEngine(MembershipSettings{.maxPeers = 128, .targetPeers = 96, .maxSeeds = 4});
+	auto const hearOf   = [&](PeerSample const& sample, TimestampMs nowMs) {
+		PingMessage ping{.seqNo = 1, .origin = otherNodeInfo, .targetId = selfNodeInfo.id};
+		ASSERT_TRUE(ping.sample.push_back(sample).isOk());
+		ASSERT_TRUE(engine.onMessage(nowMs, otherAddr, ping).isOk());
+	};
+	hearOf({.node = peerNodeInfo, .address = remoteAddr, .age = 5}, 0);
+	ASSERT_EQ(1U, engine.onTick(0).unwrap().directives.size());
+	auto const token = (*engine.model().findSeed(remoteAddr)).token;
+
+	// Before the answer, this node hears of more and fresher peers than it has room for.
+	for (uint8 i = 0; i < 40; ++i) {
+		hearOf({.node = {.id = {100U + i}, .gen = 1}, .address = makeIPv4Address(10, 0, 1, i, 5670)}, 10U + i);
+	}
+
+	ASSERT_TRUE(engine.onMessage(100, remoteAddr, ConnectResponseAck{.token = token.view(), .self = peerNodeInfo}).isOk());
+	EXPECT_TRUE(engine.model().findMember(peerNodeInfo.id).isSome());
 }
 
 
@@ -894,4 +1006,89 @@ TEST_F(TestProtocol, rumorsAboutAnEarlierIncarnationAreAnsweredWithAlive) {
 		}
 		EXPECT_EQ(1U, found);
 	}
+}
+
+
+TEST_F(TestProtocol, suspicionIsOnlyPassedOnByThoseWhoFoundIt) {
+	auto       engine     = makeEngine();
+	auto const isPassedOn = [&engine, this](NodeID suspect) {
+		for (auto const& entry : engine.gossipQueue()) {
+			if (entry.item.node.id == suspect && entry.item.kind == GossipKind::Suspect) {
+				EXPECT_EQ(selfNodeInfo.id, entry.item.from);
+				return true;
+			}
+		}
+		return false;
+	};
+	ASSERT_TRUE(engine.onMessage(0, remoteAddr, ConnectRequest{.nodeInfo = peerNodeInfo}).isOk());
+	ASSERT_TRUE(engine.onMessage(0, otherAddr, ConnectRequest{.nodeInfo = otherNodeInfo}).isOk());
+
+	// A rumor is believed, and has an effect here, but goes no further. Not even when it names this node as its origin.
+	for (auto const from : {otherNodeInfo.id, selfNodeInfo.id}) {
+		GossipList rumors{};
+		ASSERT_TRUE(rumors.push_back(GossipItem{.kind = GossipKind::Suspect, .node = peerNodeInfo, .from = from}).isOk());
+		ASSERT_TRUE(engine.onMessage(10, otherAddr, PingMessage{
+				.seqNo = 1, .origin = otherNodeInfo, .targetId = selfNodeInfo.id, .gossip = rumors}).isOk());
+		EXPECT_TRUE(TribeModel::isSuspected(*engine.model().findMember(peerNodeInfo.id)));
+		EXPECT_FALSE(isPassedOn(peerNodeInfo.id));
+	}
+
+	// Nobody answers, so the probes fail here as well. That is a finding of this node.
+	for (TimestampMs now = 20; now < 10000 && !isPassedOn(peerNodeInfo.id); now += 10) {
+		ASSERT_TRUE(engine.onTick(now).isOk());
+	}
+	EXPECT_TRUE(isPassedOn(peerNodeInfo.id));
+}
+
+
+TEST_F(TestProtocol, whoKnowsANewerIncarnationAnswersForTheSuspect) {
+	NodeInfo const refuted{.id = peerNodeInfo.id, .gen = 7};
+	auto const     answerTo = [&](GossipKind kind, uint32 rumoredGen) {
+		auto engine = makeEngine();
+		EXPECT_TRUE(engine.onMessage(0, remoteAddr, ConnectRequest{.nodeInfo = refuted}).isOk());
+		EXPECT_TRUE(engine.onMessage(0, otherAddr, ConnectRequest{.nodeInfo = otherNodeInfo}).isOk());
+		// Until the news that they joined is gone.
+		for (uint32 i = 0; i < 100U && !engine.gossipQueue().empty(); ++i) {
+			EXPECT_TRUE(engine.onMessage(5, otherAddr, PingMessage{
+					.seqNo = 1, .origin = otherNodeInfo, .targetId = selfNodeInfo.id}).isOk());
+		}
+		EXPECT_TRUE(engine.gossipQueue().empty());
+
+		GossipList rumors{};
+		EXPECT_TRUE(rumors.push_back(GossipItem{
+				.kind = kind, .node = {.id = refuted.id, .gen = rumoredGen}, .from = otherNodeInfo.id}).isOk());
+		auto const out = engine.onMessage(10, otherAddr, PingMessage{
+				.seqNo = 2, .origin = otherNodeInfo, .targetId = selfNodeInfo.id, .gossip = rumors}).unwrap();
+		return std::get<AckMessage>(std::get<SendDatagram>(out.directives[0]).message).gossip;
+	};
+
+	// The answer has the incarnation that the suspect chose itself. Nobody else may raise it.
+	GossipItem const alive{.kind = GossipKind::Alive, .node = refuted, .from = selfNodeInfo.id, .address = remoteAddr};
+	for (auto const kind : {GossipKind::Suspect, GossipKind::Dead}) {
+		EXPECT_TRUE(answerTo(kind, 3).contains(alive));
+		// About the current incarnation, this node knows no better.
+		EXPECT_FALSE(answerTo(kind, refuted.gen).contains(alive));
+	}
+}
+
+
+TEST_F(TestProtocol, nobodyAnswersForAPeerThatIsSuspectedHereToo) {
+	NodeInfo const suspect{.id = peerNodeInfo.id, .gen = 7};
+	auto           engine = makeEngine();
+	ASSERT_TRUE(engine.onMessage(0, remoteAddr, ConnectRequest{.nodeInfo = suspect}).isOk());
+	ASSERT_TRUE(engine.onMessage(0, otherAddr, ConnectRequest{.nodeInfo = otherNodeInfo}).isOk());
+	for (uint32 i = 0; !engine.gossipQueue().empty(); ++i) {
+		ASSERT_LT(i, 100U);
+		ASSERT_TRUE(engine.onMessage(5, otherAddr, PingMessage{
+				.seqNo = 1, .origin = otherNodeInfo, .targetId = selfNodeInfo.id}).isOk());
+	}
+
+	for (auto const gen : {suspect.gen, 3U}) {
+		GossipList rumors{};
+		ASSERT_TRUE(rumors.push_back(GossipItem{
+				.kind = GossipKind::Suspect, .node = {.id = suspect.id, .gen = gen}, .from = otherNodeInfo.id}).isOk());
+		ASSERT_TRUE(engine.onMessage(10, otherAddr, PingMessage{
+				.seqNo = 2, .origin = otherNodeInfo, .targetId = selfNodeInfo.id, .gossip = rumors}).isOk());
+	}
+	EXPECT_TRUE(engine.gossipQueue().empty());
 }

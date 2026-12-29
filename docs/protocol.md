@@ -41,6 +41,10 @@ To prevent the overlay from saturating all nodes at `maxPeers` and causing join 
 - A node **proactively initiates outbound `ConnectRequest`s** from its passive view only while
   `members.size() < targetPeers`. Requests whose answer is still due count as members here, or a node asks for far more
   peers than it can take during one round trip.
+- **At most `maxJoinsUnderWay` (4) requests wait for an answer at a time.** A node that does not keep up with the answers
+  asks for no more. Otherwise they come so late that it asks again, and the storm feeds itself.
+- **A seed whose answer is due keeps its place** in the passive view. If a fresher sample replaced it, the answer would be
+  ignored: a wasted datagram, and a link that only the other side knows.
 - The remaining `maxPeers - targetPeers` slots are preserved as **headroom for incoming `ConnectRequest`s** from
   newly joining or healing peers.
 - Once a node reaches `maxPeers`, it [splits an edge](#14-joining-a-full-node) for the newcomer. Without headroom
@@ -204,11 +208,19 @@ An item about an **earlier** incarnation (`item.gen < self.gen`) comes from some
 enqueues `Alive(self)` with its current incarnation again. It bumps nothing, does not touch its LHM, and emits no event.
 An `Alive(self)` that is still in the queue is not started anew, so many old rumors do not cause more gossip.
 
+**Others answer for `P` too.** A node that holds `P` as alive with a newer incarnation than a `Suspect` or `Dead` item says
+enqueues `Alive(P)` with the incarnation and address it knows. It never makes up a higher one: only `P` counts its own
+incarnation, and its next refutation would look old otherwise. A node that suspects `P` itself does not answer.
+
 ### 3.6 Infection-Style Gossip and Cyclon Peer Sampling
 
 - **Gossip Queue**: bounded `_gossipQueue` (capacity `maxGossipEntries`). Entries are piggybacked onto `Ping`,
   `PingReq`, and `Ack` packets in **fewest-transmissions-first** order (`MaxGossipPerPacket = 8`) and pruned once
   transmitted `retransmitMult * ceil(log2(N + 1))` times. When full, the most-transmitted entry is evicted.
+- **Who passes on a suspicion**: only a node whose own probe of the peer failed. Who hears a `Suspect` item believes it, asks
+  the suspect, and counts the accuser, but does not gossip it further. If all did, a suspicion that was refuted would start
+  anew at each peer that missed the refutation, and hardly end in a large view, see
+  [why suspicions go on](scaling-to-1m.md#why-suspicions-go-on).
 - **Who passes on a death**: only a node that holds the peer in its active view gossips that it is `Dead` or `Left`. Others
   record the tombstone and stay silent. In a partial view nobody else needs the news, and if all passed it on, it would
   start anew each time it is heard and never end.

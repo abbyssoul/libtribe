@@ -77,6 +77,30 @@ swapPopAt(Vector<T>& vec, typename Vector<T>::size_type index) noexcept {
 	vec.pop_back();
 }
 
+/// Spread the bits: ids are often consecutive, and only the lowest bits of a hash choose its place in the index.
+constexpr uint32
+spreadBits(uint32 value) noexcept {
+	value ^= value >> 16U;
+	value *= 0x85EBCA6BU;
+	value ^= value >> 13U;
+	value *= 0xC2B2AE35U;
+	value ^= value >> 16U;
+
+	return value;
+}
+
+constexpr uint32
+hashOf(NodeID id) noexcept {
+	return spreadBits(id.value);
+}
+
+uint32
+hashOf(Address const& address) noexcept {
+	auto const hash = static_cast<uint64>(hashAddress(address));
+
+	return spreadBits(static_cast<uint32>(hash ^ (hash >> 32U)));
+}
+
 }  // anonymous namespace
 
 
@@ -93,27 +117,82 @@ makeSeedToken(UUID const& uuid) noexcept {
 }
 
 
+Optional<uint32>
+TribeModel::findMemberSlot(NodeID id) const noexcept {
+	Optional<uint32> found{none};
+	auto const       members = _members.view();
+	_membersById.visit(hashOf(id), [&](uint32 slot) noexcept {
+		if (members[slot].id != id) {
+			return false;
+		}
+		found = slot;
+
+		return true;
+	});
+
+	return found;
+}
+
+
 Optional<Peer>
 TribeModel::findMember(NodeID id) const noexcept {
-	for (auto const& entry : _members) {
-		if (entry.id == id) {
-			return entry.peer;
-		}
+	auto const slot = findMemberSlot(id);
+	if (!slot) {
+		return none;
 	}
 
-	return none;
+	return _members.view()[*slot].peer;
 }
 
 
 Optional<Peer&>
 TribeModel::findMember(NodeID id) noexcept {
-	for (auto& entry : _members) {
-		if (entry.id == id) {
-			return entry.peer;
-		}
+	auto const slot = findMemberSlot(id);
+	if (!slot) {
+		return none;
 	}
 
-	return none;
+	return _members.view()[*slot].peer;
+}
+
+
+bool
+TribeModel::isActiveMemberAddress(Address const& address) const noexcept {
+	auto const members = _members.view();
+
+	return _membersByAddress.visit(hashOf(address), [&](uint32 slot) noexcept {
+		return !isDead(members[slot].peer) && members[slot].peer.address == address;
+	});
+}
+
+
+void
+TribeModel::setMemberAddress(uint32 slot, Address const& address) noexcept {
+	auto& peer = _members.view()[slot].peer;
+	if (peer.address == address) {
+		return;
+	}
+
+	_membersByAddress.remove(hashOf(peer.address), slot);
+	peer.address = address;
+	_membersByAddress.insert(hashOf(address), slot);
+}
+
+
+void
+TribeModel::removeMemberAt(uint32 slot) noexcept {
+	auto const& leaving = _members[slot];
+	_membersById.remove(hashOf(leaving.id), slot);
+	_membersByAddress.remove(hashOf(leaving.peer.address), slot);
+
+	// The last member takes the free place.
+	auto const last = static_cast<uint32>(_members.size() - 1);
+	if (slot != last) {
+		auto const& moving = _members[last];
+		_membersById.move(hashOf(moving.id), last, slot);
+		_membersByAddress.move(hashOf(moving.peer.address), last, slot);
+	}
+	swapPopAt(_members, slot);
 }
 
 
@@ -183,7 +262,7 @@ TribeModel::addSeed(Address const& address,
 					SeedToken token,
 					Optional<NodeID> knownId,
 					uint16 age,
-					TimestampMs retryAfterMs) noexcept {
+					TimestampMs nowMs) noexcept {
 	if (address.empty()) {
 		return makeError(TribeError::InvalidAddress, "TribeModel::addSeed");
 	}
@@ -205,7 +284,7 @@ TribeModel::addSeed(Address const& address,
 			.token        = token,
 			.knownId      = knownId,
 			.age          = age,
-			.retryAfterMs = retryAfterMs,
+			.retryAfterMs = nowMs,
 			.rejected     = false,
 	};
 
@@ -228,10 +307,11 @@ TribeModel::addSeed(Address const& address,
 		}
 	}
 
-	// Cyclon freshness fallback: evict the oldest seed if the incoming sample is strictly fresher.
+	// Cyclon freshness fallback: evict the oldest seed if the incoming sample is strictly fresher. Without a seed whose
+	// answer is due, that answer would be ignored, and the other side would hold a link that nobody knows here.
 	SeedEntry* oldest = nullptr;
 	for (auto& entry : _seeds) {
-		if (entry.seed.age > age && (!oldest || entry.seed.age > oldest->seed.age)) {
+		if (!entry.seed.isAwaited(nowMs) && entry.seed.age > age && (!oldest || entry.seed.age > oldest->seed.age)) {
 			oldest = &entry;
 		}
 	}
@@ -252,7 +332,7 @@ TribeModel::replaceSeed(Address const& victim,
 						SeedToken token,
 						Optional<NodeID> knownId,
 						uint16 age,
-						TimestampMs retryAfterMs) noexcept {
+						TimestampMs nowMs) noexcept {
 	if (address.empty()) {
 		return false;
 	}
@@ -274,7 +354,7 @@ TribeModel::replaceSeed(Address const& victim,
 			.token        = token,
 			.knownId      = knownId,
 			.age          = age,
-			.retryAfterMs = retryAfterMs,
+			.retryAfterMs = nowMs,
 			.rejected     = false,
 	};
 
@@ -295,7 +375,7 @@ TribeModel::replaceSeed(Address const& victim,
 	// 2. Cyclon swap: replace the entry we just handed off to the peer.
 	if (!victim.empty()) {
 		for (auto& entry : _seeds) {
-			if (entry.address == victim) {
+			if (entry.address == victim && !entry.seed.isAwaited(nowMs)) {
 				entry.address = address;
 				entry.seed    = newSeed;
 
@@ -304,10 +384,10 @@ TribeModel::replaceSeed(Address const& victim,
 		}
 	}
 
-	// 3. Evict the oldest seed if its age is at least as old as the incoming sample.
+	// 3. Evict the oldest seed if its age is at least as old as the incoming sample, except where an answer is due.
 	SeedEntry* oldest = nullptr;
 	for (auto& entry : _seeds) {
-		if (entry.seed.age >= age && (!oldest || entry.seed.age > oldest->seed.age)) {
+		if (!entry.seed.isAwaited(nowMs) && entry.seed.age >= age && (!oldest || entry.seed.age > oldest->seed.age)) {
 			oldest = &entry;
 		}
 	}
@@ -373,12 +453,11 @@ TribeModel::addPeer(Address const& address, NodeInfo nodeInfo, TimestampMs nowMs
 		return Ok();
 	}
 
-	auto maybePeer = findMember(nodeInfo.id);
-	if (maybePeer) {
-		auto& peer = *maybePeer;
+	if (auto const slot = findMemberSlot(nodeInfo.id); slot) {
+		auto& peer = _members.view()[*slot].peer;
 		if (peer.generation < nodeInfo.gen) {
+			setMemberAddress(*slot, address);
 			peer.generation           = nodeInfo.gen;
-			peer.address              = address;
 			peer.liveness.ttl         = _params.ttl;
 			peer.liveness.probability = Peer::CertainlyAlive;
 			peer.liveness.state       = Peer::State::Alive;
@@ -412,34 +491,33 @@ TribeModel::addPeer(Address const& address, NodeInfo nodeInfo, TimestampMs nowMs
 		return makeError(TribeError::CapacityExceeded, "TribeModel::addPeer");
 	}
 
+	auto const slot = static_cast<uint32>(_members.size() - 1);
+	_membersById.insert(hashOf(nodeInfo.id), slot);
+	_membersByAddress.insert(hashOf(address), slot);
+
 	return Ok();
 }
 
 
 void
 TribeModel::forgetPeer(NodeID peerId) noexcept {
-	auto const count = _members.size();
-	for (Vector<MemberEntry>::size_type i = 0; i < count; ++i) {
-		if (_members[i].id == peerId) {
-			swapPopAt(_members, i);
-
-			return;
-		}
+	if (auto const slot = findMemberSlot(peerId); slot) {
+		removeMemberAt(*slot);
 	}
 }
 
 
 void
 TribeModel::updatePeerAddress(NodeInfo nodeInfo, Address const& newAddress) noexcept {
-	auto maybePeer = findMember(nodeInfo.id);
-	if (!maybePeer) {
+	auto const slot = findMemberSlot(nodeInfo.id);
+	if (!slot) {
 		return;
 	}
 
-	auto& peer = *maybePeer;
+	auto& peer = _members.view()[*slot].peer;
 	if (peer.generation <= nodeInfo.gen) {
 		peer.generation = nodeInfo.gen;
-		peer.address    = newAddress;
+		setMemberAddress(*slot, newAddress);
 	}
 }
 
@@ -490,10 +568,10 @@ TribeModel::decayPeerInfo(uint16 ttlDelta, uint32 decayTimeMs, float32 decayRate
 													 : static_cast<uint16>(0);
 	}
 
-	Vector<MemberEntry>::size_type memberIdx = 0;
+	uint32 memberIdx = 0;
 	while (memberIdx < _members.size()) {
 		if (isExpired(_members[memberIdx].peer)) {
-			swapPopAt(_members, memberIdx);
+			removeMemberAt(memberIdx);
 		} else {
 			++memberIdx;
 		}
@@ -522,7 +600,24 @@ makeTribeModel(MemoryManager& memManager, NodeInfo self, MembershipSettings cons
 		return maybeSeeds.moveError();
 	}
 
-	return Ok(TribeModel{self, settings, maybeMembers.moveResult(), maybeSeeds.moveResult()});
+	auto maybeById = makeSlotIndex(memManager, settings.maxPeers);
+	if (!maybeById) {
+		return maybeById.moveError();
+	}
+
+	auto maybeByAddress = makeSlotIndex(memManager, settings.maxPeers);
+	if (!maybeByAddress) {
+		return maybeByAddress.moveError();
+	}
+
+	return Ok(TribeModel{
+			self,
+			settings,
+			maybeMembers.moveResult(),
+			maybeSeeds.moveResult(),
+			maybeById.moveResult(),
+			maybeByAddress.moveResult(),
+	});
 }
 
 

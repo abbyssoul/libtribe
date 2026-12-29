@@ -2,6 +2,7 @@ set(SOURCE_FILES
     errorDomain.cpp
     networkAddress.cpp
     ostream.cpp
+    slotIndex.cpp
     tribe.cpp
     tribeModel.cpp
     broadcastModel.cpp

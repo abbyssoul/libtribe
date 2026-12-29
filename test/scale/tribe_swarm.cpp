@@ -276,6 +276,7 @@ std::size_t
 engineMemory(Options const& options) noexcept {
 	auto const& membership = options.membership;
 	auto const  engine     = (std::size_t{membership.maxPeers} * (sizeof(MemberEntry) + sizeof(NodeID)))
+			+ (2U * SlotIndex::cellsFor(membership.maxPeers) * sizeof(SlotIndex::Cell))
 			+ (membership.maxSeeds * sizeof(SeedEntry)) + (membership.maxTombstones * sizeof(TombstoneEntry))
 			+ (membership.maxGossipEntries * sizeof(GossipQueueEntry));
 

@@ -1,6 +1,6 @@
 # Plan: a cluster of 1,000,000 peers
 
-**Status:** plan of 28 December 2026. Steps 1, 2 and 3 are done, see [Baseline](#baseline) and [Step 3](#3-an-overlay-that-heals-done). [Step 5](#5-a-driver-for-production) has begun. Steps 4, 6 and 7 are open.
+**Status:** plan of 28 December 2026. Steps 1, 2 and 3 are done, see [Baseline](#baseline) and [Step 3](#3-an-overlay-that-heals-done). [Step 5](#5-a-driver-for-production) has begun. [Step 4](#4-entry-points-that-survive-a-storm) is done for storms among peers, not for the entry points. Steps 6 and 7 are open.
 [Views of 60% to 80% of the cluster](#large-views-on-real-computers) were tested on real computers: they showed a fault, which
 is fixed, and limits.
 
@@ -186,6 +186,15 @@ most of its time on clients that had given up.
 
 **Done when** no node takes more than 5,000 messages/s while 1,000,000 nodes join within a minute.
 
+**Done so far: the storm among the peers themselves**, which large views cause when they fill. Three changes, see
+[what they brought](#the-join-storm-of-large-views):
+
+- Members are found by id and by address with an index, and the next suspicion that ends is known without a search.
+- A node has at most `maxJoinsUnderWay` (4) requests that wait for an answer.
+- A seed whose answer is due is not replaced by a fresher one.
+
+The four points above are open. They are about the entry points, and matter with far more than 10,000 peers.
+
 ### 5. A driver for production
 
 `examples/tribe_peer.cpp` is the reference, so its limits get copied:
@@ -333,11 +342,12 @@ each, except where it says so. At one moment, 1%, 2% or 10% of the peers were ki
    - After that, three runs lost 29,114, 18,882 and 10,189 datagrams in the join storm, and **nobody was declared dead
      wrongly**. In the simulator, small views find deaths as fast as before. At rest the traffic is the same. It is 2% higher
      after 1% die, and up to 25% while 30% are dead.
-2. **Suspicions do not end soon. Cause found, open.** They went on for minutes after the storm, 600 to 1,100 each second in
-   the cluster, see [why](#why-suspicions-go-on). They cost gossip, but no peers any more.
+2. **Suspicions did not end soon. Fixed.** They went on for minutes after the storm, 600 to 1,100 each second in the
+   cluster, see [why](#why-suspicions-go-on).
 3. **The time for a datagram grows with the view.** 270 µs with 14,000 peers on a Pi and on the notebook, and 390 µs and 350 µs with
    27,000. A peer gets a ping from each of `n` peers every 12 s or so, so the load grows with the square:
-   **one core is full at 27,000 to 29,000 peers**. 70,000 would need more than 6 cores, or tables with an index.
+   **one core is full at 27,000 to 29,000 peers**. 70,000 would need more than 6 cores, or tables with an index. They have
+   one now, see [the size of a view](#size-of-a-view), but this was not measured again.
 4. **A full core turns a large peer into a dead one.** The two large peers just kept up, until 1% of the cluster died. The
    rumours and probes about that filled their 4 MiB receive buffers, they lost up to 110,000 datagrams in 5 s, and the small
    peers declared them dead. They lost two thirds of their links to them, which the large ones did not know.
@@ -358,7 +368,8 @@ says: views below 256. The first fault was important nevertheless, because a vie
 
 #### Why suspicions go on
 
-Measured on 29 December 2026 with a traced copy, in the simulator and on the five computers. The engine was not changed.
+Measured on 29 December 2026 with a traced copy, in the simulator and on the five computers. The engine was not changed
+for that.
 
 - **All of them are old news.** After the storm, no suspicion began with a probe that failed: all came from rumors. Where the
   true generation of the suspect was known, 16,538 of 16,538 were about one that it had left already.
@@ -383,10 +394,69 @@ of joins in the queue, fewer links were old, but there were more suspicions and 
 With 10,000 real peers and 1,024/768, two runs each: 1,069 and 595 new suspicions/s as it is, **25 and 3** when they are not
 passed on, although one of these runs had the worst storm of the four. Nobody was declared dead wrongly in any of them.
 
-**The proposal** is to pass on only what a peer has found itself: its own probe that failed, and deaths. The price was measured
-with views of 16 and 128, with 5% of the nodes killed, with and without 5% loss, and with churn: the median time to find a
-death changed by less than 1 s, in both directions, and the 99th percentile by 5 s at most. Old generations stay as common as
-before, but hardly anybody hears a rumor that makes them matter.
+#### After the fix
+
+Since then, a peer passes on only a suspicion that its own probe found, and who knows a newer generation of a suspect answers
+with `Alive`. On 29 December 2026, the same five computers ran it. All of them used Ethernet, and 1% of the peers were killed
+(5% of 1,000). "Before" is the engine without these two changes. One run each, and three of the new engine with 1,024/768.
+
+| Peers | View | Suspicions/s, 20 s before the kill: before, now | False deaths: before, now | Deaths found, median: before, now | Traffic of a peer now |
+| --- | --- | --- | --- | --- | --- |
+| 1,000 | 128/96 | 0, 0 | 0, 0 | 27 s, 28 s | 7 kbit/s |
+| 1,000 | 800/600 | 0, 0 | 0, 0 | 29 s, 28 s | 8 kbit/s |
+| 10,000 | 16/12 | 0, 0 | 0, 0 | 14 s, 13 s | 3 kbit/s |
+| 10,000 | 128/96 | 0, 0 | 0, 0 | 44 s, 45 s | 5 kbit/s |
+| 10,000 | 256/192 | -, 0 | -, 0 | -, 49 s | 7 kbit/s |
+| 10,000 | 512/384 | 14, 9 | 0, 0 | 47 s, 50 s | 8 kbit/s |
+| 10,000 | 1,024/768 | 566, **5 to 8** | 0, 0 | 42 s, 46 s to 48 s | 9 kbit/s |
+| 10,000 | 2,048/1,536 | 500, **10** | 36,564, **13** | 44 s, 50 s | 10 kbit/s, 12 before |
+| 10,000 | 256 on the Pis, 1,024 on the notebook, 16 on the servers | -, 0 | -, 0 | -, 35 s | 8 kbit/s |
+
+- Deaths were watched for 70 s, so later ones are missing in the medians.
+- **The price** is 2 s to 6 s in the median with views of 512 and more, as fewer peers confirm a suspicion. With up to 128 there
+  is none. After 70 s about as many deaths were found as before.
+- **Large views are slow to find deaths, with both engines.** With 10,000 peers and 128/96, 44% of the links to dead peers were
+  left after 70 s, and none with 16/12. A peer looks at each other one only every `n` seconds. A rumor probably hardly
+  helps, which was not measured: it goes to a few peers, and with 128 of 10,000 only one in 85 of them holds the dead one. So `Dead` and `Suspect` reach those
+  who need them only when the view is small and its peers know each other, or when it is a large part of the cluster.
+- A view of 2,048 took 150 s to fill, with both Pis at full load, and lost 104,000 datagrams. The 13 false deaths are from then.
+
+#### The join storm of large views
+
+A link needs a `ConnectRequest` and its answer, so 2 datagrams. While views of 768 filled in the simulator, with nodes that
+handle few datagrams a second, it took 5.9: half of the answers were ignored, because the seed that was asked had been
+replaced meanwhile, and 43% of the requests were repeats. A limit of requests, and keeping the seeds that were asked, brought
+2.3 there.
+
+**On the real computers, these two changes alone made it worse:** three runs with 1,024/768 lost 157,000 to 252,000
+datagrams, where the engine before lost 2,000 to 37,000, and declared 1 to 95 healthy peers dead. The simulator gives each
+node a number of datagrams that it can handle, but does not count what each one costs. In a profile, half of the processor
+time went into walks through all members, several for each datagram. Who falls behind collects suspects and repeats, which cost more time again, and stays behind.
+
+So the index came first. Then the two changes help as well. 10,000 peers on the five computers, 29 December 2026:
+
+| View | Engine | Runs | Datagrams lost | All views filled | Datagrams for a link | Suspicions | False deaths |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1,024/768 | before | 4 | 2,231 to 37,054 | 35 s to 40 s | 3.4 to 3.5 | 10,153 to 14,109 | 0 |
+| 1,024/768 | index only | 2 | 46,292 and 103,484 | 25 s | 3.6 | 4,826 and 7,899 | 0 |
+| 1,024/768 | index and kept seeds | 1 | 166,064 | 20 s | 3.1 | 9,357 | 0 |
+| 1,024/768 | index and limit | 1 | 31,081 | 25 s | 3.6 | 2,961 | 0 |
+| 1,024/768 | **all three** | 3 | **61 to 492** | **20 s** | 3.0 | **4 to 41** | 0 |
+| 2,048/1,536 | before | 1 | 104,066 | 120 s | 3.2 | 155,310 | 13 |
+| 2,048/1,536 | index only | 1 | 125,083 | 35 s | 3.3 | 12,680 | 0 |
+| 2,048/1,536 | **all three** | 2 | **28,295 and 31,557** | **35 s to 40 s** | 2.6 | 716 and 2,339 | 0 |
+| 4,096/3,072 | all three | 1 | 37,367 | 60 s | 2.3 | 2,257 | 0 |
+| 512/384 | before, all three | 1 each | 5,946, **0** | 20 s, 15 s | 4.0, 3.3 | 5,398, 0 | 0 |
+| 128/96 | before, all three | 1 each | 0, 0 | 15 s, 15 s | 4.7, 3.6 | 0, 0 | 0 |
+| 16/12 | before, all three | 1 each | 0, 0 | 15 s, 15 s | 4.0, 4.0 | 0, 0 | 0 |
+
+- All peers start within the first 10 s, and that time is part of "filled": 95% of the final size.
+- The index alone does not save datagrams. The peers are faster, so the storm is shorter and stronger.
+- From 2,048 on, both Pis are at full load while views fill, and lose datagrams still. Most of the time is now spent in the
+  network code of the kernel.
+- 4,096/3,072 never filled with the limit and the kept seeds but without the index: 2,197 peers on average after 260 s.
+- On a slow network, 100 ms to 150 ms one way, the limit costs time: 18 s instead of 12 s to fill views of 768 in the
+  simulator. Raise `maxJoinsUnderWay` there: 8 took 14 s.
 
 #### HMAC on ARM
 
@@ -427,20 +497,25 @@ build/Release/bin/tribe_swarm --bind 127.0.0.1:20000 --bootstraps 127.0.0.1:2000
 | Memory of an idle client was the first limit, not speed | 8 KiB for each engine with default settings. Keep it below 10 |
 | Work is wasted in a storm of newcomers | Step 4 |
 | A log that nobody reads stops the server | Step 5 |
-| Anything that searches all sessions breaks at 100,000 | Views are searched linearly. That is fine up to about 256 peers, see below |
+| Anything that searches all sessions breaks at 100,000 | So did walks through a view, from about 1,000 peers on. Members have an index now, see below |
 | Lost packets look like slow or dead peers | Buffers and batches in step 5, measured with loss in step 7 |
 | Our own test tools were the limit more than once | Watch the load generators, and check results that are far off |
 | A small test hides what a large one shows | The 30 nodes of our test joined. 100 did not |
 
 ## Size of a view
 
-A member takes 132 bytes. Time for one `Ping` with 8 rumours and 3 samples, and its `Ack`, on a notebook (i7-1370P):
+A member takes 132 bytes, and 32 to 64 more in the index. Time for one `Ping` with 8 rumours and 3 samples, and its `Ack`, on
+a notebook (i7-1370P):
 
 | Peers in the view | 16 | 64 | 256 | 1,024 | 10,000 | 100,000 |
 | --- | --- | --- | --- | --- | --- | --- |
-| Engine | 0.5 µs | 0.7 µs | 1.1 µs | 4 µs | 52 µs | 1,780 µs |
+| Engine with walks through the view | 0.8 µs | 1.0 µs | 1.5 µs | 3.8 µs | 40 µs | 1,769 µs |
+| Engine with an index | 0.7 µs | 0.7 µs | 0.8 µs | 0.8 µs | 0.8 µs | 1.1 µs |
 
-- Up to 256 peers the linear search costs little. Index the tables only if larger views are wanted.
+- Walks are left where they are rare: with each probe while there are suspects, and when the suspicion that ends first is
+  over.
+- `makeTribeEngine()` without a `MemoryManager` uses that of the system, which libsolace limits to 16 MiB for all its users.
+  A view of 100,000 does not fit in there any more: pass a larger one.
 - **A larger view finds deaths later:** one peer is probed in each `probeIntervalMs`. With 256 peers and 1 s, a round takes
   more than 4 minutes. Shorten the interval when raising `maxPeers`.
 - `targetPeers` has to be below `maxPeers`. Without headroom, a full node can only redirect, and the cluster can stop
@@ -448,5 +523,4 @@ A member takes 132 bytes. Time for one `Ping` with 8 rumours and 3 samples, and 
 
 ## Not a goal
 
-A node that holds 100,000 peers itself would need indexed tables, a timer wheel, many probes at once, and one shard for
-each core. That is another engine. Partial views exist so that nobody needs it.
+A node that holds 100,000 peers itself would need a timer wheel, many probes at once, and one shard for each core. That is another engine. Partial views exist so that nobody needs it.

@@ -24,6 +24,9 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <map>
+#include <random>
 #include <type_traits>
 
 
@@ -266,4 +269,74 @@ TEST(TestTribeModel, ageSeedsAndReplaceSeedCyclonSwap) {
 	model.forgetSeedById(NodeID{.value = 2});
 	EXPECT_TRUE(model.findSeed(seedB).isNone());
 	EXPECT_EQ(1U, model.seeds().size());
+}
+
+
+TEST(TestTribeModel, membersAreFoundWhileTheyComeGoAndMove) {
+	constexpr Solace::uint32 Ids       = 60;
+	constexpr Solace::uint32 Addresses = 40;  // Fewer than ids, so that some peers have the same address.
+	auto const addressOf = [](Solace::uint32 i) { return makeIPv4Address(10, 0, 0, static_cast<Solace::uint8>(i), 7000); };
+
+	auto model = makeTribeModel(NodeInfo{{1000}, 0}, MembershipSettings{.maxPeers = 33}).unwrap();
+
+	std::map<Solace::uint32, Solace::uint32> expected{};  // Id to address
+	Solace::uint32                           gen = 0;
+	std::mt19937                             random{7};
+	for (int step = 0; step < 20000; ++step) {
+		auto const id      = static_cast<Solace::uint32>(random() % Ids);
+		auto const address = static_cast<Solace::uint32>(random() % Addresses);
+		switch (random() % 4U) {
+		case 0:
+		case 1:
+			if (model.addPeer(addressOf(address), NodeInfo{{id}, ++gen})) {
+				expected[id] = address;
+			} else {
+				ASSERT_EQ(33U, expected.size());
+				ASSERT_FALSE(expected.contains(id));
+			}
+			break;
+		case 2:
+			model.forgetPeer({id});
+			expected.erase(id);
+			break;
+		default:
+			model.updatePeerAddress(NodeInfo{{id}, ++gen}, addressOf(address));
+			if (expected.contains(id)) {
+				expected[id] = address;
+			}
+			break;
+		}
+
+		ASSERT_EQ(expected.size(), model.members().size());
+		for (Solace::uint32 i = 0; i < Ids; ++i) {
+			auto const peer = model.findMember({i});
+			ASSERT_EQ(expected.contains(i), peer.isSome()) << i << " at step " << step;
+			if (peer) {
+				ASSERT_EQ(addressOf(expected[i]), (*peer).address);
+			}
+		}
+		for (Solace::uint32 i = 0; i < Addresses; ++i) {
+			auto const known = std::any_of(expected.begin(), expected.end(), [i](auto const& e) { return e.second == i; });
+			ASSERT_EQ(known, model.isActiveMemberAddress(addressOf(i))) << i << " at step " << step;
+		}
+	}
+}
+
+
+TEST(TestTribeModel, expiredMembersAreNotFoundAnyMore) {
+	auto const address1 = tryParseAddress("10.1.2.3:7654").unwrap();
+	auto const address2 = tryParseAddress("10.1.2.4:7654").unwrap();
+	auto       model    = makeTribeModel(NodeInfo{{10}, 0}).unwrap();
+	ASSERT_TRUE(model.addPeer(address1, NodeInfo{{1}, 0}).isOk());
+	ASSERT_TRUE(model.addPeer(address2, NodeInfo{{2}, 0}).isOk());
+
+	model.pronouncePeerDead(NodeInfo{{1}, 0});
+	EXPECT_FALSE(model.isActiveMemberAddress(address1));
+	(*model.findMember({1})).liveness.ttl = 0;
+	model.decayPeerInfo(1, 1, 0.01f);
+
+	EXPECT_TRUE(model.findMember({1}).isNone());
+	ASSERT_TRUE(model.findMember({2}).isSome());
+	EXPECT_EQ(address2, (*model.findMember({2})).address);
+	EXPECT_TRUE(model.isActiveMemberAddress(address2));
 }

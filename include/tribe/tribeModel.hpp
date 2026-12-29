@@ -25,6 +25,7 @@
 #include "tribe/errorDomain.hpp"
 #include "tribe/networkAddress.hpp"
 #include "tribe/nodeInfo.hpp"
+#include "tribe/slotIndex.hpp"
 
 #include <solace/arrayView.hpp>
 #include <solace/inplaceVector.hpp>
@@ -72,6 +73,11 @@ struct SeedPeer {
 	TimestampMs            retryAfterMs{0};  ///< Earliest timestamp for the next JoinReq attempt.
 	bool                   rejected{false};  ///< True if rejected and eligible for immediate eviction.
 	bool                   asked{false};     ///< True while the answer to a ConnectRequest is due, until retryAfterMs.
+
+	/// True if a ConnectRequest was sent and its answer may still arrive.
+	[[nodiscard]] constexpr bool isAwaited(TimestampMs nowMs) const noexcept {
+		return asked && !rejected && nowMs < retryAfterMs;
+	}
 };
 
 
@@ -172,6 +178,7 @@ struct MembershipSettings {
 	Solace::uint32 retransmitMult{3};        ///< Gossip retransmit multiplier lambda.
 	Solace::uint32 tombstoneTtlMs{30000};    ///< Duration (ms) dead/left tombstones reject stale rumors.
 	Solace::uint32 seedRetryMs{2000};        ///< Delay (ms) between outbound JoinReq retries to a seed.
+	Solace::uint32 maxJoinsUnderWay{4};      ///< ConnectRequests that wait for an answer at a time.
 	Solace::uint32 maxBootstrapBackoffMs{10000};  ///< Exponential backoff cap for re-probing bootstrap peers (ms).
 	Solace::uint32 samplingRate{3};          ///< Max PeerSample entries piggybacked per message.
 	Solace::uint32 flapDecayMs{10000};       ///< Quiet interval (ms) per flapScore decay unit.
@@ -201,6 +208,8 @@ struct MembershipSettings {
  *  - members().size() <= params().maxPeers == membersCapacity().
  *  - seeds().size() <= params().maxSeeds == seedsCapacity().
  *  - NodeIDs in members() are unique; Addresses in seeds() are unique.
+ *  - Members are found by id and by address without a walk through members(): this is done for each datagram, and a
+ *    walk made a node with a large view too slow to keep up while its view was filled.
  */
 class TribeModel {
 public:
@@ -225,19 +234,25 @@ public:
 		, _self{rhs._self}
 		, _members{Solace::mv(rhs._members)}
 		, _seeds{Solace::mv(rhs._seeds)}
+		, _membersById{Solace::mv(rhs._membersById)}
+		, _membersByAddress{Solace::mv(rhs._membersByAddress)}
 	{}
 
 	TribeModel& operator= (TribeModel&& rhs) noexcept { return swap(rhs); }
 
-	/// Adopt pre-allocated member and seed vectors. Prefer makeTribeModel().
+	/// Adopt pre-allocated and empty tables. Prefer makeTribeModel().
 	TribeModel(NodeInfo selfInfo,
 			   MembershipSettings const& settings,
 			   Solace::Vector<MemberEntry>&& membersStorage,
-			   Solace::Vector<SeedEntry>&& seedsStorage) noexcept
+			   Solace::Vector<SeedEntry>&& seedsStorage,
+			   SlotIndex&& membersById,
+			   SlotIndex&& membersByAddress) noexcept
 		: _params{settings}
 		, _self{selfInfo}
 		, _members{Solace::mv(membersStorage)}
 		, _seeds{Solace::mv(seedsStorage)}
+		, _membersById{Solace::mv(membersById)}
+		, _membersByAddress{Solace::mv(membersByAddress)}
 	{}
 
 	TribeModel& swap(TribeModel& rhs) noexcept {
@@ -246,6 +261,8 @@ public:
 		swap(_self, rhs._self);
 		swap(_members, rhs._members);
 		swap(_seeds, rhs._seeds);
+		swap(_membersById, rhs._membersById);
+		swap(_membersByAddress, rhs._membersByAddress);
 
 		return *this;
 	}
@@ -265,6 +282,7 @@ public:
 	}
 
 	[[nodiscard]] Solace::ArrayView<MemberEntry const> members() const noexcept { return _members.view(); }
+	/// Writable entries. Never change an id here, and an address only with updatePeerAddress(): both are indexed.
 	[[nodiscard]] Solace::ArrayView<MemberEntry>       members() noexcept { return _members.view(); }
 
 	[[nodiscard]] Solace::ArrayView<SeedEntry const> seeds() const noexcept { return _seeds.view(); }
@@ -282,7 +300,11 @@ public:
 	[[nodiscard]] constexpr bool seedsFull() const noexcept { return _seeds.full(); }
 
 	[[nodiscard]] Solace::Optional<Peer>  findMember(NodeID id) const noexcept;
+	/// Writable state of a peer. Change its address only with updatePeerAddress(): it is indexed.
 	[[nodiscard]] Solace::Optional<Peer&> findMember(NodeID id) noexcept;
+
+	/// True if a member that is not dead has this address.
+	[[nodiscard]] bool isActiveMemberAddress(Address const& address) const noexcept;
 
 	[[nodiscard]] Solace::Optional<SeedPeer>  findSeed(Address const& address) const noexcept;
 	[[nodiscard]] Solace::Optional<SeedPeer&> findSeed(Address const& address) noexcept;
@@ -297,7 +319,7 @@ public:
 			SeedToken token,
 			Solace::Optional<NodeID> knownId = Solace::none,
 			Solace::uint16 age = 0,
-			TimestampMs retryAfterMs = 0) noexcept;
+			TimestampMs nowMs = 0) noexcept;
 
 	/// Insert or Cyclon-swap a candidate seed, replacing @p victim (or the oldest/rejected entry) when full.
 	bool replaceSeed(Address const& victim,
@@ -305,7 +327,7 @@ public:
 					 SeedToken token,
 					 Solace::Optional<NodeID> knownId,
 					 Solace::uint16 age,
-					 TimestampMs retryAfterMs) noexcept;
+					 TimestampMs nowMs) noexcept;
 
 	/// Increment the age of every passive seed by 1 (saturating at 0xFFFF).
 	void ageSeeds() noexcept;
@@ -324,10 +346,17 @@ public:
 	void decayPeerInfo(Solace::uint16 ttlDelta, Solace::uint32 decayTimeMs, Solace::float32 decayRate) noexcept;
 
 private:
+	/// Slot of the member with this id in members(), if there is one.
+	[[nodiscard]] Solace::Optional<Solace::uint32> findMemberSlot(NodeID id) const noexcept;
+	void setMemberAddress(Solace::uint32 slot, Address const& address) noexcept;
+	void removeMemberAt(Solace::uint32 slot) noexcept;
+
 	MembershipSettings          _params{};
 	NodeInfo                    _self{};
 	Solace::Vector<MemberEntry> _members;
 	Solace::Vector<SeedEntry>   _seeds;
+	SlotIndex                   _membersById;
+	SlotIndex                   _membersByAddress;
 };
 
 

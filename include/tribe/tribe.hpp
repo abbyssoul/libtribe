@@ -198,6 +198,7 @@ public:
 		, _nextProbeAtMs{rhs._nextProbeAtMs}
 		, _probeCursor{rhs._probeCursor}
 		, _seqCounter{rhs._seqCounter}
+		, _nextSuspicion{rhs._nextSuspicion}
 		, _localHealthMultiplier{rhs._localHealthMultiplier}
 		, _leaving{rhs._leaving}
 	{}
@@ -275,7 +276,6 @@ private:
 							  Solace::uint32 tombGen,
 							  StepOutput& out) noexcept;
 
-	bool isActiveMemberAddress(Address const& address) const noexcept;
 	void resetBootstrapBackoff(Address const& address, TimestampMs nowMs) noexcept;
 	void scheduleBootstrapRetry(Address const& address, TimestampMs nowMs, bool resetDelay = false) noexcept;
 
@@ -307,6 +307,10 @@ private:
 	void remindSuspects(StepOutput& out) noexcept;
 	Solace::Optional<NodeID> nextProbeTarget() noexcept;
 	void markPeerSuspected(NodeID id, NodeID accuserId, TimestampMs nowMs, StepOutput& out) noexcept;
+	/// A probe of @p id failed: suspect it, and tell others.
+	void suspectAfterProbe(NodeID id, TimestampMs nowMs, StepOutput& out) noexcept;
+	/// Tell of the newer incarnation of a peer, if @p rumor is about an earlier one.
+	void answerFor(GossipItem const& rumor) noexcept;
 	void markPeerDeadOrLeft(NodeID id,
 							Solace::uint32 gen,
 							bool voluntaryLeave,
@@ -349,6 +353,10 @@ private:
 
 	void advancePendingProbe(TimestampMs nowMs, StepOutput& out) noexcept;
 	void advancePendingRelays(TimestampMs nowMs, StepOutput& out) noexcept;
+	/// Tell of a new or earlier deadline of a suspect.
+	void noteSuspicion(NodeID id, TimestampMs deadlineMs) noexcept;
+	/// Find the next deadline of a suspect again, if that suspicion is over. To be called after all that may end one.
+	void refreshNextSuspicion() noexcept;
 	void advanceSuspicions(TimestampMs nowMs, StepOutput& out) noexcept;
 	/// Number of ConnectRequests whose answer can still arrive in time.
 	Solace::uint32 countRequestsUnderWay(TimestampMs nowMs) const noexcept;
@@ -356,6 +364,12 @@ private:
 	void startNextProbe(TimestampMs nowMs, StepOutput& out) noexcept;
 
 private:
+	/// The suspicion that ends first.
+	struct SuspicionDeadline {
+		NodeID      id{};
+		TimestampMs deadlineMs{0};
+	};
+
 	TribeModel                                           _model;
 	Solace::Vector<TombstoneEntry>                       _tombstones;
 	Solace::Vector<GossipQueueEntry>                     _gossipQueue;
@@ -368,6 +382,7 @@ private:
 	TimestampMs                                          _nextProbeAtMs{0};
 	Solace::Vector<NodeID>::size_type                    _probeCursor{0};
 	Solace::uint32                                       _seqCounter{0};
+	Solace::Optional<SuspicionDeadline>                   _nextSuspicion{};
 	Solace::uint8                                        _localHealthMultiplier{0};
 	bool                                                 _leaving{false};
 };
