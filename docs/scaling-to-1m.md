@@ -333,10 +333,8 @@ each, except where it says so. At one moment, 1%, 2% or 10% of the peers were ki
    - After that, three runs lost 29,114, 18,882 and 10,189 datagrams in the join storm, and **nobody was declared dead
      wrongly**. In the simulator, small views find deaths as fast as before. At rest the traffic is the same. It is 2% higher
      after 1% die, and up to 25% while 30% are dead.
-2. **Suspicions do not end soon. Open.** They went on for minutes after the storm, about 1,000 each second in the cluster, all
-   about generations that the suspects had already left. A peer now answers such a rumor with `Alive` again, but that did not
-   reduce them. The likely cause is the room for gossip: each of 900 holders has to hear each refutation, and a queue has 32
-   entries, of which 8 fit into a datagram. This is an estimate and was not measured. It costs traffic but no longer peers.
+2. **Suspicions do not end soon. Cause found, open.** They went on for minutes after the storm, 600 to 1,100 each second in
+   the cluster, see [why](#why-suspicions-go-on). They cost gossip, but no peers any more.
 3. **The time for a datagram grows with the view.** 270 µs with 14,000 peers on a Pi and on the notebook, and 390 µs and 350 µs with
    27,000. A peer gets a ping from each of `n` peers every 12 s or so, so the load grows with the square:
    **one core is full at 27,000 to 29,000 peers**. 70,000 would need more than 6 cores, or tables with an index.
@@ -357,6 +355,38 @@ each, except where it says so. At one moment, 1%, 2% or 10% of the peers were ki
 
 **So** a view of 60% to 80% works while it has some hundred peers. For the goal nothing of it is needed, as the plan already
 says: views below 256. The first fault was important nevertheless, because a view of 128 already had it.
+
+#### Why suspicions go on
+
+Measured on 29 December 2026 with a traced copy, in the simulator and on the five computers. The engine was not changed.
+
+- **All of them are old news.** After the storm, no suspicion began with a probe that failed: all came from rumors. Where the
+  true generation of the suspect was known, 16,538 of 16,538 were about one that it had left already.
+- **Refutations do not reach everybody.** The storm caused 4,000 to 5,000 of them, and up to 900 peers hold each suspect. In
+  the simulator, 85% to 98% of the queued refutations were pushed out of the 32 places before they were sent often enough.
+  40% to 50% of all links then had an old generation. It heals with a direct ping or `Ack`, and a round takes 15 minutes.
+- **Each holder of an old generation starts the rumor anew.** It believes the rumor, and queues it as unsent, so that it goes
+  out before all else. The next holder with an old generation does the same. Peers that know better stay silent.
+
+One factor at a time was changed, with 1,200 nodes, 768/576, an overload while joining, and two seeds:
+
+| Change | New suspicions/s after the storm | False deaths, without entry points |
+| --- | --- | --- |
+| None | 2,024 and 2,104 | 4,839 and 5,150 |
+| 128 places in the queue instead of 32 | 1,287 and 1,098 | 1,067 and 1,062 |
+| Who knows a newer generation answers with `Alive` | 1,199 and 1,281 | 56 and 225 |
+| **A suspicion that was only heard is not passed on** | **112 and 86** | **0 and 0** |
+
+The entry points could handle only as many datagrams as all others there, and were overloaded all the time. Without the news
+of joins in the queue, fewer links were old, but there were more suspicions and false deaths, in one run with 2,000 nodes.
+
+With 10,000 real peers and 1,024/768, two runs each: 1,069 and 595 new suspicions/s as it is, **25 and 3** when they are not
+passed on, although one of these runs had the worst storm of the four. Nobody was declared dead wrongly in any of them.
+
+**The proposal** is to pass on only what a peer has found itself: its own probe that failed, and deaths. The price was measured
+with views of 16 and 128, with 5% of the nodes killed, with and without 5% loss, and with churn: the median time to find a
+death changed by less than 1 s, in both directions, and the 99th percentile by 5 s at most. Old generations stay as common as
+before, but hardly anybody hears a rumor that makes them matter.
 
 #### HMAC on ARM
 
