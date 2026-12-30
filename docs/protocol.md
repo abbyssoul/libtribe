@@ -28,12 +28,11 @@ Inspired by HyParView, Cyclon, and SWIM, each node separates known peers into tw
 2. **Passive View (`seeds`, capacity `maxSeeds`)**: ephemeral candidate peer addresses discovered from
    `ConnectResponseRedirect`, `Broadcast`, or piggybacked `SampleList` entries. Each seed carries a freshness `age`,
    a retry counter `ttl`, a `retryAfterMs` backoff timestamp, a random `token`, and a `rejected` flag.
-3. **Persistent Bootstrap Table (`bootstraps`, capacity `MaxBootstraps`)**: operator-configured bootstrap endpoints
+3. **Persistent Bootstrap Table (`bootstraps`, capacity `maxBootstraps`)**: operator-configured bootstrap endpoints
    registered via `TribeEngine::addBootstrap()`. Unlike ephemeral passive seeds, bootstrap endpoints are never
-   permanently forgotten on join promotion or retry exhaustion. While `members.size() >= targetPeers`, they generate
-   **zero** network traffic; whenever `members.size() < targetPeers` (including full isolation), missing bootstrap
-   endpoints are re-probed with capped exponential backoff (`seedRetryMs` up to `maxBootstrapBackoffMs`). Self
-   addresses are ignored automatically so all cluster nodes can share symmetric bootstrap lists.
+   permanently forgotten on join promotion or retry exhaustion. They are asked only as long as peers are missing, see
+   [Entry points](#15-entry-points). Self addresses are ignored automatically so all cluster nodes can share symmetric
+   bootstrap lists.
 
 To prevent the overlay from saturating all nodes at `maxPeers` and causing join storms or redirects to dead-end,
 `MembershipSettings` distinguishes **`targetPeers`** from **`maxPeers`** (`targetPeers <= maxPeers`):
@@ -48,8 +47,9 @@ To prevent the overlay from saturating all nodes at `maxPeers` and causing join 
 - The remaining `maxPeers - targetPeers` slots are preserved as **headroom for incoming `ConnectRequest`s** from
   newly joining or healing peers.
 - Once a node reaches `maxPeers`, it [splits an edge](#14-joining-a-full-node) for the newcomer. Without headroom
-  (`targetPeers == maxPeers`), or when joining is not allowed, it redirects (`ConnectResponseRedirect` pointing to the
-  healthiest, least-loaded active peer when `allowedRedirect` is enabled) or rejects (`ConnectResponseRejected`).
+  (`targetPeers == maxPeers`), above `maxSplitsPerSecond`, or when joining is not allowed, it redirects
+  (`ConnectResponseRedirect` pointing to a random active peer when `allowedRedirect` is enabled) or rejects
+  (`ConnectResponseRejected`).
 
 ### 1.2 Sans-IO and Driver-Owned Configuration
 
@@ -79,7 +79,28 @@ drivers of `A` and `P` only see `PeerRemoved`.
 This needs `targetPeers < maxPeers`. Without headroom, `P` would fall below its target and take a place from somebody else,
 without end. **A cluster whose nodes all have `targetPeers == maxPeers` can stop growing at `maxPeers + 1` nodes.**
 
+**A full node does this at most `maxSplitsPerSecond` (50) times each second.** Above that, it sends newcomers on to a random
+`Alive` peer with `ConnectResponseRedirect`. Always the healthiest peer would have to take them all.
+
 A member that sends `ConnectRequest` again has missed the answer, and gets it again even if the node is full.
+
+### 1.5 Entry Points
+
+All nodes know the same few entry points, so what a node asks of them is multiplied by the size of the cluster.
+
+- **One is asked at a time**, in a random order that differs between nodes. An isolated node asks the next one if no peer
+  was found, after `seedRetryMs`, doubled each time up to `maxBootstrapBackoffMs`. If only some of the entry points run, it may
+  take several tries to find one.
+- **All are asked in a young cluster:** if the first one answers that it still has room. Otherwise the nodes that asked
+  different entry points could become clusters of their own.
+- **A node with peers finds others through them.** While it has fewer than `targetPeers`, it asks an entry point only every
+  `maxBootstrapBackoffMs`. When it loses its last peer, or an entry point that is its peer dies or leaves, it asks soon.
+- **Every node checks now and then that it is still in the cluster**, about twice in `bootstrapCheckMs` (15 minutes). It
+  sends a `Ping` with target `0` to a random entry point that is not its peer, and connects to a peer that the `Ack` names,
+  even if its own view is full. If that peer sends it on, it follows, with `seedTtl` requests in total. Without this, a few
+  nodes that lost datagrams while they joined could fill each other's views and stay apart for ever.
+
+Views of 4 peers or fewer are too small: some clusters of 16 to 30 nodes are in two parts until the first checks.
 
 ---
 
@@ -182,7 +203,7 @@ When a peer enters `Suspected` state, its timeout starts conservatively at `T_ma
 independent peers confirm the suspicion (`C` = number of independent confirmers, `K = suspicionConfirmations`):
 
 ```
-T_min = suspicionMult * probeIntervalMs * ceil(log2(N + 1))
+T_min = suspicionMult * probeIntervalMs * max(1, log10(N + 1)) * (1 + LHM / 2)
 T_max = suspicionMaxMult * T_min
 T_susp(C) = max(T_min, T_max - (T_max - T_min) * log(C + 1) / log(K + 1))
 ```
@@ -224,6 +245,22 @@ incarnation, and its next refutation would look old otherwise. A node that suspe
 - **Who passes on a death**: only a node that holds the peer in its active view gossips that it is `Dead` or `Left`. Others
   record the tombstone and stay silent. In a partial view nobody else needs the news, and if all passed it on, it would
   start anew each time it is heard and never end.
+- **Other holders are told directly**: gossip goes to the own peers, and few of them hold the same peer. In `Ping`, `Ack`
+  and `ConnectResponseAck`, a sample with an incarnation (`gen != 0`) names an active peer of the sender. Links have two
+  sides, so that one holds the sender too. Each node remembers up to `Peer::MaxOtherHolders = 4` of them for each peer, and sends each a `Ping` with
+  `targetId = 0`, no samples and one item: `Suspect` when its own probe is the first sign, and `Dead` or `Left` when it lets
+  go of the peer. Receivers do the same with those they know, once. Four limits:
+  - **A node with `LHM > 0` tells nobody.** It takes healthy peers for dead, and the others would believe it at once.
+  - **A node whose view did not reach `targetPeers` yet tells nobody.** Joining may keep its peers too busy to answer. If the
+    cluster is too small for that, everybody holds everybody, and gossip is enough. Once reached, it counts until the
+    view is empty.
+  - A step stops at `MaxDirectivesWithNews = 16` datagrams, so that many deaths can not push out an `Ack` or a probe.
+  - A node with `isPromiscuous = false` does not learn other holders: it only talks to those it was told of.
+- **Doubtful deaths are checked**: a node that hears `Dead` of a peer asks it before believing that, if it heard from the
+  peer within the last `T_susp(K)`, the [shortest suspicion](#34-dogpile-suspicion-timeout) with its own view, or if its own
+  `LHM > 0`. The peer becomes a suspect with at most `RoundsToCheckADeath = 3` probe intervals left. With a similar view,
+  nobody is declared dead sooner than that after its last answer, so real deaths are not found later. `Left` is always
+  believed.
 - **Peer Sampling**: `ConnectResponseAck`, `Ping`, and `Ack` carry up to `MaxSamplesPerPacket = 4` `PeerSample`
   entries (`node`, `address`, `age`) selected from active peers (`age = 0`) and passive seeds (`age + 1`).
   Recipients merge unknown samples into their passive view (`seeds`), evicting rejected or oldest entries when at
@@ -319,7 +356,8 @@ Every datagram begins with a fixed 6-byte header (`MessageHeader`):
 
 - **`NodeInfo`** (8 bytes): `id[4]` (`uint32`) + `gen[4]` (`uint32`).
 - **`Address`**: `family[1]` (`4` = IPv4, `6` = IPv6; an empty address is not valid) + `port[2]` (`uint16`) + `addr[4 or 16]`.
-- **`Bytes` (`token`, `auth`, `etag`)**: `len[2]` (`uint16`) + `data[len]`.
+- **`Bytes` (`token`, `auth`, `etag`)**: `len[2]` (`uint16`) + `data[len]`. A `ConnectRequest` with a `token` above
+  `Gossip::MaxTokenSize` (256 bytes) is ignored: the answer repeats it, and would not fit into a datagram.
 - **`Error`**: `domain[8]` (`uint64`) + `code[8]` (`uint64`) + `tag[Bytes]`.
 - **`GossipItem`**: `kind[1]` (`1=Alive, 2=Suspect, 3=Dead, 4=Left`) + `node[NodeInfo]` + `from[4]` (`NodeID`) +
   `address[Address]`.
@@ -350,7 +388,7 @@ Every datagram begins with a fixed 6-byte header (`MessageHeader`):
 A driver integrates `TribeEngine` using a single wakeup timer and a single datagram receive handler:
 
 1. Construct the engine once with `makeTribeEngine(memManager, selfInfo, selfAddr, settings, rngSeed)`.
-2. Register initial bootstrap seeds with `engine.addSeed(seedAddr, nowMs)`.
+2. Register the entry points with `engine.addBootstrap(address, nowMs)`.
 3. On each received datagram:
    - Verify transport framing / HMAC (if configured) to obtain `SenderTrust` and inner payload.
    - Parse the payload with `MessageParser::parse(reader, clusterId)`.
@@ -361,4 +399,37 @@ A driver integrates `TribeEngine` using a single wakeup timer and a single datag
 4. When the timer fires at `nowMs`, call `engine.onTick(nowMs)`, process `StepOutput`, and re-arm to
    `engine.nextDeadlineMs()`.
 5. On graceful shutdown, call `engine.leave(nowMs)` and transmit the returned `LeaveMessage` directives before
-   closing the socket.
+   closing the socket. One step tells 32 peers: while `engine.nextDeadlineMs()` is not `none`, call `engine.onTick(nowMs)`
+   for the next ones.
+
+A step has room for 32 datagrams and 18 events. **If there is more to do, the next deadline has already come**, and `onTick`
+goes on with the rest, such as when many peers die at once. So call it again whenever the deadline is not in the future.
+
+### 6.1 Metrics
+
+`engine.stats()` returns numbers for monitoring. It looks at all members, so ask every few seconds and not in each step.
+`tribe_peer` logs them as `[STATS]` every `--stats-interval-ms`, next to what the socket did (`[NET]`).
+
+With `--telemetry http://127.0.0.1:4318` it also sends them to an OpenTelemetry collector on the same computer, through
+[libmetriq](https://github.com/abbyssoul/libmetriq), every 15 s or `--telemetry-interval`. The names there begin with
+`tribe_peer.`, such as `tribe_peer.members`, or `tribe_peer.peers` with the `event` `died`. `tribe_peer.loop.delay` and
+`tribe_peer.loop.stalled` tell how long datagrams wait for the thread of the peer: if that nears the ACK timeout, others
+suspect it. Each peer makes about 55 series, so let only some peers of a large cluster send them.
+
+| Now | Meaning |
+| --- | --- |
+| `members`, `suspects`, `seeds` | Peers in the view, those of them that did not answer, and addresses that could become peers |
+| `rumorsWaiting`, `tombstones` | Rumors that are still sent along, and peers that are remembered as gone |
+| `localHealthMultiplier` | 0 is healthy. The higher, the slower this node itself is |
+
+| Since the start | Meaning |
+| --- | --- |
+| `probes` | Peers that were probed in their turn |
+| `probesUnanswered`, `probesFailed` | No answer in time, and no answer through other peers either |
+| `joined`, `died`, `left`, `released` | Changes of the view. `members` = `joined` - `died` - `left` - `released` |
+| `suspected`, `refuted` | Peers that became suspects, and those that turned out to be alive |
+| `selfRefuted` | How often others suspected this node. If it grows, this node or its network is too slow |
+| `joinsSentOn` | Newcomers that were sent to another node, or turned away |
+| `untrusted` | Messages without proof that the sender belongs to the cluster |
+| `rumorsDisplaced` | Rumors that made room for newer ones too early. If it grows, raise `maxGossipEntries` |
+| `outputLost` | Output that did not fit into a step. Anything but 0 is a fault of the engine: please report it |

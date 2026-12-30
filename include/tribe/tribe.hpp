@@ -103,15 +103,50 @@ using MembershipEvent = std::variant<PeerJoined,
 
 
 /// Fixed-capacity inline output of a single engine step (never allocates).
+/// If there is more to do than fits, TribeEngine::nextDeadlineMs() is due at once, and onTick() goes on with the rest.
 struct StepOutput {
 	static constexpr std::size_t MaxDirectives = 32;
-	static constexpr std::size_t MaxEvents     = 16;
+	/// One message can tell of the sender's return, and with each rumor of a peer that is dead and removed.
+	static constexpr std::size_t MaxEvents     = (2 * Gossip::MaxGossipPerPacket) + 2;
 
 	/// Outbound directives (datagrams to send).
 	/// @note ConnectRequest tokens inside directives borrow from TribeModel::seeds() and must be
 	///       serialized before mutating the engine again.
 	Solace::InplaceVector<Directive, MaxDirectives>     directives{};
 	Solace::InplaceVector<MembershipEvent, MaxEvents>   events{};
+	/// Directives and events that did not fit. This is a fault of the engine: it should stop before.
+	Solace::uint32                                      lost{0};
+};
+
+
+/// What an engine did since it was made. The numbers only grow.
+struct EngineCounters {
+	Solace::uint64 probes{0};            ///< Peers that were probed in their turn.
+	Solace::uint64 probesUnanswered{0};  ///< Of these, no answer came in time, so others were asked to probe.
+	Solace::uint64 probesFailed{0};      ///< Of these, nobody got an answer.
+	Solace::uint64 joined{0};            ///< Peers that were added to the view.
+	Solace::uint64 suspected{0};         ///< Peers that became suspects, because of a probe or a rumor.
+	Solace::uint64 refuted{0};           ///< Suspects that turned out to be alive.
+	Solace::uint64 died{0};              ///< Peers of the view that were declared dead, here or by others.
+	Solace::uint64 left{0};              ///< Peers of the view that left the cluster.
+	Solace::uint64 released{0};          ///< Peers that are alive, but were given up to make room, by either side.
+	Solace::uint64 selfRefuted{0};       ///< How often others took this node for dead or suspected it.
+	Solace::uint64 joinsSentOn{0};       ///< Newcomers that were told to ask another node, or nobody.
+	Solace::uint64 untrusted{0};         ///< Messages without proof that the sender belongs to the cluster.
+	Solace::uint64 rumorsDisplaced{0};   ///< Rumors that made room for newer ones before they were sent often enough.
+	Solace::uint64 outputLost{0};        ///< Sum of StepOutput::lost. Anything but 0 is a fault of the engine.
+};
+
+
+/// How an engine is doing. See TribeEngine::stats().
+struct EngineStats {
+	EngineCounters counters{};
+	Solace::uint32 members{0};
+	Solace::uint32 suspects{0};       ///< Members that did not answer, and may be dead.
+	Solace::uint32 seeds{0};          ///< Addresses that could be asked to become a peer.
+	Solace::uint32 rumorsWaiting{0};  ///< Rumors that are still sent along.
+	Solace::uint32 tombstones{0};     ///< Peers that are remembered as gone.
+	Solace::uint8  localHealthMultiplier{0};  ///< 0: healthy. The higher, the slower is this node itself.
 };
 
 
@@ -151,13 +186,6 @@ struct PendingRelay {
 	TimestampMs    deadlineMs{0};
 };
 
-/// Persistent operator-configured bootstrap endpoint with exponential retry backoff.
-struct BootstrapEntry {
-	Address        address{};
-	TimestampMs    retryAfterMs{0};
-	Solace::uint32 backoffMs{0};
-};
-
 
 /**
  * Sans-IO Partial-View SWIM + Lifeguard cluster membership engine.
@@ -177,8 +205,10 @@ struct BootstrapEntry {
 class TribeEngine {
 public:
 	static constexpr std::size_t MaxPendingRelays = 16;
-	static constexpr std::size_t MaxBootstraps    = 16;
 	static constexpr Solace::uint32 MaxRemindersPerProbe = 2;  ///< Suspects that are asked again at a time.
+	static constexpr Solace::uint32 RoundsToCheckADeath  = 3;  ///< Time for a peer to answer if its death is doubted.
+	/// Other holders are only told while a step has fewer datagrams than this. The rest is for answers and probes.
+	static constexpr std::size_t MaxDirectivesWithNews = StepOutput::MaxDirectives / 2;
 
 	constexpr TribeEngine() noexcept = default;
 
@@ -192,6 +222,8 @@ public:
 		, _probeRing{Solace::mv(rhs._probeRing)}
 		, _relays{Solace::mv(rhs._relays)}
 		, _bootstraps{Solace::mv(rhs._bootstraps)}
+		, _asking{rhs._asking}
+		, _splits{rhs._splits}
 		, _pendingProbe{rhs._pendingProbe}
 		, _selfAddress{rhs._selfAddress}
 		, _rngState{rhs._rngState}
@@ -201,6 +233,9 @@ public:
 		, _nextSuspicion{rhs._nextSuspicion}
 		, _localHealthMultiplier{rhs._localHealthMultiplier}
 		, _leaving{rhs._leaving}
+		, _hasFilled{rhs._hasFilled}
+		, _farewell{rhs._farewell}
+		, _counters{rhs._counters}
 	{}
 
 	TribeEngine& operator= (TribeEngine&& rhs) noexcept { return swap(rhs); }
@@ -210,6 +245,7 @@ public:
 				Solace::Vector<TombstoneEntry>&& tombstones,
 				Solace::Vector<GossipQueueEntry>&& gossipQueue,
 				Solace::Vector<NodeID>&& probeRing,
+				Solace::Vector<Address>&& bootstraps,
 				Solace::uint64 rngSeed) noexcept;
 
 	TribeEngine& swap(TribeEngine& rhs) noexcept;
@@ -222,7 +258,10 @@ public:
 
 	[[nodiscard]] Solace::ArrayView<TombstoneEntry const>   tombstones() const noexcept { return _tombstones.view(); }
 	[[nodiscard]] Solace::ArrayView<GossipQueueEntry const> gossipQueue() const noexcept { return _gossipQueue.view(); }
-	[[nodiscard]] Solace::ArrayView<BootstrapEntry const>   bootstraps() const noexcept { return _bootstraps.view(); }
+	[[nodiscard]] Solace::ArrayView<Address const>          bootstraps() const noexcept { return _bootstraps.view(); }
+
+	/// Numbers for monitoring. This looks at all members to count the suspects: ask every few seconds, not in each step.
+	[[nodiscard]] EngineStats stats() const noexcept;
 
 	/// Effective probe period T_probe * (1 + LHM).
 	[[nodiscard]] Solace::uint64 effectiveProbeIntervalMs() const noexcept;
@@ -231,6 +270,7 @@ public:
 	[[nodiscard]] Solace::uint64 effectiveAckTimeoutMs() const noexcept;
 
 	/// Earliest monotonic timestamp at which the driver should invoke onTick(), or none if completely idle.
+	/// It has already come if the last step had no room for all there was to do.
 	[[nodiscard]] Solace::Optional<TimestampMs> nextDeadlineMs() const noexcept;
 
 	/// Add an ephemeral candidate seed endpoint to the passive view.
@@ -238,8 +278,9 @@ public:
 	addSeed(Address const& address, TimestampMs nowMs = 0) noexcept;
 
 	/// Register a persistent operator-configured bootstrap endpoint.
-	/// Never permanently forgotten on join promotion or retry exhaustion; re-probed with capped
-	/// exponential backoff only while active peers are below targetPeers.
+	/// Never permanently forgotten on join promotion or retry exhaustion; asked again with capped
+	/// exponential backoff while active peers are below targetPeers. Otherwise it only gets the Ping of
+	/// @c MembershipSettings::bootstrapCheckMs now and then.
 	[[nodiscard]] Solace::Result<void, Error>
 	addBootstrap(Address const& address, TimestampMs nowMs = 0) noexcept;
 
@@ -255,6 +296,7 @@ public:
 	onTick(TimestampMs nowMs) noexcept;
 
 	/// Initiate graceful departure, emitting LeaveMessage datagrams to active peers.
+	/// One step does not reach all peers of a larger view: call onTick() until nextDeadlineMs() is none.
 	[[nodiscard]] Solace::Result<StepOutput, Error>
 	leave(TimestampMs nowMs) noexcept;
 
@@ -276,8 +318,21 @@ private:
 							  Solace::uint32 tombGen,
 							  StepOutput& out) noexcept;
 
-	void resetBootstrapBackoff(Address const& address, TimestampMs nowMs) noexcept;
-	void scheduleBootstrapRetry(Address const& address, TimestampMs nowMs, bool resetDelay = false) noexcept;
+	bool isBootstrap(Address const& address) const noexcept;
+	/// Ask an entry point again without waiting for long.
+	void askBootstrapSoon(TimestampMs nowMs) noexcept;
+	Solace::uint32 longestBootstrapBackoffMs() const noexcept;
+	/// Ask up to @p wanted entry points that are not in the view, those that were not asked for the longest time first.
+	void askBootstraps(Solace::uint32 wanted, TimestampMs nowMs, StepOutput& out) noexcept;
+	/// Ask an entry point if it is time. To be called while more peers are wanted.
+	void advanceBootstraps(TimestampMs nowMs, StepOutput& out) noexcept;
+	/// Ask an entry point for its peers now and then, and link to one of them, whatever the size of the view.
+	/// Nodes that only know each other would never notice that they are not in the cluster any more.
+	void advanceCheck(TimestampMs nowMs, StepOutput& out) noexcept;
+	void scheduleCheck(TimestampMs nowMs) noexcept;
+	bool isCheckWanted() const noexcept;
+	/// To be called when the view got a peer. @p wasEmpty tells if this is the first one.
+	void noteNewPeer(bool wasEmpty, TimestampMs nowMs) noexcept;
 
 	void enqueueGossip(GossipItem const& item) noexcept;
 	GossipList packGossip(Solace::Optional<NodeID> buddyTarget = Solace::none) noexcept;
@@ -293,10 +348,22 @@ private:
 					 TimestampMs nowMs,
 					 StepOutput& out) noexcept;
 
+	/// Remember who else has @p id in its view: the peers of its own that it names in @p sample.
+	void noteOtherHolders(NodeID id, SampleList const& sample) noexcept;
+	/// Tell the other holders of @p peer at once. Gossip only goes to our own peers, and few of them know it.
+	/// A node that is slow itself does not: it takes healthy peers for dead, and would be believed at once. Neither does
+	/// one whose view was never full: joining keeps its peers busy, or it holds the whole cluster, and gossip will do.
+	void tellOtherHolders(Peer const& peer, GossipItem const& news, StepOutput& out) noexcept;
+	/// True if there is reason to ask @p peer itself before believing others that it is dead.
+	bool isDeathDoubtful(Peer const& peer, TimestampMs nowMs) const noexcept;
+	/// Handle a rumor that a peer is dead.
+	void hearOfDeath(GossipItem const& rumor, TimestampMs nowMs, StepOutput& out) noexcept;
 	/// Stop tracking a peer that is alive: no tombstone and no rumor.
 	void releasePeer(NodeID id, StepOutput& out) noexcept;
 	/// Pick a random alive active-view member's address (excluding @p excludeId), or empty if none.
 	Address pickRandomAliveMemberAddress(Solace::Optional<NodeID> excludeId = Solace::none) noexcept;
+	/// Take one from the budget of maxSplitsPerSecond, if it is not used up.
+	bool mayEdgeBeSplit(TimestampMs nowMs) noexcept;
 	/// Let go of a random live peer, so that @p newcomer can take its place. None if the view has no headroom.
 	Solace::Optional<PeerSample> splitEdgeFor(Address const& newcomer, TimestampMs nowMs, StepOutput& out) noexcept;
 
@@ -329,7 +396,7 @@ private:
 	void handleConnectRedirect(ConnectResponseRedirect const& redir,
 							   Address const& srcAddress,
 							   TimestampMs nowMs) noexcept;
-	void handleConnectRejected(Address const& srcAddress, TimestampMs nowMs) noexcept;
+	void handleConnectRejected(Address const& srcAddress) noexcept;
 	void handlePing(PingMessage const& ping,
 					Address const& srcAddress,
 					TimestampMs nowMs,
@@ -357,9 +424,13 @@ private:
 	void noteSuspicion(NodeID id, TimestampMs deadlineMs) noexcept;
 	/// Find the next deadline of a suspect again, if that suspicion is over. To be called after all that may end one.
 	void refreshNextSuspicion() noexcept;
+	/// Declare suspects dead whose time is over, as many as the step has room for.
 	void advanceSuspicions(TimestampMs nowMs, StepOutput& out) noexcept;
+	/// Tell peers that this node leaves, as many as the step has room for.
+	void advanceFarewell(StepOutput& out) noexcept;
 	/// Number of ConnectRequests whose answer can still arrive in time.
 	Solace::uint32 countRequestsUnderWay(TimestampMs nowMs) const noexcept;
+	void sendConnectRequest(SeedEntry& entry, TimestampMs nowMs, StepOutput& out) noexcept;
 	void advanceSeedJoins(TimestampMs nowMs, StepOutput& out) noexcept;
 	void startNextProbe(TimestampMs nowMs, StepOutput& out) noexcept;
 
@@ -370,12 +441,36 @@ private:
 		TimestampMs deadlineMs{0};
 	};
 
+	/// When to ask which entry point.
+	struct BootstrapState {
+		Solace::Vector<Address>::size_type cursor{0};         ///< The one that was asked last.
+		Solace::uint32                     backoffMs{0};      ///< Last delay, 0 before the first request.
+		TimestampMs                        nextAtMs{0};       ///< Earliest time of a request while peers are wanted.
+		bool                               all{false};        ///< The next time, ask all of them.
+		TimestampMs                        nextCheckAtMs{0};  ///< Time of the next Ping to an entry point.
+		Solace::uint32                     checkSeqNo{0};     ///< Of that Ping while its Ack is due, or 0.
+	};
+
+	/// What is left of maxSplitsPerSecond.
+	struct SplitBudget {
+		Solace::uint64 left{0};  ///< In thousandths of a split.
+		TimestampMs    atMs{0};
+	};
+
+	/// Who does not know yet that this node leaves.
+	struct Farewell {
+		Solace::uint32 waiting{0};  ///< The first members, as many as this.
+		TimestampMs    sinceMs{0};
+	};
+
 	TribeModel                                           _model;
 	Solace::Vector<TombstoneEntry>                       _tombstones;
 	Solace::Vector<GossipQueueEntry>                     _gossipQueue;
 	Solace::Vector<NodeID>                               _probeRing;
 	Solace::InplaceVector<PendingRelay, MaxPendingRelays> _relays{};
-	Solace::InplaceVector<BootstrapEntry, MaxBootstraps>  _bootstraps{};
+	Solace::Vector<Address>                               _bootstraps;  ///< In random order
+	BootstrapState                                        _asking{};
+	SplitBudget                                           _splits{};
 	PendingProbe                                          _pendingProbe{};
 	Address                                              _selfAddress{};
 	Solace::uint64                                       _rngState{0x9e3779b97f4a7c15ULL};
@@ -385,6 +480,9 @@ private:
 	Solace::Optional<SuspicionDeadline>                   _nextSuspicion{};
 	Solace::uint8                                        _localHealthMultiplier{0};
 	bool                                                 _leaving{false};
+	bool                                                 _hasFilled{false};  ///< Had targetPeers since it was empty.
+	Farewell                                             _farewell{};
+	EngineCounters                                       _counters{};
 };
 
 

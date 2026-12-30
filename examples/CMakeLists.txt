@@ -3,6 +3,7 @@ find_package(libclime CONFIG REQUIRED)
 find_package(libkvic CONFIG REQUIRED)
 find_package(asio CONFIG REQUIRED)
 find_package(liblogq CONFIG REQUIRED)
+find_package(libmetriq CONFIG REQUIRED)
 
 add_executable(message_decoder EXCLUDE_FROM_ALL message_decoder.cpp)
 target_link_libraries(message_decoder PRIVATE ${PROJECT_NAME} libclime::libclime)
@@ -15,8 +16,9 @@ if(WIN32)
     target_link_libraries(tribe_driver PUBLIC ws2_32)
 endif()
 
-add_executable(tribe_peer EXCLUDE_FROM_ALL tribe_peer.cpp)
-target_link_libraries(tribe_peer PRIVATE tribe_driver liblogq::liblogq libclime::libclime libkvic::libkvic)
+add_executable(tribe_peer EXCLUDE_FROM_ALL tribe_peer.cpp peerTelemetry.cpp)
+target_link_libraries(tribe_peer PRIVATE
+    tribe_driver liblogq::liblogq libmetriq::libmetriq libclime::libclime libkvic::libkvic)
 
 add_custom_target(examples
     DEPENDS message_decoder tribe_peer)

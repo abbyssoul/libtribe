@@ -59,6 +59,9 @@ struct Gossip {
 	/// Maximum number of Cyclon-style partial-view peer samples per datagram.
 	static constexpr std::size_t MaxSamplesPerPacket = 4;
 
+	/// Longest token of a ConnectRequest. The answer repeats it, and has to fit into a datagram with its samples.
+	static constexpr std::size_t MaxTokenSize = 256;
+
 	/// Wire message type codes.
 	enum class MessageType : Solace::byte {
 		JoinReq      = 1,

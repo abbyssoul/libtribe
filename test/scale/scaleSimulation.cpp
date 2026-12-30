@@ -128,7 +128,8 @@ engineMemory(SimulationSettings const& settings) noexcept {
 	auto const  engine     = (membership.maxPeers * (sizeof(MemberEntry) + sizeof(NodeID)))
 			+ (2U * SlotIndex::cellsFor(membership.maxPeers) * sizeof(SlotIndex::Cell))
 			+ (membership.maxSeeds * sizeof(SeedEntry)) + (membership.maxTombstones * sizeof(TombstoneEntry))
-			+ (membership.maxGossipEntries * sizeof(GossipQueueEntry));
+			+ (membership.maxGossipEntries * sizeof(GossipQueueEntry))
+			+ (std::max(membership.maxBootstraps, settings.bootstraps) * sizeof(Address));
 
 	return (static_cast<std::size_t>(settings.nodes) + 1U) * engine;
 }
@@ -147,10 +148,10 @@ ScaleSimulation::ScaleSimulation(SimulationSettings const& settings)
 	, _random{settings.seed} {
 	assertTrue(settings.bootstraps > 0 && settings.bootstraps < settings.nodes && settings.nodes <= MaxNodes,
 			   "nodes and bootstraps");
-	assertTrue(settings.bootstraps <= TribeEngine::MaxBootstraps, "too many bootstraps");
 	assertTrue(settings.minDelayMs >= StepMs && settings.minDelayMs <= settings.maxDelayMs, "delays");
 
-	_settings.membership.clusterId = Cluster;
+	_settings.membership.clusterId     = Cluster;
+	_settings.membership.maxBootstraps = std::max(_settings.membership.maxBootstraps, settings.bootstraps);
 	_slots = static_cast<std::size_t>(settings.maxDelayMs / StepMs) + 1U;
 
 	auto const cores   = std::max(1U, std::thread::hardware_concurrency());

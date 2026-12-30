@@ -30,6 +30,7 @@
 #include <solace/output_utils.hpp>
 #include <solace/version.hpp>
 
+#include <linux/sock_diag.h>
 #include <netinet/in.h>
 #include <sys/epoll.h>
 #include <sys/resource.h>
@@ -54,6 +55,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <unordered_map>
 #include <variant>
 #include <vector>
 
@@ -96,6 +98,7 @@ struct Options {
 	uint32     killAt{30};
 	uint32     maxTracked{200000};
 	uint32     minFreeMiB{2048};
+	bool       listDeaths{false};
 
 	MembershipSettings membership{.clusterId = GroupID{.value = 42}};
 };
@@ -149,6 +152,7 @@ struct State {
 	uint64 deadLinks{0};  ///< Of those checked, links to peers that were killed.
 	uint64 suspects{0};   ///< Of those checked, links to suspected peers that run.
 	uint64 hubLinks{0};   ///< Of those checked, links to entry points and peers with large views.
+	uint64 entryDrops{0};    ///< Datagrams that found the sockets of entry points full, since the start.
 	uint64 leastHealthy{0};  ///< Highest local health multiplier.
 
 	void add(State const& other) noexcept {
@@ -161,6 +165,7 @@ struct State {
 		deadLinks += other.deadLinks;
 		suspects += other.suspects;
 		hubLinks += other.hubLinks;
+		entryDrops += other.entryDrops;
 		leastHealthy = std::max(leastHealthy, other.leastHealthy);
 	}
 };
@@ -278,7 +283,7 @@ engineMemory(Options const& options) noexcept {
 	auto const  engine     = (std::size_t{membership.maxPeers} * (sizeof(MemberEntry) + sizeof(NodeID)))
 			+ (2U * SlotIndex::cellsFor(membership.maxPeers) * sizeof(SlotIndex::Cell))
 			+ (membership.maxSeeds * sizeof(SeedEntry)) + (membership.maxTombstones * sizeof(TombstoneEntry))
-			+ (membership.maxGossipEntries * sizeof(GossipQueueEntry));
+			+ (membership.maxGossipEntries * sizeof(GossipQueueEntry)) + (membership.maxBootstraps * sizeof(Address));
 
 	return (static_cast<std::size_t>(options.peers) + 1U) * engine;
 }
@@ -308,6 +313,28 @@ struct Cluster {
 	[[nodiscard]] bool isDead(uint32 id, TimestampMs nowMs) const noexcept {
 		return nowMs >= killAtMs() && isMortal(id);
 	}
+};
+
+
+/// Datagrams that a socket had no room for.
+uint64
+readDrops(int descriptor) noexcept {
+	std::array<uint32, SK_MEMINFO_VARS> values{};
+	socklen_t                           size = sizeof(values);
+
+	return (::getsockopt(descriptor, SOL_SOCKET, SO_MEMINFO, values.data(), &size) == 0) ? values[SK_MEMINFO_DROPS] : 0U;
+}
+
+
+/// How a peer got to know that another one in its view died. Times are since that death.
+struct Finding {
+	uint32                holder{0};
+	uint32                dead{0};
+	Optional<TimestampMs> suspectedMs{none};
+	Optional<TimestampMs> foundMs{none};
+	uint32                confirmations{0};  ///< Others that suspected it as well, as far as the holder knows.
+	bool                  wasTold{false};    ///< The suspicion began with a rumor, and not with a probe of its own.
+	bool                  isRumor{false};    ///< It heard of the death, and did not wait until the suspicion ran out.
 };
 
 
@@ -382,8 +409,32 @@ public:
 		state.add(_state);
 	}
 
-	/// Times from the death of a peer until one that held it noticed. Only after run() has ended.
-	[[nodiscard]] std::vector<TimestampMs> const& deathTimes() const noexcept { return _deathTimes; }
+	/// All links to peers that died, found or not. Only after run() has ended.
+	[[nodiscard]] std::vector<Finding> findings() const {
+		std::vector<Finding> result{};
+		auto const           end = _cluster.now();
+		for (auto const& [key, finding] : _findings) {
+			if (finding.foundMs) {
+				result.push_back(finding);
+			}
+		}
+		for (auto const& peer : _peers) {
+			if (!peer.started) {
+				continue;
+			}
+			for (auto const& member : peer.engine.model().members()) {
+				if (!_cluster.isDead(member.id.value, end)) {
+					continue;
+				}
+				auto const known = _findings.find(keyOf(peer.id, member.id.value));
+				result.push_back((known != _findings.end() && !known->second.foundMs)
+						? known->second
+						: Finding{.holder = peer.id, .dead = member.id.value});
+			}
+		}
+
+		return result;
+	}
 
 private:
 	void receive(std::size_t index) {
@@ -443,7 +494,7 @@ private:
 		auto const output = peer.engine.onMessage(now, source, *message);
 		_sums.engineNanoseconds += nanosecondsSince(begin);
 		if (output) {
-			execute(peer, now, *output);
+			execute(peer, now, *output, false);
 		}
 	}
 
@@ -472,7 +523,7 @@ private:
 			++_sums.ticks;
 			auto const output = peer.engine.onTick(now);
 			if (output) {
-				execute(peer, now, *output);
+				execute(peer, now, *output, true);
 			}
 			askForDeadline(i, now);
 		}
@@ -497,14 +548,30 @@ private:
 		}
 	}
 
-	void execute(PeerSlot const& peer, TimestampMs now, StepOutput const& output) {
+	static uint64 keyOf(uint32 holder, uint32 dead) noexcept { return (static_cast<uint64>(holder) << 32U) | dead; }
+
+	void execute(PeerSlot const& peer, TimestampMs now, StepOutput const& output, bool isTick) {
 		for (auto const& event : output.events) {
 			if (auto const* suspected = std::get_if<PeerSuspected>(&event)) {
-				_sums.suspected += _cluster.isDead(suspected->node.id.value, now) ? 0U : 1U;
+				auto const id = suspected->node.id.value;
+				if (!_cluster.isDead(id, now)) {
+					++_sums.suspected;
+					continue;
+				}
+				auto& finding = _findings.try_emplace(keyOf(peer.id, id), Finding{.holder = peer.id, .dead = id}).first->second;
+				if (!finding.suspectedMs) {
+					finding.suspectedMs = now - _cluster.killAtMs();
+					finding.wasTold     = !isTick;
+				}
+				finding.confirmations = suspected->confirmations;
 			} else if (auto const* dead = std::get_if<PeerDead>(&event)) {
 				if (_cluster.isDead(dead->node.id.value, now)) {
 					++_sums.deathsFound;
-					_deathTimes.push_back(now - _cluster.killAtMs());
+					auto const id      = dead->node.id.value;
+					auto&      finding = _findings.try_emplace(keyOf(peer.id, id), Finding{.holder = peer.id, .dead = id})
+												 .first->second;
+					finding.foundMs = now - _cluster.killAtMs();
+					finding.isRumor = !isTick;
 				} else {
 					++_sums.falseDeaths;
 					_sums.falseHubDeaths += (dead->node.id.value < FirstMortalId) ? 1U : 0U;
@@ -567,6 +634,7 @@ private:
 			state.links += size;
 			state.smallestView = std::min(state.smallestView, size);
 			state.largestView  = std::max(state.largestView, size);
+			state.entryDrops += (peer.id < FirstMortalId) ? readDrops(peer.descriptor) : 0U;
 			state.leastHealthy = std::max<uint64>(state.leastHealthy, peer.engine.localHealthMultiplier());
 		}
 		for (std::size_t looked = 0; looked < _peers.size() && state.linksChecked < MaxLinksChecked; ++looked) {
@@ -603,7 +671,7 @@ private:
 	std::size_t              _nextChecked{0};
 	MessageParser            _parser{};
 	Sums                     _sums{};
-	std::vector<TimestampMs> _deathTimes{};
+	std::unordered_map<uint64, Finding> _findings{};  ///< By holder and dead peer.
 
 	std::mutex _mutex{};
 	Sums       _published{};
@@ -705,7 +773,7 @@ printReport(TimestampMs now, float64 seconds, float64 cores, uint64 drops, Sums 
 		return (count > 0) ? static_cast<float64>(sum) / static_cast<float64>(count) : 0.0;
 	};
 	std::printf("t=%.0f up=%lu joined=%lu view=%.1f view-min=%lu view-max=%lu dead-links%%=%.2f suspects%%=%.3f "
-				"hub-links%%=%.1f rx/s=%.0f tx/s=%.0f join/s=%.0f MB/s=%.2f unsent=%lu drops=%lu invalid=%lu "
+				"hub-links%%=%.1f rx/s=%.0f tx/s=%.0f join/s=%.0f MB/s=%.2f unsent=%lu drops=%lu entry-drops=%lu invalid=%lu "
 				"suspected=%lu refuted=%lu "
 				"found=%lu false=%lu false-hubs=%lu engine-us=%.2f late-ms=%lu lhm=%lu cores=%.2f rss-mb=%lu tracked=%lu\n",
 				static_cast<float64>(now) / 1000.0, state.up, state.joined, each(state.links, state.up),
@@ -715,8 +783,9 @@ printReport(TimestampMs now, float64 seconds, float64 cores, uint64 drops, Sums 
 				static_cast<float64>(sums.received) / seconds, static_cast<float64>(sums.sent) / seconds,
 				static_cast<float64>(sums.joinMessages) / seconds,
 				static_cast<float64>(sums.receivedBytes + sums.sentBytes) / seconds / 1e6, sums.notSent, drops,
-				sums.invalid, sums.suspected, sums.refuted, sums.deathsFound, sums.falseDeaths, sums.falseHubDeaths,
-				each(sums.engineNanoseconds, sums.received) / 1000.0, sums.worstDelayMs, state.leastHealthy, cores,
+				state.entryDrops, sums.invalid, sums.suspected, sums.refuted, sums.deathsFound, sums.falseDeaths,
+				sums.falseHubDeaths, each(sums.engineNanoseconds, sums.received) / 1000.0, sums.worstDelayMs,
+				state.leastHealthy, cores,
 				readKiB("/proc/self/status", "VmRSS:") / 1024U,
 				readNumber("/proc/sys/net/netfilter/nf_conntrack_count").orElse(0U));
 	std::fflush(stdout);
@@ -724,10 +793,22 @@ printReport(TimestampMs now, float64 seconds, float64 cores, uint64 drops, Sums 
 
 
 void
-printDeathTimes(std::vector<std::unique_ptr<Worker>> const& workers) {
+printDeaths(std::vector<std::unique_ptr<Worker>> const& workers, bool isListed) {
 	std::vector<TimestampMs> times;
 	for (auto const& worker : workers) {
-		times.insert(times.end(), worker->deathTimes().begin(), worker->deathTimes().end());
+		for (auto const& finding : worker->findings()) {
+			if (finding.foundMs) {
+				times.push_back(*finding.foundMs);
+			}
+			if (isListed) {
+				auto const orNever = [](Optional<TimestampMs> const& time) {
+					return time ? static_cast<int64>(*time) : -1;
+				};
+				std::printf("death holder=%u dead=%u suspected=%ld found=%ld confirmations=%u told=%d rumor=%d\n",
+							finding.holder, finding.dead, orNever(finding.suspectedMs), orNever(finding.foundMs),
+							finding.confirmations, finding.wasTold ? 1 : 0, finding.isRumor ? 1 : 0);
+			}
+		}
 	}
 	if (times.empty()) {
 		return;
@@ -805,7 +886,7 @@ run(Options const& options) {
 	for (auto& thread : threads) {
 		thread.join();
 	}
-	printDeathTimes(workers);
+	printDeaths(workers, options.listDeaths);
 	if (shortage) {
 		std::printf("Stopped early: %s\n", shortage);
 	}
@@ -862,6 +943,7 @@ main(int argc, char const* argv[]) {
 					{{"c", "max-tracked"}, "Stop when the kernel tracks more connections (default: 200000)",
 					 &options.maxTracked},
 					{{"m", "min-free-mib"}, "Stop when less memory is free (default: 2048)", &options.minFreeMiB},
+					{{"l", "list-deaths"}, "Tell how each peer found each death", &options.listDeaths},
 					{{"x", "max-peers"}, "Largest view of a peer (default: 16)", &membership.maxPeers},
 					{{"y", "target-peers"}, "Peers that a peer looks for (default: 12)", &membership.targetPeers},
 					{{"s", "max-seeds"}, "Seeds a peer keeps (default: 32)", &membership.maxSeeds},
@@ -891,6 +973,9 @@ main(int argc, char const* argv[]) {
 	std::signal(SIGTERM, onSignal);
 
 	try {
+		auto const entryPoints   = static_cast<uint32>(parseAddresses(options.bootstraps).size());
+		membership.maxBootstraps = std::max(membership.maxBootstraps, entryPoints);
+
 		return run(options);
 	} catch (std::exception const& ex) {
 		std::cerr << "Failed: " << ex.what() << '\n';

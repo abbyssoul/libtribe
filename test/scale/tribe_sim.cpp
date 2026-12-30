@@ -61,8 +61,8 @@ findProblem(Options const& options) noexcept {
 	auto const& simulation = options.simulation;
 	auto const  isShare    = [](float64 value) noexcept { return value >= 0 && value <= 1; };
 
-	if (simulation.bootstraps == 0 || simulation.bootstraps > TribeEngine::MaxBootstraps) {
-		return "--bootstraps must be 1 to 16";
+	if (simulation.bootstraps == 0) {
+		return "--bootstraps must not be 0";
 	}
 	if (simulation.nodes <= simulation.bootstraps || simulation.nodes > ScaleSimulation::MaxNodes) {
 		return "--nodes must be more than --bootstraps, and 16777216 at most";
@@ -188,6 +188,8 @@ main(int argc, char const* argv[]) {
 					 &simulation.receiveQueue},
 					{{"x", "max-peers"}, "Largest view of a node (default: 16)", &membership.maxPeers},
 					{{"y", "target-peers"}, "Peers a node looks for (default: 12)", &membership.targetPeers},
+					{{"u", "max-splits"}, "Newcomers a full node takes in each second (default: 50)",
+					 &membership.maxSplitsPerSecond},
 					{{"s", "max-seeds"}, "Seeds a node keeps (default: 32)", &membership.maxSeeds},
 					{{"i", "probe-interval-ms"}, "Time between probes (default: 1000)", &membership.probeIntervalMs},
 					{{"a", "ack-timeout-ms"}, "Time to answer a probe (default: 500)", &membership.ackTimeoutMs},

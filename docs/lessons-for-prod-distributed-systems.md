@@ -23,9 +23,12 @@ A related failure occurs when a seed is temporarily offline at startup for longe
 - Keep **operator-configured bootstrap addresses** in a dedicated persistent table, separate from the **ephemeral
   passive view** (discovered/sampled/redirected seeds).
 - **Never permanently forget** configured bootstrap addresses on join promotion or retry exhaustion.
-- **Zero noise when healthy:** while `activePeers.len() >= targetPeers`, emit **zero** bootstrap packets.
+- **Almost no noise when healthy:** while `activePeers.len() >= targetPeers`, send nothing to bootstraps but one small ping
+  every few minutes. It finds nodes that only know each other: their views are full, so they would never ask again.
+- **Ask one bootstrap at a time**, in random order. If each of 1,000,000 nodes asks all of them, each has to handle every
+  join of the cluster.
 - **Automatic healing when degraded or isolated:** while `activePeers.len() < targetPeers` (especially when
-  `activePeers.is_empty()`), periodically re-queue missing bootstrap addresses with capped exponential backoff
+  `activePeers.is_empty()`), periodically ask the next bootstrap address with capped exponential backoff
   (e.g., `seedRetryMs` doubling up to 10–30s).
 - **Symmetric deployment:** in clusters without an external discovery service, pass symmetric seed lists to *every*
   node (ignoring self-address) rather than designating one node with no seeds. Restarting any node then heals in a
@@ -179,6 +182,15 @@ Minutes later the rumor still filled every packet, and each round renewed the to
 evicted, and the same news is new again.
 
 **The rule:** a node gossips `Dead` or `Left` only for peers in its own active view. The others need no news of `P`.
+
+The other half of this: few of a node's peers hold `P` as well, so gossip alone reaches few of those who do need the news.
+Each node therefore remembers some of `P`'s other peers and tells them directly. **Fast news spreads mistakes just as fast.**
+Our first version found deaths 6 times sooner, passed all tests, and ran on five computers without a false death. In the
+simulator with 20% loss it declared 108 healthy peers dead where there had been none, and in an overloaded cluster 7 times more
+than before. Two rules brought that back to the old numbers: a node that is slow itself (`LHM > 0`) tells nobody directly, and
+who has just heard from `P` asks it before believing its death. Learning other holders sooner needed two more: a node tells
+nobody before its view was full once, and "just" is longer in a large view. Test each change that makes detection faster with loss and
+overload, not only with deaths.
 
 ---
 

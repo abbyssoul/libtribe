@@ -225,6 +225,7 @@ private:
 	}
 
 	void processOutput(SimNode& sender, StepOutput const& out, TimestampMs latencyMs) {
+		ASSERT_EQ(0U, out.lost);
 		for (auto const& ev : out.events) {
 			if (std::holds_alternative<SelfRefuted>(ev)) {
 				sender.selfRefutations += 1U;

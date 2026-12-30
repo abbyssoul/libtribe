@@ -1,6 +1,6 @@
 # Plan: a cluster of 1,000,000 peers
 
-**Status:** plan of 28 December 2026. Steps 1, 2 and 3 are done, see [Baseline](#baseline) and [Step 3](#3-an-overlay-that-heals-done). [Step 5](#5-a-driver-for-production) has begun. [Step 4](#4-entry-points-that-survive-a-storm) is done for storms among peers, not for the entry points. Steps 6 and 7 are open.
+**Status:** plan of 28 December 2026. Steps 1, 2 and 3 are done, see [Baseline](#baseline) and [Step 3](#3-an-overlay-that-heals-done). [Step 5](#5-a-driver-for-production) has begun. [Step 4](#4-entry-points-that-survive-a-storm-done) is done. Steps 6 and 7 are open.
 [Views of 60% to 80% of the cluster](#large-views-on-real-computers) were tested on real computers: they showed a fault, which
 is fixed, and limits.
 
@@ -172,21 +172,26 @@ storm as well. Counting was added after a comparison with 10,000 nodes, one run 
 
 With 100,000 nodes, 0.00% of the links were one-sided 20 s after joining, with 10 ms and with 50 ms.
 
-### 4. Entry points that survive a storm
+### 4. Entry points that survive a storm (done)
 
 With 1,000,000 nodes joining within 10 s through 4 bootstrap nodes, the busiest got 1,000,000 messages in 20 s, most of
 them in the first 10. One `tribe_peer` answered 240,000 small pings/s without HMAC, so there is little room, and the
 load grows with the cluster. apsiod showed what comes next: it accepted 163,857 connections, finished 11,513, and spent
 most of its time on clients that had given up.
 
-- Choose a random few of the bootstrap addresses, and not all of them.
-- Send newcomers on: a bootstrap node should pass a join to a random node a few hops away, instead of taking part in each.
-- Let nodes in by budget: a limit of joins per second, and an answer that says when to come back.
-- Make `MaxBootstraps` (16) a setting, or accept a DNS name in the driver that gives a different few each time.
+- **Newcomers ask one entry point at a time**, in random order, and all of them only while the cluster is young.
+- **A full node takes in at most `maxSplitsPerSecond` (50) newcomers**, and sends the others on to a random peer.
+- **Every node checks** about every 7 minutes that it is still in the cluster, with one small ping to an entry point.
+- `maxBootstraps` is a setting. How it works is in the [protocol](protocol.md#15-entry-points).
 
-**Done when** no node takes more than 5,000 messages/s while 1,000,000 nodes join within a minute.
+**Done:** 1,000,000 simulated nodes joined within a minute, and the busiest node got 4,928 messages/s. The goal was 5,000.
+All were in one cluster 5 s later. There is little room left with 4 entry points: with more nodes, or a shorter time, use
+more of them. See [what was measured](#the-join-storm-at-the-entry-points).
 
-**Done so far: the storm among the peers themselves**, which large views cause when they fill. Three changes, see
+Not built: an answer that says when to come back. It needs a new field, so it belongs to [version 2](#6-version-2-of-the-wire-format).
+Newcomers without an answer wait longer each time already.
+
+**The storm among the peers themselves**, which large views cause when they fill, needed three changes, see
 [what they brought](#the-join-storm-of-large-views):
 
 - Members are found by id and by address with an index, and the next suspicion that ends is known without a search.
@@ -210,9 +215,13 @@ The four points above are open. They are about the entry points, and matter with
   whose log nobody reads: before, nobody could join it, and it never ended.
 - **HMAC (done):** libsolace's `HmacSha256` keeps the prepared key, and `Sha256` uses the instructions of x86 and ARM
   processors that have them. See [below](#what-buffers-and-batches-changed).
-- **Metrics:** members, seeds, rumours that wait, probes that failed, local health, and drops.
-- **Output that does not fit is lost silently.** `StepOutput` holds 32 datagrams and 16 events. With more than 32 peers,
-  `leave()` does not reach all of them, and the driver can miss `PeerDead`. Let the driver ask for the rest.
+- **Metrics (done):** `TribeEngine::stats()` tells of members, seeds, rumours that wait, probes that failed, local health and
+  more, see [the protocol](protocol.md#61-metrics). The driver logs them every 10 s (`--stats-interval-ms`) as `name=value`,
+  with what the socket lost. It can also send them to a collector as OTLP, through
+  [libmetriq](https://github.com/abbyssoul/libmetriq), which apsiod uses too.
+- **Output that does not fit waits for the next step (done).** Before, it was lost silently: when 100 peers died at once, the
+  driver heard of 52, and `leave()` told 32 of 100. Now the engine stops when a step is full, and its next deadline is due
+  at once. It keeps no list of what is left, so this takes no memory. The fuzzer checks that nothing is lost.
 
 **Done when** a node takes 500,000 pings/s on one core, and a log that nobody reads changes nothing.
 
@@ -305,6 +314,60 @@ this one gets 10% for 100,000. Datagrams do not arrive sorted, so here the order
 
 **What the simulator leaves out:** the time that a processor needs, and sockets measured in bytes: its queue counts
 datagrams.
+
+### The join storm at the entry points
+
+This table is from the simulator, with 4 entry points and default settings. 100,000 nodes in 6 s bring as many newcomers
+each second as 1,000,000 in a minute. "Busiest" is the node that gets the most messages.
+
+| Nodes, joining within | | Before | Now |
+| --- | --- | --- | --- |
+| 100,000, 6 s | busiest, messages/s | 17,220 | 4,471 |
+| 1,000,000, 60 s | busiest, messages/s | | 4,928 |
+| 1,000,000, 60 s | busiest after joining, messages/s | | 340 |
+| 100,000, 6 s, a node handles 5,000/s | lost datagrams | 797,000 | 0 |
+| 100,000, 1 s, a node handles 5,000/s | lost datagrams | 1,239,000 | 116,000 |
+| 100,000, 1 s, a node handles 5,000/s | joined after 10 s | 99,770 | 99,999 |
+
+The 340 messages/s are the checks: they grow with the cluster, and get fewer with a longer `bootstrapCheckMs` or more entry
+points.
+
+**On real computers, too.** 100,000 real peers on the [five computers](#large-views-on-real-computers), 29 December 2026: two
+entry points on the notebook, and one on each Pi, with buffers of 4 MiB. Values are for the busiest entry point.
+
+| All start within | Joins/s | Messages/s in | Messages/s out | Mbit/s | Cores |
+| --- | --- | --- | --- | --- | --- |
+| 30 s | 3,300 | before 3,500, now 1,100 | 7,000, 1,000 | 7, 1 | 0.12, 0.05 |
+| 10 s | 10,000 | before 10,200, now 3,000 | 20,400, 2,900 | 21, 4 | 0.37, 0.10 |
+| 6 s, two runs | 16,700 | before 16,900, now 5,000 | 33,700, 4,700 | 35, 6 | 0.52, 0.11 |
+
+- **No datagram was lost in any run, with both engines**, and all had joined 1 s to 3 s after the last one started. One core
+  handles more than the 5,000 messages/s that the simulator was told. So the entry points have room to spare now, but
+  were not the limit in this test before, with 4 MiB buffers.
+- One of the four entry points got few requests with the engine before. The reason was not looked for.
+- The whole cluster exchanged about 600,000 messages/s at the peak, with both engines.
+
+What it costs:
+
+- After 10% of 10,000 nodes died at once, 2.6% of the links led to dead nodes 30 s later, and 1.4% before (12 runs each).
+  On real computers it was more: the [median](#why-deaths-are-found-late) went from 14 s to 17 s. Holders tell each other
+  directly since then, and it is 7 s.
+  The last ones are found as early as before. Peers of a node know each other less often now, 10% of them and not 17%,
+  because newcomers are sent to random nodes. News of a death only goes from peer to peer. With 100,000 nodes, it is 1.6%
+  and 1.1%.
+- Views of 4 peers or fewer: 7 of 800 clusters of 16 and 30 nodes were in two parts at first, and none before. After 20
+  minutes, all of them were whole. With views of 6 and more, none of 1,200 was in parts.
+
+What did not work:
+
+- **One entry point and no exception for young clusters:** with a limit of 10 newcomers, 100,000 nodes ended in two clusters.
+- **One of eight newcomers asks a second entry point:** 1 of 200 clusters of 30 nodes stayed in two parts.
+- **A limit of 2 or 10 newcomers:** joining took longer. 50 was as fast as no limit, with half of the messages sent.
+- **To join an entry point again as the check:** it replaces its peers within seconds in a storm, so the link did not last.
+- **Entry points that keep in touch with each other:** no difference.
+
+With 5% loss, 17,000 nodes that joined within 1 s left groups of 13 to 32 nodes that only knew each other. 3 of 40 clusters
+still have such a group at first. The checks found all of them within 8 minutes.
 
 ### Large views on real computers
 
@@ -416,10 +479,75 @@ with `Alive`. On 29 December 2026, the same five computers ran it. All of them u
 - **The price** is 2 s to 6 s in the median with views of 512 and more, as fewer peers confirm a suspicion. With up to 128 there
   is none. After 70 s about as many deaths were found as before.
 - **Large views are slow to find deaths, with both engines.** With 10,000 peers and 128/96, 44% of the links to dead peers were
-  left after 70 s, and none with 16/12. A peer looks at each other one only every `n` seconds. A rumor probably hardly
-  helps, which was not measured: it goes to a few peers, and with 128 of 10,000 only one in 85 of them holds the dead one. So `Dead` and `Suspect` reach those
+  left after 70 s, and none with 16/12. A peer looks at each other one only every `n` seconds. A rumor hardly
+  helps, see [why](#why-deaths-are-found-late): it goes to a few peers, and with 128 of 10,000 only one in 85 of them holds the dead one. So `Dead` and `Suspect` reach those
   who need them only when the view is small and its peers know each other, or when it is a large part of the cluster.
 - A view of 2,048 took 150 s to fill, with both Pis at full load, and lost 104,000 datagrams. The 13 false deaths are from then.
+
+#### Why deaths are found late
+
+Measured on 29 December 2026 on the five computers: 10,000 peers, 1% killed 40 s after the start (70 s with 1,024/768).
+`tribe_swarm --list-deaths` tells how each holder of a dead peer found out.
+
+| View | Engine | First suspicion | First declared dead | Median of all holders | Holders told by a rumor |
+| --- | --- | --- | --- | --- | --- |
+| 16/12 | without the limit for newcomers, two runs | 2 s | 9 s | 14 s | 42% to 44% |
+| 16/12 | with it, two runs | 2 s | 11 s | 17 s and 18 s | 25% to 27% |
+| 128/96 | with it | 2 s | 22 s | 63 s | 21% |
+| 1,024/768 | with it | 2 s | 22 s | 46 s | 75% |
+
+**A dead peer is suspected after 2 s in any view. All the time is lost after that**, for two reasons:
+
+- **A suspicion waits for others to confirm it, who do not know of it.** With one confirmation, mostly the holder's own second
+  probe, it takes 28 s with 128 peers. With three, it would be 8 s.
+- **`Dead` does not reach the other holders.** Nobody knows who else holds a peer. Gossip goes to the own peers, and few of
+  them hold it. So most holders have to find it themselves, when its turn comes in their round of probes. In small views
+  peers often know each other, which helps. Sending newcomers to random peers made that rarer.
+
+**Done: holders tell each other.** The samples in `Ping` and `Ack` name some of the sender's own peers, which are other holders of
+the sender. Each peer remembers four of these for each of its peers, and tells them directly when it suspects or declares that
+peer dead, see [the protocol](protocol.md#36-infection-style-gossip-and-cyclon-peer-sampling). The same computers, 1% killed:
+
+| Peers | View | Killed after | Median: before, now | 90% found: before, now | Never found in the time watched |
+| --- | --- | --- | --- | --- | --- |
+| 10,000 | 16/12 | 40 s | 18 s, **7 s** in two runs each | 30 s, 9 s | 0%, 0% |
+| 100,000 | 16/12 and 8/6 | 50 s | 15 s, **7 s** | 27 s, 9 s | 0%, 0% |
+| 10,000 | 128/96 | 150 s | 62 s, **13 s** in two runs | more than 80 s, 20 s | 35%, 4% |
+| 10,000 | 1,024/768 | 70 s | 46 s, **21 s to 24 s** in three runs | 64 s, 38 s to 42 s | 3%, 2% |
+| 10,000 | 2,048/1,536 | 100 s | 37 s in two runs, **19 s to 20 s** in three | 49 s, 27 s to 33 s | 0.4%, 0.1% |
+
+- Nobody was declared dead wrongly in any run, also not with 2,048/1,536, where the Pis lost 6,000 to 38,000 datagrams while
+  the views filled (11,000 to 17,000 before). At rest the traffic is the same. In the 30 s after the deaths it is up to 5%
+  higher with views up to 128, and 5% to 30% with larger ones, as hundreds of holders tell each other.
+- **Holders are learned when joining**, as `ConnectResponseAck` names some peers of the one that sends it. From probes alone it
+  takes a whole round, 2 minutes with 128 peers and 17 with 1,024, and the median was 43 s and 38 s with the two large views.
+  This way only the side that asked learns, so half of the holders still depend on probes. Four minutes after joining, 0.02%
+  of the links led to dead nodes 30 s after the deaths in the simulator, and 0.12% without this (5,000 nodes, 1,024/768).
+- Two ways for the other half were tried and left out. The news of who took in whom names holders too, but one in ten nodes
+  can use it with 10,000 nodes, and it changed nothing. Two to four more pings a second did help, but doubled or tripled the
+  traffic at rest until all was learned.
+- It takes memory: 88 bytes for each peer in a view.
+
+**The first version was dangerous, and no run on real computers showed it.** False deaths in the simulator, 10,000 nodes with 20%
+loss, and 5,000 nodes that handle 8 datagrams a second:
+
+| Engine | 20% loss | Overload |
+| --- | --- | --- |
+| Before | 0 | 924 |
+| All holders are told, and believe it | 108 | 6,415 |
+| The same, but nodes that are slow themselves tell nobody, and doubtful deaths are checked | **0** | **857** |
+
+- Mistakes spread as fast as real deaths. So a node whose local health is bad only gossips, and who heard from the peer shortly
+  before, or is slow itself, asks the peer before believing that it is dead. That costs real deaths no time in a healthy cluster.
+- Knowing holders sooner brought the problem back: with 1,000 nodes that handle 40 datagrams a second and join with 256/192,
+  70 to 108 false deaths and not 13 to 21, all while the views filled. So a node also tells nobody until its view was full once,
+  and the time for which deaths are doubted grows with the view, from 4 s to 12 s with 1,024 peers. Now it is 7 to 35 among
+  240,000 links, 4 to 10 before holders told each other. Neither rule costs real deaths any time.
+- In one of the overloads that were tried it is still worse: 2,000 nodes that join while each handles 12 datagrams a second had
+  31 to 119 false deaths with five seeds, and 8 to 32 before. That cluster does not work with either engine: 1,100 to 1,700
+  of the nodes find together.
+- The price: after 30% of 10,000 nodes died at once, many are slow, and 13% of the links still led to dead nodes 30 s later. It
+  was 21% before, and 0.6% with the dangerous version.
 
 #### The join storm of large views
 
@@ -483,6 +611,8 @@ build/Release/bin/tribe_swarm --bind 127.0.0.1:20000 --bootstraps 127.0.0.1:2000
 - Start all computers at the same time with `--start-at`, and give each its own `--first-id`. The clocks have to be right.
   All agree on who dies, so false deaths are counted without asking anybody.
 - Raise `ulimit -n` and `net.core.rmem_max`.
+- Look at the exit codes, and build everything anew after a change of a header. An object file with an old layout of `Peer`
+  crashed one of five computers, and the results of the others still looked plausible.
 - **Docker and firewalls track each pair of ports.** `tribe_swarm` stops at 200,000 entries, before other services lose
   their connections. Entries stay for 2 minutes: wait before the next run. One run lost 28,000 peers because of that. In the
   run with 12 large peers, tracking also stopped 28,000 peers after 85 s, so only what came before counts.
@@ -504,7 +634,7 @@ build/Release/bin/tribe_swarm --bind 127.0.0.1:20000 --bootstraps 127.0.0.1:2000
 
 ## Size of a view
 
-A member takes 132 bytes, and 32 to 64 more in the index. Time for one `Ping` with 8 rumours and 3 samples, and its `Ack`, on
+A member takes 224 bytes, of which 88 name other holders, and 32 to 64 more in the index. Time for one `Ping` with 8 rumours and 3 samples, and its `Ack`, on
 a notebook (i7-1370P):
 
 | Peers in the view | 16 | 64 | 256 | 1,024 | 10,000 | 100,000 |

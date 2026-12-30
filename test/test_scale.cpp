@@ -108,6 +108,47 @@ TEST(TestScale, thousandNodesFormOneClusterAndFindTheDead) {
 }
 
 
+// With a view of 32 of 600 nodes, few of a node's own peers hold the same dead one. So gossip reaches few holders.
+TEST(TestScale, holdersOfADeadNodeTellEachOther) {
+	auto membership        = fastMembership();
+	membership.maxPeers    = 32;
+	membership.targetPeers = 24;
+	ScaleSimulation simulation{SimulationSettings{
+			.nodes      = 600,
+			.threads    = 4,
+			.joinMs     = 2000,
+			.kill       = 0.02,
+			.killAtMs   = 15000,  // A round of probes takes 10 s. Then they know each other.
+			.membership = membership,
+	}};
+
+	simulation.runUntil(14990);
+	static_cast<void>(simulation.report());
+	simulation.runUntil(22000);
+	auto const after = simulation.report();
+	// 7 s after the deaths, one link in 3,000 led to a dead node, and one in 100 when only gossip told of them.
+	EXPECT_LE(after.deadLinks, after.links / 500U);
+	EXPECT_GT(after.deathsFound, 0U);
+	EXPECT_EQ(0U, after.falseDeaths);
+}
+
+
+TEST(TestScale, smallClustersWithSeveralEntryPointsDoNotSplit) {
+	for (uint32 seed = 1; seed <= 20; ++seed) {
+		ScaleSimulation simulation{SimulationSettings{
+				.nodes      = 30,
+				.bootstraps = 5,
+				.threads    = 1,
+				.seed       = seed,
+				.joinMs     = 1000,
+				.membership = {.maxPeers = 8, .targetPeers = 6},
+		}};
+		simulation.runUntil(20000);
+		EXPECT_EQ(30U, simulation.report().largestComponent) << "seed " << seed;
+	}
+}
+
+
 TEST(TestScale, partitionKeepsNodesApart) {
 	auto settings = SimulationSettings{
 			.nodes       = 200,
@@ -170,7 +211,8 @@ TEST(TestScale, delaysLeaveNoOneSidedLinksAndNoStorm) {
 				.joinMs     = 2000,
 				.minDelayMs = delays.shortest,
 				.maxDelayMs = delays.longest,
-				.membership = {.probeIntervalMs = 500, .ackTimeoutMs = 300},
+				// Without the check at an entry point, which makes a node join another one now and then.
+				.membership = {.probeIntervalMs = 500, .ackTimeoutMs = 300, .bootstrapCheckMs = 0},
 		}};
 
 		simulation.runUntil(10000);

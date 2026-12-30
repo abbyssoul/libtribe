@@ -189,7 +189,9 @@ TEST(TestNoAllocation, tribeEngineAndBroadcastModelDoNotAllocateOnHotPath) {
 				.altAddress = peerB,
 		}).isOk());
 		ASSERT_TRUE(engine.model().findMember(NodeID{.value = 19}).isNone());
+		ASSERT_GT(engine.stats().members, 0U);
 		ASSERT_TRUE(engine.leave(1800).isOk());
+		ASSERT_TRUE(engine.onTick(1800).isOk());
 
 		ASSERT_TRUE(update(broadcastModel, JoinBroadcastGroup{.groupAddress = bcast}).isOk());
 		ASSERT_TRUE(update(broadcastModel, Broadcast{.groupAddress = bcast, .rounds = 1}).isOk());

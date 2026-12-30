@@ -73,6 +73,7 @@ struct SeedPeer {
 	TimestampMs            retryAfterMs{0};  ///< Earliest timestamp for the next JoinReq attempt.
 	bool                   rejected{false};  ///< True if rejected and eligible for immediate eviction.
 	bool                   asked{false};     ///< True while the answer to a ConnectRequest is due, until retryAfterMs.
+	bool                   isCheck{false};   ///< Named by an entry point: asked even if the view needs nobody.
 
 	/// True if a ConnectRequest was sent and its answer may still arrive.
 	[[nodiscard]] constexpr bool isAwaited(TimestampMs nowMs) const noexcept {
@@ -117,6 +118,7 @@ struct Peer {
 	static constexpr Solace::float32 CertainlyAlive    = 0.97f;
 	static constexpr Solace::float32 MaybeNotAlive     = 0.65f;
 	static constexpr Solace::float32 CertainlyNotAlive = 0.20f;
+	static constexpr std::size_t     MaxOtherHolders   = 4;
 
 	enum class State : Solace::uint8 {
 		Alive,
@@ -141,6 +143,8 @@ struct Peer {
 	Solace::uint16 flapScore{0};          ///< Ringpop-style flap dampening penalty score.
 	TimestampMs    lastHeardMs{0};        ///< Monotonic timestamp when we last heard directly/indirectly from peer.
 	TimestampMs    lastStateChangeMs{0};  ///< Monotonic timestamp of the previous state transition.
+	/// Some that have this peer in their view as well. They are told directly when something happens to it.
+	Solace::InplaceVector<Address, MaxOtherHolders> otherHolders{};
 };
 
 
@@ -166,6 +170,7 @@ struct MembershipSettings {
 	Solace::uint32 maxPeers{16};             ///< Hard capacity of the active partial-view table.
 	Solace::uint32 targetPeers{12};          ///< Proactive join target. Keep it < maxPeers, or growth may stop.
 	Solace::uint32 maxSeeds{32};             ///< Hard capacity of the passive seed / candidate table.
+	Solace::uint32 maxBootstraps{16};        ///< Hard capacity of the table of entry points.
 	Solace::uint32 maxTombstones{32};        ///< Hard capacity of the anti-zombie tombstone cache.
 	Solace::uint32 maxGossipEntries{32};     ///< Hard capacity of the piggybacked dissemination buffer.
 
@@ -179,6 +184,8 @@ struct MembershipSettings {
 	Solace::uint32 tombstoneTtlMs{30000};    ///< Duration (ms) dead/left tombstones reject stale rumors.
 	Solace::uint32 seedRetryMs{2000};        ///< Delay (ms) between outbound JoinReq retries to a seed.
 	Solace::uint32 maxJoinsUnderWay{4};      ///< ConnectRequests that wait for an answer at a time.
+	Solace::uint32 bootstrapCheckMs{900000};  ///< An entry point is pinged about twice in this time. 0: never.
+	Solace::uint32 maxSplitsPerSecond{50};   ///< Newcomers a full node takes in. It sends others on. 0: no limit.
 	Solace::uint32 maxBootstrapBackoffMs{10000};  ///< Exponential backoff cap for re-probing bootstrap peers (ms).
 	Solace::uint32 samplingRate{3};          ///< Max PeerSample entries piggybacked per message.
 	Solace::uint32 flapDecayMs{10000};       ///< Quiet interval (ms) per flapScore decay unit.

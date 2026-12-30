@@ -76,6 +76,14 @@ verifyEngineInvariants(TribeEngine const& engine, StepOutput const& out, GroupID
 	check(model.findMember(model.self().id).isNone());
 	check(engine.localHealthMultiplier() <= params.maxLocalHealthMultiplier);
 
+	// What does not fit into a step has to wait for the next one.
+	check(out.lost == 0U);
+	auto const stats = engine.stats();
+	check(stats.counters.outputLost == 0U);
+	check(stats.suspects <= stats.members);
+	check(stats.counters.joined
+		  == stats.members + stats.counters.died + stats.counters.left + stats.counters.released);
+
 	// Every outbound directive must encode cleanly into a single UDP datagram within MTU.
 	for (auto const& directive : out.directives) {
 		auto const& send = std::get<SendDatagram>(directive);
@@ -132,6 +140,7 @@ LLVMFuzzerTestOneInput(std::uint8_t const* data, std::size_t size) {
 			.maxPeers              = maxPeers,
 			.targetPeers           = targetPeers,
 			.maxSeeds              = 4U + (data[0] % 5U),
+			.maxBootstraps         = 1U + (data[1] % 3U),
 			.maxTombstones         = 4U + (data[1] % 5U),
 			.maxGossipEntries      = 4U + (data[2] % 5U),
 			.probeIntervalMs       = 500,
@@ -141,6 +150,8 @@ LLVMFuzzerTestOneInput(std::uint8_t const* data, std::size_t size) {
 			.indirectProbeCount    = 2,
 			.tombstoneTtlMs        = 5000,
 			.seedRetryMs           = 300,
+			.bootstrapCheckMs      = 2000,
+			.maxSplitsPerSecond    = data[3] % 3U,
 			.maxBootstrapBackoffMs = 1200,
 			.seedTtl               = 3,
 			.isPromiscuous         = promiscuous,
@@ -243,14 +254,19 @@ LLVMFuzzerTestOneInput(std::uint8_t const* data, std::size_t size) {
 				nowMs += static_cast<TimestampMs>(1U + (arg & 0x7FU)) * 20U;
 			}
 
-			auto const maybeOut = engine.onTick(nowMs);
-			check(maybeOut.isOk());
-			verifyEngineInvariants(engine, *maybeOut, clusterId);
+			// Anti-spin invariant: nextDeadlineMs() may only point to <= nowMs after a step that was full. With views this
+			// small, a few more are enough for the rest.
+			for (uint32 steps = 0; ; ++steps) {
+				check(steps < 8U);
+				auto const maybeOut = engine.onTick(nowMs);
+				check(maybeOut.isOk());
+				verifyEngineInvariants(engine, *maybeOut, clusterId);
 
-			// Anti-spin invariant: after onTick(nowMs), nextDeadlineMs() must never point to <= nowMs.
-			auto const nextDl = engine.nextDeadlineMs();
-			if (nextDl) {
-				check(*nextDl > nowMs);
+				auto const nextDl = engine.nextDeadlineMs();
+				if (!nextDl || *nextDl > nowMs) {
+					break;
+				}
+				check((*maybeOut).directives.full() || (*maybeOut).events.size() + 2U > StepOutput::MaxEvents);
 			}
 		} else {
 			nowMs += static_cast<TimestampMs>(1U + (arg & 0x0FU));

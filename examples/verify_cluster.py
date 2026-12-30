@@ -11,13 +11,18 @@ Verifies:
 5. Peer 2 exits gracefully with LeaveMessage, and Peer 1 records PeerLeft + PeerRemoved immediately.
 6. Peer 1 uses one system call for each datagram, the others batches. None of them loses datagrams.
 7. A peer whose log nobody reads stays a healthy member, and still ends in time.
+8. Peer 2 sends its metrics to a collector, which has the last ones when it ends. Peer 3 has a collector that takes
+   connections but never answers: that changes nothing for its peers, and it still ends in time.
 """
+import http.server
+import json
 import os
 import re
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 
@@ -25,6 +30,41 @@ def pick_free_udp_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+class Collector(http.server.ThreadingHTTPServer):
+    """Takes metrics as a collector for OpenTelemetry does."""
+
+    def __init__(self):
+        super().__init__(("127.0.0.1", 0), CollectorHandler)
+        self.requests = []
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.server_address[1]}"
+
+    def numbers(self, index: int) -> dict:
+        """All numbers of a request, such as numbers["peers", "died"]."""
+        result = {}
+        for metric in self.requests[index]["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]:
+            kind = next(kind for kind in ("sum", "gauge", "histogram") if kind in metric)
+            for point in metric[kind]["dataPoints"]:
+                labels = [label["value"]["stringValue"] for label in point["attributes"]]
+                value = point.get("asInt", point.get("asDouble", point.get("count")))
+                result[(metric["name"].removeprefix("tribe_peer."), *labels)] = float(value)
+        return result
+
+
+class CollectorHandler(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        self.server.requests.append(json.loads(body))
+        self.send_response(200)
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
 
 
 def verify_unread_log(exe: str) -> list:
@@ -97,6 +137,9 @@ def main() -> int:
             f"batch-calls: false\n"
         )
 
+    collector = Collector()
+    silent = socket.create_server(("127.0.0.1", 0))
+
     try:
         # Peer 1: configured from libkvic .cfg file.
         proc1 = subprocess.Popen(
@@ -122,6 +165,9 @@ def main() -> int:
                 "--probe-interval-ms", "150",
                 "--ack-timeout-ms", "60",
                 "--duration-ms", "3800",
+                "--stats-interval-ms", "500",
+                "--telemetry", collector.url,
+                "--telemetry-interval", "1",
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -145,6 +191,7 @@ def main() -> int:
                 "--ack-timeout-ms", "60",
                 "--duration-ms", "800",
                 "--no-leave",
+                "--telemetry", f"http://127.0.0.1:{silent.getsockname()[1]}",
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -196,7 +243,38 @@ def main() -> int:
         check(net is not None and int(net[1]) > 0 and int(net[3]) > 0, f"{name} reported its traffic")
         check(net is not None and net[2] in ("0", "unknown") and net[4] == "0", f"{name} lost no datagrams")
 
-    # 7. Nobody reads the log of a peer.
+    # 6. The metrics tell the same story, also while the peer runs.
+    reports = [dict(re.findall(r"(\w+)=(\d+)", line)) for line in out2.splitlines() if "[STATS]" in line]
+    check(len(reports) >= 5, f"Peer 2 reported its metrics now and then, {len(reports)} times")
+    if reports:
+        last = {name: int(value) for name, value in reports[-1].items()}
+        check(max(int(r["members"]) for r in reports) == 2, "Peer 2 counted both peers")
+        check(last["joined"] == 2 and last["suspected"] >= 1 and last["died"] == 1, f"Peer 2 counted a death: {last}")
+        check(last["probesFailed"] >= 1 and last["probes"] >= last["probesUnanswered"] >= last["probesFailed"],
+              f"Peer 2 counted its probes: {last}")
+        check(last["untrusted"] == 0 and last["undecodable"] == 0 and last["outputLost"] == 0,
+              f"Peer 2 understood all, and lost nothing: {last}")
+
+    # 7. The collector got the same numbers.
+    check(len(collector.requests) >= 3, f"Peer 2 sent its metrics now and then, {len(collector.requests)} times")
+    if collector.requests and reports:
+        sent = collector.numbers(-1)
+        same = {("peers", "joined"): "joined", ("peers", "died"): "died", ("probes",): "probes",
+                ("probes.failed",): "probesFailed", ("members",): "members"}
+        for name, logged in same.items():
+            check(sent.get(name) == last[logged], f"Peer 2 sent {name}={sent.get(name)}, and logged {last[logged]}")
+        check(sent["datagrams", "send"] > 0 and sent["loop.delay",] >= 2 and sent["loop.stalled",] < 1,
+              f"Peer 2 answered its exporter: {sent}")
+    check("it does not answer" in out3, "Peer 3 noticed that its collector is silent")
+
+    # 8. Settings that would have no effect are refused.
+    for args in (["--telemetry", "http://192.0.2.1"], ["--telemetry-interval", "5"],
+                 ["--telemetry", "http://127.0.0.1", "--telemetry-interval", "3601"]):
+        refused = subprocess.run([exe, *args, "--duration-ms", "1"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 text=True, timeout=15, check=False)
+        check(refused.returncode != 0 and "Invalid --telemetry" in refused.stderr, f"{args} is refused")
+
+    # 9. Nobody reads the log of a peer.
     for problem in verify_unread_log(exe):
         check(False, problem)
 

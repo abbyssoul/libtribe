@@ -19,6 +19,7 @@
  *	@brief		Driver combining TribeEngine, standalone Asio, libclime, libkvic and HMAC-SHA256
  ******************************************************************************/
 #include "datagramSocket.hpp"
+#include "peerTelemetry.hpp"
 
 #include "tribe/ostream.hpp"
 #include "tribe/protocol/messageParser.hpp"
@@ -28,6 +29,7 @@
 #include <clime/parser.hpp>
 #include <kvic/kvic.hpp>
 #include <logq/log.hpp>
+#include <metriq/collector.hpp>
 #include <solace/hashing/hmac.hpp>
 #include <solace/inplaceVector.hpp>
 #include <solace/output_utils.hpp>
@@ -35,14 +37,17 @@
 #include <spdlog/fmt/ostr.h>  // fmt::streamed
 
 #include <asio/io_context.hpp>
+#include <asio/ip/host_name.hpp>
 #include <asio/signal_set.hpp>
 #include <asio/steady_timer.hpp>
 
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
+#include <format>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <string>
 
 
@@ -58,8 +63,6 @@ constexpr std::size_t MaxCliSeeds       = 16;
 
 /// Batches to receive before timers and signals get their turn.
 constexpr std::size_t MaxBatchesInARow  = 4;
-/// Time between two looks at what the socket lost.
-constexpr std::chrono::seconds LossReportPeriod{10};
 
 /// Driver-owned configuration loaded from optional libkvic .cfg file and overridden by libclime CLI flags.
 struct PeerConfig {
@@ -81,6 +84,9 @@ struct PeerConfig {
 	uint32                              seedRetryMs{500};
 	uint32                              maxBootstrapBackoffMs{10000};
 	uint32                              durationMs{0};
+	uint32                              statsIntervalMs{10000};  ///< Between two reports. 0 => only at the end.
+	StringView                          telemetry{};             ///< Where metrics are sent. Empty => nowhere.
+	uint32                              telemetryInterval{0};    ///< Seconds. 0 => that of metriq::Collector.
 	SocketSettings                      socket{};
 	bool                                allowRedirect{true};
 	bool                                promiscuous{true};
@@ -125,6 +131,9 @@ loadConfigFile(StringView path, std::string& storage, PeerConfig& config) {
 	if (auto v = cfg.getAs<uint32>("sample"); v)           { config.samplingRate = *v; }
 	if (auto v = cfg.getAs<uint32>("seed-retry-ms"); v)    { config.seedRetryMs = *v; }
 	if (auto v = cfg.getAs<uint32>("duration-ms"); v)      { config.durationMs = *v; }
+	if (auto v = cfg.getAs<uint32>("stats-interval-ms"); v) { config.statsIntervalMs = *v; }
+	if (auto v = cfg.get("telemetry"); v)                  { config.telemetry = *v; }
+	if (auto v = cfg.getAs<uint32>("telemetry-interval"); v) { config.telemetryInterval = *v; }
 	if (auto v = cfg.getAs<uint32>("receive-buffer"); v)   { config.socket.receiveBufferBytes = *v; }
 	if (auto v = cfg.getAs<uint32>("send-buffer"); v)      { config.socket.sendBufferBytes = *v; }
 	if (auto v = cfg.getAs<bool>("batch-calls"); v)        { config.socket.useBatchCalls = *v; }
@@ -158,17 +167,19 @@ public:
 				  MembershipSettings const& settings,
 				  NodeInfo selfInfo,
 				  StringView clusterSecret,
+				  std::chrono::milliseconds statsInterval,
 				  bool sendLeaveOnStop,
 				  InplaceVector<Address, MaxCliSeeds> const& initialSeeds)
 		: _log{log}
 		, _socket{io, bindAddr, socketSettings}
 		, _deadlineTimer{io}
-		, _lossTimer{io}
+		, _statsTimer{io}
 		, _startTime{std::chrono::steady_clock::now()}
 		, _clusterId{settings.clusterId}
 		, _signature{clusterSecret.empty() ? none : makeSignature(clusterSecret)}
 		, _boundAddress{_socket.localAddress()}
 		, _wantedReceiveBuffer{socketSettings.receiveBufferBytes}
+		, _statsInterval{statsInterval}
 		, _sendLeaveOnStop{sendLeaveOnStop} {
 		auto const rngSeed = (static_cast<uint64>(selfInfo.id.value) << 32U) ^ _boundAddress.port ^ 0x517CC1B727220A95ULL;
 		auto maybeEngine = makeTribeEngine(selfInfo, _boundAddress, settings, rngSeed);
@@ -197,7 +208,7 @@ public:
 		}
 
 		startReceive();
-		armLossTimer();
+		armStatsTimer();
 		auto const out = _engine.onTick(nowMs());
 		if (out) {
 			executeStep(*out);
@@ -206,25 +217,49 @@ public:
 		armTimer();
 	}
 
+	/// Only for the thread that runs the IO context, or once that has ended.
+	PeerNumbers numbers() const noexcept {
+		return {
+				.engine       = _engine.stats(),
+				.socket       = _socket.counters(),
+				.kernelDrops  = _socket.kernelDrops(),
+				.undecodable  = _undecodable,
+				.lostLogLines = _log.lostLines(),
+		};
+	}
+
 	void stop() {
 		if (_stopping) {
 			return;
 		}
 		_stopping = true;
 		_deadlineTimer.cancel();
-		_lossTimer.cancel();
+		_statsTimer.cancel();
 
 		if (_sendLeaveOnStop) {
-			auto const out = _engine.leave(nowMs());
-			if (out) {
-				executeStep(*out);
+			std::size_t notified = 0;
+			auto const  send     = [this, &notified](StepOutput const& out) {
+				executeStep(out);
 				_socket.flush();
-				_log.info("[LEAVE] node={} notified={}", _engine.self().id.value, (*out).directives.size());
+				notified += out.directives.size();
+			};
+			if (auto const out = _engine.leave(nowMs()); out) {
+				send(*out);
 			}
+			// One step does not reach all peers of a large view.
+			while (_engine.nextDeadlineMs()) {
+				auto const out = _engine.onTick(nowMs());
+				if (!out) {
+					break;
+				}
+				send(*out);
+			}
+			_log.info("[LEAVE] node={} notified={}", _engine.self().id.value, notified);
 		} else {
 			_log.info("[CRASH] node={} exiting without LeaveMessage", _engine.self().id.value);
 		}
 
+		reportStats();
 		reportTraffic();
 		_socket.close();
 	}
@@ -299,14 +334,32 @@ private:
 				  total.sendErrors, _log.lostLines());
 	}
 
-	void armLossTimer() {
-		_lossTimer.expires_after(LossReportPeriod);
-		_lossTimer.async_wait([this](asio::error_code const& ec) {
+	/// How the engine is doing. The numbers from `probes` on are totals since the start.
+	void reportStats() {
+		auto const  stats = _engine.stats();
+		auto const& total = stats.counters;
+		_log.info("[STATS] node={} members={} suspects={} seeds={} rumorsWaiting={} tombstones={} lhm={} probes={} "
+				  "probesUnanswered={} probesFailed={} joined={} suspected={} refuted={} died={} left={} released={} "
+				  "selfRefuted={} joinsSentOn={} untrusted={} undecodable={} rumorsDisplaced={} outputLost={}",
+				  _engine.self().id.value, stats.members, stats.suspects, stats.seeds, stats.rumorsWaiting,
+				  stats.tombstones, stats.localHealthMultiplier, total.probes, total.probesUnanswered,
+				  total.probesFailed, total.joined, total.suspected, total.refuted, total.died, total.left,
+				  total.released, total.selfRefuted, total.joinsSentOn, total.untrusted, _undecodable,
+				  total.rumorsDisplaced, total.outputLost);
+	}
+
+	void armStatsTimer() {
+		if (_statsInterval.count() == 0) {
+			return;
+		}
+		_statsTimer.expires_after(_statsInterval);
+		_statsTimer.async_wait([this](asio::error_code const& ec) {
 			if (ec || _stopping) {
 				return;
 			}
-			reportLosses();
-			armLossTimer();
+			reportStats();
+			reportTraffic();
+			armStatsTimer();
 		});
 	}
 
@@ -426,6 +479,7 @@ private:
 		ByteReader reader{payload};
 		auto const maybeMsg = _parser.parse(reader, _clusterId);
 		if (!maybeMsg) {
+			++_undecodable;
 			return;
 		}
 
@@ -445,7 +499,7 @@ private:
 	logq::Log&                            _log;
 	DatagramSocket                        _socket;
 	asio::steady_timer                    _deadlineTimer;
-	asio::steady_timer                    _lossTimer;
+	asio::steady_timer                    _statsTimer;
 	std::chrono::steady_clock::time_point _startTime;
 	GroupID                               _clusterId{};
 	Optional<hashing::HmacSha256>         _signature{};
@@ -455,7 +509,9 @@ private:
 	Optional<TimestampMs>                 _armedDeadline{};
 	SocketCounters                        _reported{};
 	uint32                                _reportedDrops{0};
+	uint64                                _undecodable{0};  ///< Datagrams of others, or of another version
 	uint32                                _wantedReceiveBuffer{0};
+	std::chrono::milliseconds             _statsInterval;
 	bool                                  _sendLeaveOnStop{true};
 	bool                                  _stopping{false};
 };
@@ -542,6 +598,15 @@ main(int argc, char const* argv[]) {
 										{{"j", "allow-join"}, "Accept incoming join requests", &config.allowJoin},
 										{{"d", "duration-ms"}, "Auto-exit after N ms (0 = until signal)",
 										 &config.durationMs},
+										{{"I", "stats-interval-ms"}, "Log metrics and losses every N ms (0 = only at the "
+																	 "end, default: 10000)",
+										 &config.statsIntervalMs},
+										{{"o", "telemetry"}, "Send metrics by OTLP over HTTP to a collector on this "
+															 "computer, such as http://127.0.0.1:4318",
+										 &config.telemetry},
+										{{"O", "telemetry-interval"}, "Seconds from one time to the next, 1 to 3600 "
+																	  "(default: 15)",
+										 &config.telemetryInterval},
 										{{"C", "no-leave"}, "Exit without sending LeaveMessage (simulate crash)",
 										 &config.noLeave},
 								})
@@ -564,11 +629,32 @@ main(int argc, char const* argv[]) {
 		return EXIT_FAILURE;
 	}
 
+	std::optional<metriq::Collector> collector{};
+	if (!config.telemetry.empty()) {
+		collector = metriq::parseCollector({config.telemetry.data(), config.telemetry.size()});
+		if (!collector) {
+			std::cerr << "Invalid --telemetry '" << config.telemetry << "': it has to be http:// and an address of this "
+						 "computer, such as http://127.0.0.1:4318\n";
+
+			return EXIT_FAILURE;
+		}
+	}
+	if (config.telemetryInterval != 0) {
+		if (!collector || config.telemetryInterval > metriq::Collector::MaxInterval) {
+			std::cerr << "Invalid --telemetry-interval " << config.telemetryInterval << ": it has to be from 1 to "
+					  << metriq::Collector::MaxInterval << ", and has no effect without --telemetry\n";
+
+			return EXIT_FAILURE;
+		}
+		(*collector).interval = static_cast<uint16>(config.telemetryInterval);
+	}
+
 	auto const settings = MembershipSettings{
 			.clusterId             = GroupID{.value = config.clusterId},
 			.maxPeers              = config.maxPeers,
 			.targetPeers           = config.targetPeers,
 			.maxSeeds              = config.maxSeeds,
+			.maxBootstraps         = MaxCliSeeds,
 			.probeIntervalMs       = config.probeIntervalMs,
 			.ackTimeoutMs          = config.ackTimeoutMs,
 			.suspicionMult         = config.suspicionMult,
@@ -604,6 +690,7 @@ main(int argc, char const* argv[]) {
 				settings,
 				NodeInfo{.id = {.value = config.nodeId}, .gen = startGen},
 				config.clusterSecret,
+				std::chrono::milliseconds{config.statsIntervalMs},
 				!config.noLeave,
 				config.seeds,
 		};
@@ -627,6 +714,23 @@ main(int argc, char const* argv[]) {
 		}
 
 		node.start();
+
+		std::optional<PeerTelemetry> telemetry{};
+		if (collector) {
+			auto const host    = asio::ip::host_name();
+			auto const address = node.boundAddress();
+			telemetry.emplace(*collector,
+							  metriq::Resource{
+									  .service  = "tribe_peer",
+									  .version  = std::format("{}.{}.{}", AppVersion.majorNumber, AppVersion.minorNumber,
+															  AppVersion.patchNumber),
+									  .instance = std::format("{}/{}/{}/{}", host, config.clusterId, config.nodeId,
+															  address.port),
+									  .host     = host,
+							  },
+							  log, io, [&node]() noexcept { return node.numbers(); });
+			log.info("Sending metrics to {}", (*collector).name());
+		}
 		io.run();
 	} catch (std::exception const& ex) {
 		std::cerr << "Fatal error: " << ex.what() << '\n';
