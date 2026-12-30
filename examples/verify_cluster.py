@@ -19,6 +19,7 @@ import json
 import os
 import re
 import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -39,6 +40,11 @@ class Collector(http.server.ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), CollectorHandler)
         self.requests = []
         threading.Thread(target=self.serve_forever, daemon=True).start()
+
+    def server_bind(self):
+        # HTTPServer also looks for the name of this computer, which takes more than 30 s on macOS in CI.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
     @property
     def url(self) -> str:

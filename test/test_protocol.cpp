@@ -582,7 +582,8 @@ TEST_F(TestProtocol, fullNodeSendsNewcomersOnAboveTheLimit) {
 		std::vector<Address> alternatives{};
 		for (int i = 0; i < 40; ++i) {
 			auto const newcomer = makeIPv4Address(10, 0, 2, number, 5670);
-			for (auto const& directive : join(number, nowMs).directives) {
+			auto const out = join(number, nowMs);
+			for (auto const& directive : out.directives) {
 				auto const& send = std::get<SendDatagram>(directive);
 				if (send.destination != newcomer) {
 					continue;
@@ -1932,7 +1933,8 @@ TEST_F(TestProtocol, statsCountProbesAndTheirFailures) {
 	uint64 pings    = 0;
 	uint64 requests = 0;
 	for (TimestampMs now = 0; now < 60000; now += 10) {
-		for (auto const& directive : engine.onTick(now).unwrap().directives) {
+		auto const out = engine.onTick(now).unwrap();
+		for (auto const& directive : out.directives) {
 			auto const& sent = std::get<SendDatagram>(directive);
 			if (auto const* ping = std::get_if<PingMessage>(&sent.message); ping && sent.destination == otherAddr) {
 				++pings;
