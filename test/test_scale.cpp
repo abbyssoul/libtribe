@@ -22,6 +22,8 @@
 
 #include <gtest/gtest.h>
 
+#include <vector>
+
 
 using namespace tribe;
 using namespace tribe::scale;
@@ -194,6 +196,39 @@ TEST(TestScale, slowNodesDropWhatDoesNotFitIntoTheirQueue) {
 	ScaleSimulation simulation{settings};
 	simulation.runUntil(20);
 	EXPECT_EQ(0U, simulation.report().dropped);
+}
+
+
+TEST(TestScale, nodesOfASlowComputerLoseDatagramsUntilItIsFastAgain) {
+	auto settings = SimulationSettings{
+			.nodes        = 300,
+			.joinMs       = 2000,
+			.shared       = 0.4,
+			.slowRate     = 5,  // At rest, a node receives and sends 13 each second with these timers.
+			.sharedWaitMs = 100,
+			.slowFromMs   = 10000,
+			.slowMs       = 5000,
+			.membership   = fastMembership(),
+	};
+	auto const run = [&settings](uint32 threads) {
+		settings.threads = threads;
+		ScaleSimulation     simulation{settings};
+		std::vector<Report> reports;
+		for (TimestampMs const end : {10000U, 15000U, 40000U, 50000U}) {
+			simulation.runUntil(end);
+			reports.push_back(simulation.report());
+		}
+
+		return reports;
+	};
+
+	auto const reports = run(1);
+	EXPECT_EQ(0U, reports[0].dropped);
+	EXPECT_GT(reports[1].dropped, 0U);
+	EXPECT_EQ(0U, reports[3].dropped);
+	EXPECT_EQ(0U, reports[3].falseDeaths);
+	EXPECT_EQ(300U, reports[3].largestComponent);
+	EXPECT_EQ(reports, run(3));
 }
 
 

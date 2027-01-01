@@ -158,6 +158,11 @@ struct State {
 	uint64 hubLinks{0};   ///< Of those checked, links to entry points and peers with large views.
 	uint64 entryDrops{0};    ///< Datagrams that found the sockets of entry points full, since the start.
 	uint64 leastHealthy{0};  ///< Highest local health multiplier.
+	// Messages that were understood but had no effect, since the start. Any but the last means a wrong setup.
+	uint64 wrongTime{0};     ///< The clocks of two computers differ by too much.
+	uint64 fromFuture{0};    ///< The same, of a peer that started there.
+	uint64 misdirected{0};   ///< For another peer: an address is a wrong one.
+	uint64 notAsked{0};      ///< Answers that came too late.
 
 	void add(State const& other) noexcept {
 		up += other.up;
@@ -171,6 +176,10 @@ struct State {
 		hubLinks += other.hubLinks;
 		entryDrops += other.entryDrops;
 		leastHealthy = std::max(leastHealthy, other.leastHealthy);
+		wrongTime += other.wrongTime;
+		fromFuture += other.fromFuture;
+		misdirected += other.misdirected;
+		notAsked += other.notAsked;
 	}
 };
 
@@ -611,13 +620,17 @@ private:
 
 	/// Look at the peers, starting where the last call stopped looking into views.
 	void publish(TimestampMs now) {
-		State state{};
+		State state{.wrongTime = _seal.counters().wrongTime};
 		for (auto const& peer : _peers) {
 			if (!peer.started) {
 				continue;
 			}
 			auto const size = static_cast<uint64>(peer.engine.model().members().size());
 			++state.up;
+			auto const counters = peer.engine.stats().counters;
+			state.fromFuture += counters.fromFuture;
+			state.misdirected += counters.misdirected;
+			state.notAsked += counters.notAsked;
 			state.joined += (size > 0) ? 1U : 0U;
 			state.links += size;
 			state.smallestView = std::min(state.smallestView, size);
@@ -763,6 +776,7 @@ printReport(TimestampMs now, float64 seconds, float64 cores, uint64 drops, Sums 
 	};
 	std::printf("t=%.0f up=%lu joined=%lu view=%.1f view-min=%lu view-max=%lu dead-links%%=%.2f suspects%%=%.3f "
 				"hub-links%%=%.1f rx/s=%.0f tx/s=%.0f join/s=%.0f MB/s=%.2f unsent=%lu drops=%lu entry-drops=%lu invalid=%lu "
+				"wrong-time=%lu from-future=%lu misdirected=%lu not-asked=%lu "
 				"suspected=%lu refuted=%lu "
 				"found=%lu false=%lu false-hubs=%lu engine-us=%.2f late-ms=%lu lhm=%lu cores=%.2f rss-mb=%lu tracked=%lu\n",
 				static_cast<float64>(now) / 1000.0, state.up, state.joined, each(state.links, state.up),
@@ -772,7 +786,8 @@ printReport(TimestampMs now, float64 seconds, float64 cores, uint64 drops, Sums 
 				static_cast<float64>(sums.received) / seconds, static_cast<float64>(sums.sent) / seconds,
 				static_cast<float64>(sums.joinMessages) / seconds,
 				static_cast<float64>(sums.receivedBytes + sums.sentBytes) / seconds / 1e6, sums.notSent, drops,
-				state.entryDrops, sums.invalid, sums.suspected, sums.refuted, sums.deathsFound, sums.falseDeaths,
+				state.entryDrops, sums.invalid, state.wrongTime, state.fromFuture, state.misdirected, state.notAsked,
+				sums.suspected, sums.refuted, sums.deathsFound, sums.falseDeaths,
 				sums.falseHubDeaths, each(sums.engineNanoseconds, sums.received) / 1000.0, sums.worstDelayMs,
 				state.leastHealthy, cores,
 				readKiB("/proc/self/status", "VmRSS:") / 1024U,

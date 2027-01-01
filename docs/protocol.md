@@ -189,11 +189,34 @@ the `Suspect` item, and nobody waits for its `Ack`: a healthy peer answers with 
    chosen relay may not have `T` in its own active view.
 3. **Relay forwarding & `Nack`**: Each relay sends a `PingMessage` to `targetAddress` and tracks a `PendingRelay`.
    - If `T` replies with `AckMessage`, the relay tells the originator with a `RelayedAckMessage`.
+   - If the request has waited for too long, the relay ignores it, see [below](#helpers-are-asked-not-told).
    - If `T` does not reply before the relay's `effectiveAckTimeoutMs()`, the relay sends an explicit **`NackMessage`**
      back to the originator.
 4. **End of indirect phase**: If no `AckMessage` arrives by the indirect deadline, the originator marks `T` as
    `Suspected`. If **fewer than all expected `NackMessage`s** arrived from healthy relays, the originator infers its
    own network or CPU may be congested and **increments its Local Health Multiplier (LHM)**.
+
+#### Helpers are asked, not told
+
+With three helpers, a probe takes up to 14 messages instead of 2. If a computer with many nodes is overloaded, half of the probes
+may get no answer in time, and the requests for help keep it overloaded for ever, also when whatever made it slow has ended.
+Three rules prevent that. None of them changes a message, so nodes with and without them understand each other.
+
+1. **A late answer shows that helpers were of no use.** A node starts with enough asks for one probe. When `T` itself answers
+   during the indirect phase, it is slow, but not gone, and nothing was lost: all asks are gone then. Each answer in time, and
+   each that only a relay could bring, gives back a tenth of an ask. A lost answer never comes late, so a network that loses
+   messages costs no asks, and helpers stay where they are needed.
+2. **Without asks, the node waits.** The indirect phase takes as long as always, but nobody is asked. If no `Ack` arrives, `T` is
+   `Suspected`, and the LHM goes up, as nobody could tell which of both is slow.
+3. **A relay ignores a request that has waited for more than `ackTimeoutMs / 2`,** and sends nothing, not even a `Nack`: an
+   overloaded computer has no time to refuse. The originator takes that for a missing `Nack`. The rumors in the request count.
+
+**How old is a request?** Clocks of nodes may differ by 15 s. So the relay takes the time from `stamp` to its own monotonic clock,
+less the smallest such time that it has seen from that peer. The smallest one rises by 1/16 of the difference with each later
+message, so that a corrected clock is forgotten after some 15 to 20 messages. Requests without a `stamp`, and those from nodes outside
+the view, count as new.
+
+`ackTimeoutMs` has to be longer than the round trip. If not, all answers are late, and no helpers are asked.
 
 ### 3.3 Local Health Multiplier (LHM)
 
@@ -479,7 +502,7 @@ With `--telemetry http://127.0.0.1:4318` it also sends them to an OpenTelemetry 
 [libmetriq](https://github.com/abbyssoul/libmetriq), every 15 s or `--telemetry-interval`. The names there begin with
 `tribe_peer.`, such as `tribe_peer.members`, or `tribe_peer.peers` with the `event` `died`. `tribe_peer.loop.delay` and
 `tribe_peer.loop.stalled` tell how long datagrams wait for the thread of the peer: if that nears the ACK timeout, others
-suspect it. Each peer makes about 55 series, so let only some peers of a large cluster send them.
+suspect it. Each peer makes about 57 series, so let only some peers of a large cluster send them.
 
 | Now | Meaning |
 | --- | --- |
@@ -491,6 +514,8 @@ suspect it. Each peer makes about 55 series, so let only some peers of a large c
 | --- | --- |
 | `probes` | Peers that were probed in their turn |
 | `probesUnanswered`, `probesFailed` | No answer in time, and no answer through other peers either |
+| `probesLate` | The peer itself answered later. If it grows, a computer is overloaded, or `ackTimeoutMs` is below the round trip |
+| `requestsIgnored` | Requests to probe for others that were too old to be of use. If it grows, this node or its computer is overloaded |
 | `joined`, `died`, `left`, `released` | Changes of the view. `members` = `joined` - `died` - `left` - `released` |
 | `suspected`, `refuted` | Peers that became suspects, and those that turned out to be alive |
 | `selfRefuted` | How often others suspected this node. If it grows, this node or its network is too slow |

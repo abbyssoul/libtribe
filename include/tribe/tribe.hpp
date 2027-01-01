@@ -124,6 +124,8 @@ struct EngineCounters {
 	Solace::uint64 probes{0};            ///< Peers that were probed in their turn.
 	Solace::uint64 probesUnanswered{0};  ///< Of these, no answer came in time, so others were asked to probe.
 	Solace::uint64 probesFailed{0};      ///< Of these, nobody got an answer.
+	Solace::uint64 probesLate{0};        ///< Of the unanswered, the peer itself answered later. So it is slow, or we are.
+	Solace::uint64 requestsIgnored{0};   ///< Requests to probe for others that were too old. Something is overloaded.
 	Solace::uint64 joined{0};            ///< Peers that were added to the view.
 	Solace::uint64 suspected{0};         ///< Peers that became suspects, because of a probe or a rumor.
 	Solace::uint64 refuted{0};           ///< Suspects that turned out to be alive.
@@ -173,6 +175,7 @@ struct PendingProbe {
 
 	bool                                                        active{false};
 	bool                                                        indirectPhase{false};
+	bool                                                        isAlone{false};  ///< No helpers were asked, to spare them.
 	Solace::uint32                                              seqNo{0};
 	NodeID                                                      targetId{};
 	Address                                                     targetAddress{};
@@ -214,6 +217,7 @@ public:
 	static constexpr std::size_t MaxOwnAddresses  = 4;
 	static constexpr Solace::uint32 MaxRemindersPerProbe = 2;  ///< Suspects that are asked again at a time.
 	static constexpr Solace::uint32 RoundsToCheckADeath  = 3;  ///< Time for a peer to answer if its death is doubted.
+	static constexpr Solace::uint32 AsksPerAnswer = 1;     ///< Gained with each answer in time, in tenths of an ask.
 	/// Other holders are only told while a step has fewer datagrams than this. The rest is for answers and probes.
 	static constexpr std::size_t MaxDirectivesWithNews = StepOutput::MaxDirectives / 2;
 
@@ -239,6 +243,7 @@ public:
 		, _seqCounter{rhs._seqCounter}
 		, _nextSuspicion{rhs._nextSuspicion}
 		, _localHealthMultiplier{rhs._localHealthMultiplier}
+		, _asksLeft{rhs._asksLeft}
 		, _leaving{rhs._leaving}
 		, _hasFilled{rhs._hasFilled}
 		, _farewell{rhs._farewell}
@@ -358,6 +363,11 @@ private:
 	void noteLink(NodeID id, Stamp stamp) noexcept;
 	/// Note that a peer lives, unless the message may be a recording. @p isAnswer: it answers a question of this node.
 	static void noteSignOfLife(Peer& peer, bool isAnswer, TimestampMs nowMs, Stamp stamp) noexcept;
+	/// Note when a message of @p peer was sent.
+	/// @return How much longer it took than the fastest one. Overload makes messages wait.
+	static TimestampMs noteLag(Peer& peer, TimestampMs nowMs, Stamp stamp) noexcept;
+	/// Note that the probe under way was answered. @p isDirect: by the peer itself, not through a helper.
+	void noteAnswer(bool isDirect) noexcept;
 
 	Solace::uint64 nextRandom() noexcept;
 	Solace::uint64 jitterDelayMs(Solace::uint64 baseMs) noexcept;
@@ -469,8 +479,10 @@ private:
 	void handlePingRequest(PingRequestMessage const& req,
 						   Address const& srcAddress,
 						   TimestampMs nowMs,
+						   Stamp stamp,
 						   StepOutput& out) noexcept;
 	void handleAck(AckMessage const& ack,
+				   bool isDirect,
 				   TimestampMs nowMs,
 				   Stamp stamp,
 				   StepOutput& out) noexcept;
@@ -549,6 +561,7 @@ private:
 	Solace::uint32                                       _seqCounter{0};
 	Solace::Optional<SuspicionDeadline>                   _nextSuspicion{};
 	Solace::uint8                                        _localHealthMultiplier{0};
+	Solace::uint32                                       _asksLeft{0};  ///< Of helpers, in tenths.
 	bool                                                 _leaving{false};
 	bool                                                 _hasFilled{false};  ///< Had targetPeers since it was empty.
 	Farewell                                             _farewell{};

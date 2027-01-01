@@ -157,7 +157,9 @@ ScaleSimulation::ScaleSimulation(SimulationSettings const& settings)
 
 	_settings.membership.clusterId     = Cluster;
 	_settings.membership.maxBootstraps = std::max(_settings.membership.maxBootstraps, settings.bootstraps);
-	_slots = static_cast<std::size_t>((settings.maxDelayMs + settings.replayMs) / StepMs) + 1U;
+	// A datagram between two nodes of the shared computer waits there twice.
+	auto const longestMs = settings.maxDelayMs + settings.replayMs + (2U * settings.sharedWaitMs);
+	_slots = static_cast<std::size_t>(longestMs / StepMs) + 3U;
 
 	auto const cores   = std::max(1U, std::thread::hardware_concurrency());
 	auto const threads = std::min((settings.threads > 0U) ? settings.threads : cores, settings.nodes);
@@ -172,6 +174,10 @@ ScaleSimulation::ScaleSimulation(SimulationSettings const& settings)
 	for (uint32 i = 0; i < settings.nodes; ++i) {
 		_nodes[i].random = mix(settings.seed ^ (static_cast<uint64>(i) << 32U));
 		_nodes[i].cutOff = happens(nextRandom(_nodes[i].random), settings.partition);
+		if (i >= settings.bootstraps && settings.shared > 0) {
+			_nodes[i].shares = happens(nextRandom(_nodes[i].random), settings.shared);
+			_sharing += _nodes[i].shares ? 1U : 0U;
+		}
 		if (i >= settings.bootstraps && settings.joinMs > 0) {
 			_joinAt[i] = random() % settings.joinMs;
 		}
@@ -238,8 +244,52 @@ ScaleSimulation::stopNode(uint32 index) noexcept {
 
 
 void
+ScaleSimulation::updateSharedComputer() noexcept {
+	auto const now     = _step * StepMs;
+	bool const slow    = now >= _settings.slowFromMs && now - _settings.slowFromMs < _settings.slowMs;
+	auto const rate    = slow ? _settings.slowRate : _settings.sharedRate;
+	uint64     offered = 0;
+	for (auto& worker : _workers) {
+		offered += worker.counters.sharedWork;
+		worker.counters.sharedWork = 0;
+	}
+	if (!(rate > 0)) {
+		_sharedBacklog   = 0;
+		_sharedLoss      = 0;
+		_sharedWaitSteps = 0;
+
+		return;
+	}
+
+	auto const perStep = rate * _sharing * static_cast<float64>(StepMs) / 1000.0;
+	auto const most    = perStep * static_cast<float64>(_settings.sharedWaitMs) / static_cast<float64>(StepMs);
+	auto const arrived = static_cast<float64>(offered);
+	_sharedBacklog     = std::max(0.0, std::min(_sharedBacklog, most) + (arrived * (1.0 - _sharedLoss)) - perStep);
+	// As many as just now will arrive in this step.
+	auto const room  = std::max(0.0, most + perStep - _sharedBacklog);
+	_sharedLoss      = (arrived > room) ? 1.0 - (room / arrived) : 0.0;
+	_sharedWaitSteps = static_cast<uint64>(std::min(_sharedBacklog, most) / perStep);
+}
+
+
+Optional<uint64>
+ScaleSimulation::passSharedComputer(std::size_t workerIndex, Node& node) noexcept {
+	_workers[workerIndex].counters.sharedWork += 1U;
+	if (_sharedLoss > 0 && happens(nextRandom(node.random), _sharedLoss)) {
+		return none;
+	}
+
+	return _sharedWaitSteps;
+}
+
+
+void
 ScaleSimulation::beginStep() {
 	auto const now = _step * StepMs;
+
+	if (_sharing > 0) {
+		updateSharedComputer();
+	}
 
 	while (_started < _joinOrder.size() && _joinAt[_joinOrder[_started]] <= now) {
 		startNode(_joinOrder[_started]);
@@ -510,19 +560,34 @@ ScaleSimulation::send(std::size_t workerIndex, uint32 index, SendDatagram const&
 		return;
 	}
 
+	// It waits where it is sent, and where it arrives.
+	uint64 waits = 0;
+	for (auto const host : {index, to}) {
+		if (!_nodes[host].shares) {
+			continue;
+		}
+		auto const wait = passSharedComputer(workerIndex, node);
+		if (!wait) {
+			sums.dropped += 1U;
+
+			return;
+		}
+		waits += *wait;
+	}
+
 	auto const deliver = [&](uint64 after, uint32 from) {
 		append(mailbox(workerIndex, workerOf(to), static_cast<std::size_t>((_step + after) % _slots)),
 			   Header{.to = to, .from = from, .number = number, .size = static_cast<uint32>(payload.size())},
 			   payload.dataAddress());
 	};
-	deliver(steps, index);
+	deliver(steps + waits, index);
 
 	// Its chance does not come from the node, so that all else stays as it is without a recorder.
 	auto chance = mix((uint64{index} << 32U) ^ number ^ _settings.seed);
 	if (_settings.replay > 0 && happens(chance, _settings.replay)) {
 		// It comes from the address of the recorder. Here that is the one of another node, as all addresses are.
 		auto const again = nextRandom(chance) % (_settings.replayMs / StepMs + 1U);
-		deliver(steps + again, static_cast<uint32>(nextRandom(chance) % _settings.nodes));
+		deliver(steps + waits + again, static_cast<uint32>(nextRandom(chance) % _settings.nodes));
 	}
 }
 

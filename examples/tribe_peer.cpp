@@ -441,12 +441,14 @@ private:
 		auto const& total   = stats.counters;
 		auto const& refused = _seal.counters();
 		_log.info("[STATS] node={} members={} suspects={} seeds={} rumorsWaiting={} tombstones={} lhm={} probes={} "
-				  "probesUnanswered={} probesFailed={} joined={} suspected={} refuted={} died={} left={} released={} "
+				  "probesUnanswered={} probesFailed={} probesLate={} requestsIgnored={} "
+				  "joined={} suspected={} refuted={} died={} left={} released={} "
 				  "selfRefuted={} joinsSentOn={} fromFuture={} misdirected={} notAsked={} "
 				  "notSigned={} unknownKey={} wrongSignature={} wrongTime={} undecodable={} rumorsDisplaced={} outputLost={}",
 				  fmt::streamed(_engine.self().id), stats.members, stats.suspects, stats.seeds, stats.rumorsWaiting,
 				  stats.tombstones, stats.localHealthMultiplier, total.probes, total.probesUnanswered,
-				  total.probesFailed, total.joined, total.suspected, total.refuted, total.died, total.left,
+				  total.probesFailed, total.probesLate, total.requestsIgnored,
+				  total.joined, total.suspected, total.refuted, total.died, total.left,
 				  total.released, total.selfRefuted, total.joinsSentOn, total.fromFuture,
 				  total.misdirected, total.notAsked, refused.notSigned, refused.unknownKey, refused.wrongSignature,
 				  refused.wrongTime, refused.undecodable,

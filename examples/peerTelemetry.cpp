@@ -43,6 +43,8 @@ tribe::example::writeMetrics(metriq::Writer& out, PeerNumbers const& numbers) {
 	out.total("probes", "{probe}", total.probes);
 	out.total("probes.unanswered", "{probe}", total.probesUnanswered);
 	out.total("probes.failed", "{probe}", total.probesFailed);
+	out.total("probes.late", "{probe}", total.probesLate);
+	out.total("requests.ignored", "{request}", total.requestsIgnored);
 
 	std::pair<std::string_view, uint64> const events[] = {
 			{"joined", total.joined}, {"suspected", total.suspected}, {"refuted", total.refuted},

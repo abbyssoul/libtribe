@@ -323,10 +323,10 @@ datagrams.
 make scale-gates
 ```
 
-It runs the simulator for about a minute and ends with an error if a limit is missed: growth from 1,000 to 100,000 nodes, more
+It runs the simulator for about two minutes and ends with an error if a limit is missed: growth from 1,000 to 100,000 nodes, more
 joins than the nodes can handle, and recovery after that, 5% loss, 10% that die, 30% cut off, churn, clocks that differ,
-and somebody who records half of all messages and sends them again. Each with three
-seeds. Run it after each change of joining, probing or gossip. It is the first use of the
+somebody who records half of all messages and sends them again, and a [slow computer](#one-slow-computer) with 40% of the
+nodes. Each with three seeds. Run it after each change of joining, probing or gossip. It is the first use of the
 [test stages](https://github.com/abbyssoul/libsolace/blob/master/docs/million-clients.md#how-to-test) for all our services.
 
 **With too many joins, the cluster does as much as it can, and not less.** 1 January 2027, 4 entry points, nodes that handle 40
@@ -654,6 +654,69 @@ build/Release/bin/tribe_swarm --bind 127.0.0.1:20000 --bootstraps 127.0.0.1:2000
 - A computer with cable and Wi-Fi may answer through Wi-Fi, whatever address the socket has. One Pi did: 30,000 pings/s
   instead of 161,000. Use `--device`.
 - Bind a peer that is measured to a core that does not handle the interrupts of the network card.
+
+#### One slow computer
+
+On 1 January 2027 a build on one of five computers, which ran 40% of 100,000 peers, started a storm of suspicions in the
+[run of version 2](proposals/wire-version-2.md#what-the-first-runs-showed). `tribe_sim` can do that now: `--shared 0.4` puts 40%
+of the nodes on one computer, which handles `--shared-rate` datagrams each second for each of them, and `--slow-rate` while it is
+slow. What it can not handle waits for `--shared-wait-ms` at most, and then is lost.
+
+**The storm does not always end, and that is a fault of the engine.** With 10,000 nodes, of which each receives 2 and sends 2
+each second at rest, and a computer that handles 3 for 20 s, and waits of up to 0.5 s:
+
+| Datagrams/s it handles for a node afterwards | Messages of a node, 90 s after it is fast again | |
+| --- | --- | --- |
+| 9 or more, 2.3 times what it needs at rest | 2.0/s, as before | ends within 30 s |
+| 8, twice what it needs | **4.7/s** | **never ends**: the same after 9 minutes, and if it was slow for only 3 s |
+| 6 or 5 | 4.0/s, 3.7/s | starts without being slow, while all join |
+
+With waits of 0.05 s to 0.2 s it ends with 8, so the time in queues matters as much as the capacity. Nobody knows
+which of these is closest to the real notebook.
+
+**Helpers feed it.** Half of the probes get no answer within 0.5 s, and each of them asks 3 helpers. So 2 messages become up to
+14, just when a computer can not handle what it has. In the storm two thirds of all messages are for helpers.
+
+**What ends it. Built on 1 January 2027.** To ask a helper is a request now that it may ignore, and nobody asks when it is known
+to be useless, see [Helpers are asked, not told](protocol.md#helpers-are-asked-not-told):
+
+1. **A late answer shows that no helper was needed.** The peer was slow, not gone, and its answer was not lost. So a node has 3
+   asks. A direct answer that comes after its time, while helpers are at work, costs 3. One in time gives back 0.1, and so does
+   an answer that only a helper could bring. Lost answers never come, so a bad network costs nothing.
+2. **Who has no asks left waits** for the late answer as long as helpers would take, and only then suspects the peer.
+3. **A helper ignores a request that is older than 250 ms, and says nothing.** With a `Nack` for each, the storm went on in two of
+   four cases: an overloaded computer has no time to refuse either. Clocks may differ by 15 s, so the age is the difference between
+   clock and `stamp`, less the smallest one seen from that peer. The smallest one rises slowly, for clocks that change.
+
+10,000 nodes, 40% of them on a computer that is slow for 10 s. Messages of a node at the end, and healthy peers declared dead:
+
+| Handles afterwards, longest wait | Before | Rules 1 and 2 | All three |
+| --- | --- | --- | --- |
+| 8 datagrams/s, 0.5 s | 4.7/s, 230 | 2.0/s, 35 | **2.0/s, 14** |
+| 5.5, 0.5 s | 3.9/s, 638 | 2.0/s, 37 | **2.0/s, 19** |
+| 5.5, 0.2 s | 3.6/s, 251 | 2.0/s, 34 | **2.0/s, 32** |
+| 6, 1 s | 3.7/s, 862 | 2.0/s, 100 | **2.0/s, 46** |
+| 20% loss everywhere, no slow computer | 4.5/s, 4 | the same | the same |
+| 1% die with 5% loss: found after (median, 99%) | 7.5 s, 16.9 s | the same | the same |
+| 20% die: links to the dead after 30 s | 2.3% | the same | the same |
+
+Means of two seeds. 2.0/s is what a node sends at rest. With clocks up to 14 s apart, 5% loss in the storm, or views of 8/6, all
+storms ended as well (one seed each). This and rules 1 and 2 alone were measured with the trial, "All three" with the
+engine as built. `make scale-gates` checks two of these storms. A cluster at rest takes 0.15% more instructions than before, and
+a peer 16 bytes more. With 100,000 nodes, 152 healthy peers were declared dead instead of 3,134, and the storm
+ended. All gates were met.
+
+**Where it is worse:** if the round trip takes longer than `ackTimeoutMs`, every answer is late. With 600 ms, 500 ms and 20% loss,
+409 healthy peers were declared dead instead of 77, and deaths were found after 17.8 s instead of 13.2 s with 5% loss. Without loss
+it is better than before, when three helpers were asked for each probe there. So `ackTimeoutMs` has to be above the round trip, as before.
+
+**What did not work as well:**
+
+- Rule 3 alone ends all four storms if the age is known exactly, but only one of four with the age as it can be known. A
+  computer that is overloaded from the start never shows what is normal.
+- A helper that looks at its own health instead of the age: one of four storms went on.
+- A budget that every ask costs: ends the storms, but 20% loss then gives 130 to 218 false deaths instead of 3, as helpers are
+  missing where they are needed.
 
 ## Lessons from apsiod
 

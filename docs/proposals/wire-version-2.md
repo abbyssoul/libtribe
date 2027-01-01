@@ -355,6 +355,68 @@ behaviour did not change: seven scenarios give the same numbers as before.
 
 **Still to do:** 100,000 peers on real computers. The simulator does not sign, and does not know what a message costs.
 
+### Step 6, second half: the plan for 100,000 real peers
+
+[Half of it has run](#what-the-first-runs-showed). These limits were written down before, so that the result can not choose them.
+
+Five computers in one network of 1 Gb/s: two small ARM boards with 20,000 peers each, two servers with 10,000 each, which have
+other work to do, and a notebook with 40,000. Every peer has its own UDP socket, and all messages are signed. `tribe_swarm` runs
+them, with views of 16, or 8 on the servers. There are 4 entry points, and none of them on a server: connection
+tracking would fill up there.
+
+1. **Look first, change nothing:** clocks within 1 s and synchronized, free memory, socket buffers of 4 MiB, the wired
+   network in use, and no old run. A computer that is not ready stops everything.
+2. **1,000 and then 10,000 peers.** Go on only without a false death and with all joined.
+3. **100,000 that join within 30 s,** then 100,000 within 10 s, which is the hardest part. 1% die at once 30 s to 40 s later.
+4. **Version 1 in the same hour,** with the same numbers, then version 2 again. So the comparison does not depend on
+   what else the computers do that day, and two runs of version 2 show how much results vary.
+
+| Measured | Accepted if | Version 1 on 29 December 2026 |
+| --- | --- | --- |
+| Joined | all 100,000, at most 5 s after the last one started | all, at once |
+| Healthy peers declared dead | 0 | 0 |
+| A death is found after (median, 99%) | 8 s, 15 s | 6.6 s to 6.8 s, 11 s to 13.5 s |
+| Datagrams lost in full sockets | 0 | 0 |
+| Messages refused: signature, clock, or for another peer | 0 | not counted |
+| Busiest entry point while joining | below 5,000 messages/s | not compared |
+| Traffic at rest | at most 1.6 times that of version 1 in the same hour | 320 to 330 Mbit/s together |
+| Processor time per message, on each computer | at most 10% more than version 1 in the same hour | |
+
+**It stops by itself** when a computer has less than 2 to 4 GiB of free memory, or tracks 200,000 connections. Each program
+also has a time limit, so it ends even if the notebook loses its connection. Nothing needs root, and no setting is changed.
+
+**What it does not show:** other networks than a fast local one, losses, and computers that differ in time. The simulator and the
+tests cover those.
+
+### What the first runs showed
+
+On 1 January 2027, 1,000, 10,000 and 100,000 peers that joined within 30 s passed. The first run that joined within 10 s was
+disturbed after 51 s and stopped early, so version 1 and the second run of version 2 are missing. Step 6 is **not finished**.
+
+| | Within 30 s | Within 10 s, until it was disturbed |
+| --- | --- | --- |
+| Joined | all 100,000 | all 100,000 |
+| Healthy peers declared dead | 0 | 0 |
+| A death is found after (median, 99%) | 6.7 s to 6.9 s, 11.5 s to 12.6 s | 6.6 s to 6.8 s, 12.4 s to 12.9 s (whole run) |
+| Lost in full sockets, or refused | 0 | 0 |
+| Busiest entry point while joining | 1,076 messages/s | 3,054 messages/s |
+| Traffic at the end, sent and received | 562 Mbit/s together | |
+
+- **Traffic is probably above the limit.** 562 Mbit/s is 1.7 times the 320 to 330 Mbit/s of version 1 in December. Only a run
+  of version 1 in the same hour can decide that.
+- **Processor time is undecided,** for the same reason.
+
+**The disturbance:** most likely a build on the notebook, which ran 40% of all peers. It began 51 s after the start, and they
+got up to 0.4 s late. The network adapter counted 33,676 missed packets that evening, but not when. Within 20 s the peers everywhere suspected about 110,000 healthy ones in 5 s, and
+messages rose from 200,000/s to 480,000/s. 614 times a healthy peer was declared dead before the first program stopped.
+It did not calm down while the build went on. 8% to 20% of all messages were lost then, before they got to a socket. The kernel
+of the notebook counts such losses in `/proc/net/softnet_stat`, which `tribe_swarm` does not read. In the simulator such a storm
+[can go on for ever](../scaling-to-1m.md#one-slow-computer), in version 1 most likely too, as the probes are the same.
+
+**The stop was not enough.** The programs on the servers ended at 200,000 tracked connections, but the other computers still sent
+to them. So both tables filled up (262,144) and dropped packets for some seconds. Whoever runs this again has to stop all
+computers as soon as one stops, and needs a quiet notebook.
+
 ### After step 5
 
 `tribe_peer` takes a random id, and reads and writes ids as hexadecimal numbers. It reads its secrets from the config

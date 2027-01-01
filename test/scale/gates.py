@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Checks with the simulator that the cluster grows, survives faults, and does useful work when it gets too much.
 
-Takes about a minute, prints each measured value beside its limit, and ends with 1 if one is missed:
+Takes about two minutes, prints each measured value beside its limit, and ends with 1 if one is missed:
 
     make scale-gates
     test/scale/gates.py build/Release/bin/tribe_sim --seeds 5 --json result.json
@@ -18,6 +18,7 @@ import subprocess
 import sys
 
 BOOTSTRAPS = 4
+REST = 2  # Messages that a node sends each second when nothing happens: a probe, and an answer
 WINDOW = 30  # Seconds in which nodes start, and after which joins are counted
 LOADS = (0.5, 1, 2, 4, 8)  # Joins that are asked for, as a multiple of what the entry points could answer
 # Datagrams that a node handles each second, and how many can wait. Keep the wait below seedRetryMs (2 s): with 3 s, all
@@ -56,6 +57,11 @@ def scenarios():
     runs['clocks'] = f'{fault} 90 --churn 0.001 --clock-error-ms 7000'
     # Without the rules against it, 9,000 healthy peers are declared dead here.
     runs['replay'] = f'{fault} 90 --kill 0.1 --replay 0.5 --replay-seconds 60'
+    # 40% of the nodes run on one computer that is slow for 10 s. Afterwards it handles twice what they need at rest, or less.
+    storm = ('--nodes 10000 --every 20 --seconds 100 --shared 0.4 --slow-at 40 --slow-seconds 10 --slow-rate 3'
+             ' --shared-wait-ms 500 --shared-rate')
+    runs['storm'] = f'{storm} 8'
+    runs['storm-tight'] = f'{storm} 5.5 --clock-error-ms 7000'
     return runs
 
 
@@ -107,6 +113,12 @@ def judge(results):
     end = results['replay'][90]
     yield 'half of the messages sent again: % of links to the dead', end['dead'], '<= 0.1', end['dead'] <= 0.1
     yield 'half of the messages sent again: % of one-sided links', end['one_sided'], '<= 0.5', end['one_sided'] <= 0.5
+    # Without rules for helpers, both go on for ever, with 200 to 1,100 false deaths.
+    for name, what in (('storm', 'slow for 10 s'), ('storm-tight', 'slow for 10 s, and hardly fast enough later')):
+        kept = results[name][100]['messages'] / REST
+        yield f'{what}: messages 50 s later, against rest', kept, '<= 1.05', kept <= 1.05
+        wrong = sum(row['false'] for row in results[name].values())
+        yield f'{what}: healthy peers declared dead', wrong, '<= 100', wrong <= 100
 
 
 def main():

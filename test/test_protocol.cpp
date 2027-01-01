@@ -297,6 +297,137 @@ TEST_F(TestProtocol, missingNacksBumpLhmAndStretchTimeouts) {
 }
 
 
+/// A node with two peers, of which one at a time is probed, and the other one can help.
+struct TestHelpers : public TestProtocol {
+	static constexpr uint32 AckTimeoutMs = 300;
+
+	void SetUp() override {
+		TestProtocol::SetUp();
+		_engine = makeEngine(MembershipSettings{
+				.maxPeers           = 4,
+				.targetPeers        = 2,
+				.probeIntervalMs    = 1000,
+				.ackTimeoutMs       = AckTimeoutMs,
+				.indirectProbeCount = 1,
+		});
+		ASSERT_TRUE(_engine.onMessage(0, remoteAddr, ConnectRequest{.nodeInfo = peerNodeInfo}).isOk());
+		ASSERT_TRUE(_engine.onMessage(0, otherAddr, ConnectRequest{.nodeInfo = otherNodeInfo}).isOk());
+	}
+
+	/// Wait for the next probe.
+	void probe() {
+		auto out = _engine.onTick(_now).unwrap();
+		for (uint32 i = 0; i < 500 && out.directives.empty(); ++i) {
+			_now += 10;
+			out = _engine.onTick(_now).unwrap();
+		}
+		ASSERT_EQ(1U, out.directives.size());
+		auto const& sent = std::get<SendDatagram>(out.directives[0]);
+		ASSERT_TRUE(std::holds_alternative<PingMessage>(sent.message));
+		_ping   = std::get<PingMessage>(sent.message);
+		_target = (_ping.targetId == peerNodeInfo.id) ? peerNodeInfo : otherNodeInfo;
+	}
+
+	/// The time for a direct answer ends. @return Number of helpers that are asked.
+	std::size_t missAnswer() {
+		_now += _engine.effectiveAckTimeoutMs();
+		auto const out = _engine.onTick(_now).unwrap();
+		for (auto const& directive : out.directives) {
+			EXPECT_TRUE(std::holds_alternative<PingRequestMessage>(std::get<SendDatagram>(directive).message));
+		}
+		EXPECT_TRUE(out.events.empty());
+
+		return out.directives.size();
+	}
+
+	void answer() {
+		auto const from = (_target.id == peerNodeInfo.id) ? remoteAddr : otherAddr;
+		ASSERT_TRUE(_engine.onMessage(_now, from, AckMessage{.seqNo = _ping.seqNo, .responder = _target}).isOk());
+	}
+
+	void answerThroughHelper() {
+		auto const helper = (_target.id == peerNodeInfo.id) ? otherNodeInfo : peerNodeInfo;
+		auto const from   = (_target.id == peerNodeInfo.id) ? otherAddr : remoteAddr;
+		ASSERT_TRUE(_engine.onMessage(_now, from, RelayedAckMessage{
+				.seqNo = _ping.seqNo, .from = helper.id, .responder = _target}).isOk());
+	}
+
+	TribeEngine _engine{};
+	TimestampMs _now{0};
+	PingMessage _ping{};
+	NodeInfo    _target{};
+};
+
+
+TEST_F(TestHelpers, areSparedOnceAnAnswerWasLate) {
+	probe();
+	EXPECT_EQ(1U, missAnswer());
+	_now += 100;
+	answer();
+	EXPECT_EQ(1U, _engine.stats().counters.probesLate);
+
+	// The peer is slow, which helpers can not change. Its answer gets as much time as before.
+	probe();
+	EXPECT_EQ(0U, missAnswer());
+	_now += (2U * AckTimeoutMs) - 1U;
+	ASSERT_TRUE(_engine.onTick(_now).unwrap().events.empty());
+	answer();
+	EXPECT_EQ(2U, _engine.stats().counters.probesLate);
+	EXPECT_EQ(0U, _engine.stats().counters.suspected);
+	EXPECT_EQ(0U, _engine.localHealthMultiplier());
+}
+
+
+TEST_F(TestHelpers, thatAreSparedDoNotKeepASilentPeerAlive) {
+	probe();
+	EXPECT_EQ(1U, missAnswer());
+	answer();
+
+	probe();
+	EXPECT_EQ(0U, missAnswer());
+	_now += 2U * AckTimeoutMs;
+	auto const out = _engine.onTick(_now).unwrap();
+	ASSERT_EQ(1U, out.events.size());
+	ASSERT_TRUE(std::holds_alternative<PeerSuspected>(out.events[0]));
+	EXPECT_EQ(_target.id, std::get<PeerSuspected>(out.events[0]).node.id);
+	// Nobody could say whether this node is the slow one.
+	EXPECT_EQ(1U, _engine.localHealthMultiplier());
+}
+
+
+TEST_F(TestHelpers, areAskedAgainAfterEnoughAnswersInTime) {
+	probe();
+	EXPECT_EQ(1U, missAnswer());
+	answer();
+
+	for (uint32 i = 0; i < 9; ++i) {
+		probe();
+		answer();
+	}
+	probe();
+	EXPECT_EQ(0U, missAnswer()) << "nine tenths of an ask";
+	answer();
+
+	for (uint32 i = 0; i < 10; ++i) {
+		probe();
+		answer();
+	}
+	probe();
+	EXPECT_EQ(1U, missAnswer());
+}
+
+
+TEST_F(TestHelpers, areAskedEachTimeWhileAnswersGetLost) {
+	for (uint32 i = 0; i < 20; ++i) {
+		probe();
+		EXPECT_EQ(1U, missAnswer());
+		answerThroughHelper();
+	}
+	EXPECT_EQ(0U, _engine.stats().counters.probesLate);
+	EXPECT_EQ(0U, _engine.stats().counters.suspected);
+}
+
+
 TEST_F(TestProtocol, lifeguardDogpileShrinksSuspicionDeadline) {
 	auto engine = makeEngine(MembershipSettings{
 			.maxPeers               = 6,

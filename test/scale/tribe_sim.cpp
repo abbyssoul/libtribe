@@ -54,6 +54,9 @@ struct Options {
 	uint32             delayMs{10};
 	uint32             maxDelayMs{0};
 	uint32             replaySeconds{30};
+	uint32             slowAt{30};
+	uint32             slowSeconds{30};
+	uint32             sharedWaitMs{500};
 };
 
 
@@ -79,8 +82,14 @@ findProblem(Options const& options) noexcept {
 		return "--replay is a share between 0 and 1, and --replay-seconds 600 at most";
 	}
 	if (!isShare(simulation.loss) || !isShare(simulation.kill) || !isShare(simulation.churn)
-		|| !isShare(simulation.partition)) {
-		return "--loss, --kill, --churn and --partition are shares between 0 and 1";
+		|| !isShare(simulation.partition) || !isShare(simulation.shared)) {
+		return "--loss, --kill, --churn, --partition and --shared are shares between 0 and 1";
+	}
+	if (!(simulation.shared > 0) && (simulation.sharedRate > 0 || simulation.slowRate > 0)) {
+		return "--shared-rate and --slow-rate have no effect without --shared";
+	}
+	if (options.sharedWaitMs > 5000) {
+		return "--shared-wait-ms must be 5000 or less";
 	}
 	if (simulation.receiveRate == 0 && simulation.receiveQueue > 0) {
 		return "--receive-queue has no effect without --receive-rate";
@@ -193,6 +202,14 @@ main(int argc, char const* argv[]) {
 					 &simulation.receiveRate},
 					{{"q", "receive-queue"}, "Datagrams that can wait at a node with a limit",
 					 &simulation.receiveQueue},
+					{{"H", "shared"}, "Share of the nodes that run on one computer, and share its time", &simulation.shared},
+					{{"N", "shared-rate"}, "Datagrams it handles each second for each of them (default: 0, no limit)",
+					 &simulation.sharedRate},
+					{{"O", "slow-rate"}, "The same, while it is slow (default: 0, never slow)", &simulation.slowRate},
+					{{"F", "slow-at"}, "When it gets slow, in seconds (default: 30)", &options.slowAt},
+					{{"G", "slow-seconds"}, "How long it stays slow (default: 30)", &options.slowSeconds},
+					{{"Q", "shared-wait-ms"}, "Longest time that datagrams wait there (default: 500)",
+					 &options.sharedWaitMs},
 					{{"x", "max-peers"}, "Largest view of a node (default: 16)", &membership.maxPeers},
 					{{"y", "target-peers"}, "Peers a node looks for (default: 12)", &membership.targetPeers},
 					{{"u", "max-splits"}, "Newcomers a full node takes in each second (default: 50)",
@@ -225,6 +242,9 @@ main(int argc, char const* argv[]) {
 	simulation.partitionFromMs = TimestampMs{options.partitionAt} * 1000U;
 	simulation.partitionMs     = (simulation.partition > 0) ? TimestampMs{options.partitionSeconds} * 1000U : 0U;
 	simulation.replayMs        = (simulation.replay > 0) ? TimestampMs{options.replaySeconds} * 1000U : 0U;
+	simulation.slowFromMs      = TimestampMs{options.slowAt} * 1000U;
+	simulation.slowMs          = (simulation.slowRate > 0) ? TimestampMs{options.slowSeconds} * 1000U : 0U;
+	simulation.sharedWaitMs    = (simulation.shared > 0) ? options.sharedWaitMs : 0U;
 	simulation.minDelayMs      = options.delayMs;
 	simulation.maxDelayMs      = options.maxDelayMs;
 

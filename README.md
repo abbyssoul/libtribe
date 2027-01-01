@@ -125,7 +125,7 @@ make examples
 make simulator
 build/Release/bin/tribe_sim --nodes 100000 --seconds 90 --kill 0.01
 
-# Check growth, faults and overload in the simulator against limits, in about a minute:
+# Check growth, faults and overload in the simulator against limits, in about two minutes:
 make scale-gates
 
 # Run static analysis (cpplint + cppcheck):

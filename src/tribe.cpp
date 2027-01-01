@@ -115,6 +115,18 @@ generationOfSender(Message const& message) noexcept {
 	return std::visit(Visitor{}, message);
 }
 
+/// Helpers to ask for each probe.
+uint32
+helpersPerProbe(MembershipSettings const& params) noexcept {
+	return std::min(params.indirectProbeCount, static_cast<uint32>(PendingProbe::MaxHelpers));
+}
+
+/// Enough for one probe, in tenths of an ask.
+uint32
+mostAsks(MembershipSettings const& params) noexcept {
+	return 10U * helpersPerProbe(params);
+}
+
 void
 updateMinDeadline(Optional<TimestampMs>& current, TimestampMs candidate) noexcept {
 	if (current.isNone() || candidate < *current) {
@@ -139,6 +151,7 @@ TribeEngine::TribeEngine(TribeModel&& model,
 	, _bootstraps{mv(bootstraps)}
 	, _selfAddress{selfAddress}
 	, _rngState{(rngSeed == 0) ? 0x9e3779b97f4a7c15ULL : rngSeed}
+	, _asksLeft{mostAsks(_model.params())}
 {}
 
 
@@ -161,6 +174,7 @@ TribeEngine::swap(TribeEngine& rhs) noexcept {
 	swap(_seqCounter, rhs._seqCounter);
 	swap(_nextSuspicion, rhs._nextSuspicion);
 	swap(_localHealthMultiplier, rhs._localHealthMultiplier);
+	swap(_asksLeft, rhs._asksLeft);
 	swap(_leaving, rhs._leaving);
 	swap(_hasFilled, rhs._hasFilled);
 	swap(_farewell, rhs._farewell);
@@ -1569,9 +1583,46 @@ TribeEngine::noteSignOfLife(Peer& peer, bool isAnswer, TimestampMs nowMs, Stamp 
 	if (isAnswer || isLaterThan(stamp, peer.latestStamp)) {
 		peer.lastHeardMs = nowMs;
 	}
-	if (stamp) {
-		peer.latestStamp = std::max(peer.latestStamp, *stamp);
+	static_cast<void>(noteLag(peer, nowMs, stamp));
+}
+
+
+TimestampMs
+TribeEngine::noteLag(Peer& peer, TimestampMs nowMs, Stamp stamp) noexcept {
+	constexpr int64 StepsToForget = 16;
+	if (!stamp) {
+		return 0;
 	}
+
+	bool const isNew = *stamp > peer.latestStamp;
+	peer.latestStamp = std::max(peer.latestStamp, *stamp);
+	auto const lag   = static_cast<int64>(nowMs) - static_cast<int64>(*stamp / 1000U);
+	if (!peer.leastLagMs || lag <= *peer.leastLagMs) {
+		peer.leastLagMs = lag;
+
+		return 0;
+	}
+	auto const waited = lag - *peer.leastLagMs;
+	// A recording says nothing about now. All else raises it slowly: the clock of the peer may have been corrected.
+	if (isNew) {
+		peer.leastLagMs = *peer.leastLagMs + (waited / StepsToForget);
+	}
+
+	return static_cast<TimestampMs>(waited);
+}
+
+
+void
+TribeEngine::noteAnswer(bool isDirect) noexcept {
+	// It came while helpers were at work, or would have been: they are not needed for a peer that is only slow. An answer
+	// that got lost never comes, so a bad network costs nothing.
+	if (_pendingProbe.indirectPhase && isDirect) {
+		_counters.probesLate += 1U;
+		_asksLeft = 0;
+
+		return;
+	}
+	_asksLeft = std::min(_asksLeft + AsksPerAnswer, mostAsks(_model.params()));
 }
 
 
@@ -1649,6 +1700,7 @@ void
 TribeEngine::handlePingRequest(PingRequestMessage const& req,
 							   Address const& srcAddress,
 							   TimestampMs nowMs,
+							   Stamp stamp,
 							   StepOutput& out) noexcept {
 	if (_leaving || req.origin.id == _model.self().id || req.targetId == _model.self().id) {
 		return;
@@ -1657,7 +1709,17 @@ TribeEngine::handlePingRequest(PingRequestMessage const& req,
 		return;
 	}
 
+	auto const sender = _model.findMember(req.origin.id);
+	auto const waited = sender ? noteLag(*sender, nowMs, stamp) : TimestampMs{0};
 	applyGossip(req.gossip, nowMs, out);
+
+	// To help is a favour. After this time, the answer would hardly come in time, and who is overloaded has better things
+	// to do. That includes to say so: a Nack for each request was enough to keep an overload going.
+	if (waited > _model.params().ackTimeoutMs / 2U) {
+		_counters.requestsIgnored += 1U;
+
+		return;
+	}
 
 	if (_relays.full()) {
 		// Tell the originator we could not relay so it does not blame its own network and raise LHM.
@@ -1693,6 +1755,7 @@ TribeEngine::handlePingRequest(PingRequestMessage const& req,
 
 void
 TribeEngine::handleAck(AckMessage const& ack,
+					   bool isDirect,
 					   TimestampMs nowMs,
 					   Stamp stamp,
 					   StepOutput& out) noexcept {
@@ -1727,6 +1790,7 @@ TribeEngine::handleAck(AckMessage const& ack,
 	InplaceVector<Address, Gossip::MaxSamplesPerPacket>    sentSamples{};
 	if (_pendingProbe.active && _pendingProbe.seqNo == ack.seqNo && _pendingProbe.targetId == ack.responder.id) {
 		matchedLocalProbe    = true;
+		noteAnswer(isDirect);
 		sentSamples          = _pendingProbe.sentSamples;
 		_pendingProbe.active = false;
 		_pendingProbe.sentSamples.clear();
@@ -1803,7 +1867,7 @@ TribeEngine::handleRelayedAck(RelayedAckMessage const& ack, TimestampMs nowMs, S
 
 	if (takeHelper(ack.seqNo, ack.responder.id, ack.from)) {
 		// It has no time of the responder, only of the helper.
-		handleAck(AckMessage{.seqNo = ack.seqNo, .responder = ack.responder, .gossip = ack.gossip}, nowMs, none, out);
+		handleAck(AckMessage{.seqNo = ack.seqNo, .responder = ack.responder, .gossip = ack.gossip}, false, nowMs, none, out);
 	} else {
 		// Late, or from somebody who was not asked. The rumors are as good as those of any other member.
 		_counters.notAsked += 1U;
@@ -1892,8 +1956,10 @@ TribeEngine::advancePendingProbe(TimestampMs nowMs, StepOutput& out) noexcept {
 
 	if (!_pendingProbe.indirectPhase) {
 		_counters.probesUnanswered += 1U;
-		// Direct probe timed out: select up to indirectProbeCount healthy helpers for PingReq.
-		auto const k       = std::min<std::size_t>(_model.params().indirectProbeCount, PendingProbe::MaxHelpers);
+		// Direct probe timed out: select up to indirectProbeCount healthy helpers for PingReq, if they are of use.
+		auto const allowed = _asksLeft / 10U;
+		auto const k       = std::min(helpersPerProbe(_model.params()), allowed);
+		bool const isAlone = k == 0 && _model.params().indirectProbeCount > 0;
 		auto const members = _model.members();
 		auto const count   = members.size();
 
@@ -1919,8 +1985,10 @@ TribeEngine::advancePendingProbe(TimestampMs nowMs, StepOutput& out) noexcept {
 			}
 		}
 
-		if (!_pendingProbe.helpers.empty()) {
+		// The answer may just be late. It gets the time that helpers would have had.
+		if (!_pendingProbe.helpers.empty() || isAlone) {
 			_pendingProbe.indirectPhase = true;
+			_pendingProbe.isAlone       = isAlone;
 			_pendingProbe.deadlineMs    = nowMs + (effectiveAckTimeoutMs() * 2U);
 
 			return;
@@ -1937,11 +2005,12 @@ TribeEngine::advancePendingProbe(TimestampMs nowMs, StepOutput& out) noexcept {
 
 	// Indirect probe window expired with no Ack.
 	auto const failedTarget = _pendingProbe.targetId;
-	bool const missedNacks  = !_pendingProbe.helpers.empty();
+	bool const missedNacks  = !_pendingProbe.helpers.empty() || _pendingProbe.isAlone;
 	_pendingProbe.active    = false;
 
 	if (missedNacks) {
-		adjustLhm(1);  // Lifeguard: missing expected NACKs implies local health degradation.
+		// Lifeguard: missing expected NACKs implies local health degradation. Without helpers, nobody can rule that out.
+		adjustLhm(1);
 	}
 	suspectAfterProbe(failedTarget, nowMs, out);
 }
@@ -2413,10 +2482,10 @@ TribeEngine::process(TimestampMs nowMs,
 			engine.handlePing(m, src, now, stamp, output);
 		}
 		void operator() (PingRequestMessage const& m) const noexcept {
-			engine.handlePingRequest(m, src, now, output);
+			engine.handlePingRequest(m, src, now, stamp, output);
 		}
 		void operator() (AckMessage const& m) const noexcept {
-			engine.handleAck(m, now, stamp, output);
+			engine.handleAck(m, true, now, stamp, output);
 		}
 		void operator() (RelayedAckMessage const& m) const noexcept {
 			engine.handleRelayedAck(m, now, output);

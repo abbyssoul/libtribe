@@ -61,6 +61,14 @@ struct SimulationSettings {
 	Solace::uint32 receiveRate{0};   ///< Datagrams a node can handle each second. 0: no limit.
 	Solace::uint32 receiveQueue{0};  ///< Datagrams that can wait in a socket when receiveRate is set.
 
+	// One computer that runs many nodes, which share its time. It handles what its nodes receive and send.
+	Solace::float64 shared{0};        ///< Share of the nodes that run on it. Entry points do not.
+	Solace::float64 sharedRate{0};    ///< Datagrams it can handle each second for each of its nodes. 0: no limit.
+	Solace::float64 slowRate{0};      ///< The same, while it is slow.
+	TimestampMs     sharedWaitMs{0};  ///< Datagrams wait for this time at most. What would wait longer is lost.
+	TimestampMs     slowFromMs{0};
+	TimestampMs     slowMs{0};        ///< How long it is slow.
+
 	MembershipSettings membership{};
 };
 
@@ -146,12 +154,14 @@ private:
 		Solace::uint64 lastStamp{0};
 		bool           up{false};
 		bool           cutOff{false};       ///< On the smaller side of a partition.
+		bool           shares{false};       ///< Runs on the computer with many nodes.
 	};
 
 	/// Counters of one thread, on cache lines of their own.
 	struct alignas(64) Counters {
 		Report                   sums{};
 		std::vector<TimestampMs> deathTimes{};
+		Solace::uint64           sharedWork{0};  ///< Datagrams for the shared computer, since the last step.
 	};
 
 	/// Everything that only one thread uses.
@@ -174,6 +184,10 @@ private:
 
 	/// Start and stop nodes. Runs while no thread works.
 	void beginStep();
+	/// How long datagrams wait in the shared computer now, and how many are lost.
+	void updateSharedComputer() noexcept;
+	/// Steps that a datagram waits in the shared computer, or nothing if it is lost there.
+	Solace::Optional<Solace::uint64> passSharedComputer(std::size_t workerIndex, Node& node) noexcept;
 	/// Milliseconds since 1970, as the clock of this node tells.
 	Solace::uint64 clockOf(Solace::uint32 index) const noexcept;
 	void startNode(Solace::uint32 index);
@@ -203,6 +217,12 @@ private:
 	std::size_t     _started{0};
 	Solace::float64 _churnDue{0};
 	TimestampMs     _reportedAtMs{0};
+
+	// Of the shared computer. They only change between steps.
+	Solace::uint32  _sharing{0};         ///< Nodes that run on it.
+	Solace::float64 _sharedBacklog{0};   ///< Datagrams that wait.
+	Solace::float64 _sharedLoss{0};      ///< Share of the datagrams that find no place.
+	Solace::uint64  _sharedWaitSteps{0};
 	bool            _killed{false};
 };
 

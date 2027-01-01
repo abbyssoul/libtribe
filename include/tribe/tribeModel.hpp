@@ -137,6 +137,9 @@ struct Peer {
 	/// When the peer has sent the message that made this link, and the latest one that we got. A recording is never later.
 	Solace::uint64 linkedStamp{0};
 	Solace::uint64 latestStamp{0};
+	/// Least time seen from a stamp of the peer to our monotonic clock, in milliseconds. The clocks start at different
+	/// times, so only the difference to this one means something: for how long a message was on its way or waited.
+	Solace::Optional<Solace::int64> leastLagMs{};
 	/// Some that have this peer in their view as well. They are told directly when something happens to it.
 	Solace::InplaceVector<Address, MaxOtherHolders> otherHolders{};
 };

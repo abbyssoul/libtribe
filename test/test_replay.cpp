@@ -386,6 +386,76 @@ TEST_F(TestReplay, recordedAnswersToARequestAreIgnored) {
 }
 
 
+TEST_F(TestReplay, helpersIgnoreOldRequestsWhateverTheClocksSay) {
+	auto       helper = makeNode(1);
+	auto       peer   = makeNode(2, {}, -14000);
+	auto const limit  = MembershipSettings{}.ackTimeoutMs / 2U;
+	join(peer, helper);
+
+	auto const request = [&] {
+		return write(peer, helper.address, PingRequestMessage{
+				.seqNo = 7, .origin = peer.engine.self(), .to = helper.id, .targetId = {.low = 9}, .targetAddress = addressOf(9)});
+	};
+	static_cast<void>(receive(helper, write(peer, helper.address, PingMessage{
+			.seqNo = 1, .origin = peer.engine.self(), .targetId = helper.id})));
+	EXPECT_EQ(1U, only<PingMessage>(receive(helper, request())).size());
+
+	auto const notYet = request();
+	auto const old    = request();
+	wait(limit);
+	EXPECT_EQ(1U, only<PingMessage>(receive(helper, notYet)).size());
+	wait(100);
+	EXPECT_TRUE(receive(helper, old).empty()) << "not even a Nack";
+	EXPECT_EQ(1U, helper.engine.stats().counters.requestsIgnored);
+
+	// Who recorded one can not make the helper believe that this is normal.
+	for (uint32 i = 0; i < 50; ++i) {
+		EXPECT_TRUE(receive(helper, recorded(old)).empty());
+	}
+	EXPECT_EQ(1U, only<PingMessage>(receive(helper, request())).size());
+}
+
+
+TEST_F(TestReplay, helpersKnowFromPingsWhatIsNormal) {
+	auto helper = makeNode(1);
+	auto peer   = makeNode(2);
+	join(peer, helper);
+	static_cast<void>(receive(helper, write(peer, helper.address, PingMessage{
+			.seqNo = 1, .origin = peer.engine.self(), .targetId = helper.id})));
+
+	auto const first = write(peer, helper.address, PingRequestMessage{
+			.seqNo = 7, .origin = peer.engine.self(), .to = helper.id, .targetId = {.low = 9}, .targetAddress = addressOf(9)});
+	wait(300);
+	EXPECT_TRUE(receive(helper, first).empty());
+}
+
+
+TEST_F(TestReplay, helpersGetUsedToACorrectedClock) {
+	auto helper = makeNode(1);
+	auto peer   = makeNode(2);
+	join(peer, helper);
+
+	auto const isHelped = [&] {
+		wait(1000);
+		return !receive(helper, write(peer, helper.address, PingRequestMessage{
+				.seqNo = 7, .origin = peer.engine.self(), .to = helper.id, .targetId = {.low = 9}, .targetAddress = addressOf(9)}))
+				.empty();
+	};
+	EXPECT_TRUE(isHelped());
+
+	peer.aheadMs = -500;  // Now all it sends looks half a second older.
+	EXPECT_FALSE(isHelped());
+	uint32 refused = 1;
+	while (!isHelped() && refused < 100) {
+		++refused;
+	}
+	EXPECT_LE(refused, 20U);
+
+	peer.aheadMs = 500;
+	EXPECT_TRUE(isHelped());
+}
+
+
 TEST_F(TestReplay, onlyHelpersThatWereAskedCanAnswerAndOnlyOnce) {
 	auto const settings = MembershipSettings{.indirectProbeCount = 2};
 	auto       host     = makeNode(1, settings);
