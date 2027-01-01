@@ -2,10 +2,10 @@
 
 **Status:** agreed on 1 January 2027, with all four [decisions](#decisions). The library part is built: the
 [format](#after-step-1), [generations as times](#after-step-2), [signatures](#after-step-3) and [the rules against
-recordings](#after-step-4). [The protocol](../protocol.md#5-wire-protocol-version-2) describes it. `tribe_peer` and the
-proof with real computers are [still to do](#steps). It is step 6 of the [plan for 1,000,000
-peers](../scaling-to-1m.md#6-version-2-of-the-wire-format). [Encryption between peers](#later-a-channel-for-each-pair)
-can follow without another break.
+recordings](#after-step-4). [The protocol](../protocol.md#5-wire-protocol-version-2) describes it, and
+[`tribe_peer`](#after-step-5) uses all of it. The proof with real computers is [still to do](#steps). It is step 6 of the [plan for
+1,000,000 peers](../scaling-to-1m.md#6-version-2-of-the-wire-format). [Encryption between
+peers](#later-a-channel-for-each-pair) can follow without another break.
 
 Version 1 finds dead peers and lets a cluster grow, but it believes too much: who a message is from, when it was sent,
 and how new a claim is. Version 2 closes that in one change, as each of its parts breaks compatibility.
@@ -323,12 +323,21 @@ Each one ends with all tests, the fuzzers and `make scale-gates` passing:
 4. **Who, to whom and when ([done](#after-step-4)):** the rules for stamps, tokens, addresses and helpers. The simulator
    gets clocks that differ, and a recorder that repeats datagrams. New gates: no dead peer comes back, and no link is
    cut by a recording.
-5. **`tribe_peer`:** random ids, two secrets, and the new counters in its metrics. A change of the secret while
-   `verify_cluster.py` runs, without a false death.
+5. **`tribe_peer` ([done](#after-step-5)):** random ids, two secrets, and the new counters in its metrics. A change of
+   the secret while `verify_cluster.py` runs, without a false death.
 6. **Prove it:** 1,000,000 simulated nodes again, with joining, deaths, churn and 1% loss. Then 100,000 on real
    computers, where signing and longer messages cost something. Accept it if the busiest entry point stays below 5,000
    messages/s, and a signed `Ping` takes at most 10% more processor cycles than now.
 7. **Channels,** if wanted, as a proposal of their own.
+
+### After step 5
+
+`tribe_peer` takes a random id, and reads and writes ids as hexadecimal numbers. It reads its secrets from the config
+file, and again when it gets `SIGHUP`. So the secret can be [changed](../../README.md#examples) without a restart.
+`verify_cluster.py --secret-change` does that with three real peers, one after the other, and nobody is declared dead or
+misunderstood. If the first step is left out, two of the three lose peers, as the test notices.
+
+A number that is used again for another secret is refused, because other nodes would take it for the old one.
 
 ### After step 4
 

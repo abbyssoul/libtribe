@@ -28,6 +28,7 @@
 #include <solace/inplaceVector.hpp>
 #include <solace/memoryView.hpp>
 #include <solace/mutableMemoryView.hpp>
+#include <solace/optional.hpp>
 #include <solace/result.hpp>
 
 #include <cstddef>  // std::size_t
@@ -52,6 +53,7 @@ struct Opened {
  *  1. Give the new one to all nodes with addKey(). They go on to sign with the old one, and accept both.
  *  2. Let all nodes sign with the new one: signWith().
  *  3. Take the old one away: removeKey().
+ * A driver that reads its secrets from a file can replace all of them in each of these steps: setKeys().
  *
  * It never allocates, and has no clock. Use one for each thread: copies have the same secrets.
  * @note The object can stand for the secrets: whoever reads its memory can sign.
@@ -85,11 +87,29 @@ public:
 	 */
 	[[nodiscard]] Solace::Result<void, Error> addKey(Solace::uint8 number, Solace::MemoryView secret) noexcept;
 
+	/// A secret and its number.
+	struct Secret {
+		Solace::uint8      number{0};
+		Solace::MemoryView bytes{};
+	};
+
+	/**
+	 * Use these secrets from now on, in place of all others.
+	 * @param signing Signs, and is accepted.
+	 * @param accepted Is only accepted.
+	 * @return An error if one of them can not be used, as for addKey(). Nothing has changed then.
+	 */
+	[[nodiscard]] Solace::Result<void, Error>
+	setKeys(Secret const& signing, Solace::Optional<Secret> const& accepted = Solace::none) noexcept;
+
 	/// Sign with the secret @p number from now on.
 	[[nodiscard]] Solace::Result<void, Error> signWith(Solace::uint8 number) noexcept;
 
 	/// Forget a secret. Not the one that is used to sign, as nobody would accept datagrams without a signature.
 	[[nodiscard]] Solace::Result<void, Error> removeKey(Solace::uint8 number) noexcept;
+
+	/// True if datagrams that are signed with secret @p number are accepted.
+	[[nodiscard]] bool hasKey(Solace::uint8 number) const noexcept { return findKey(number) != nullptr; }
 
 	/// Number of the secret that signs, or 0 if there is none.
 	[[nodiscard]] Solace::uint8 signingKey() const noexcept { return _signingKey; }

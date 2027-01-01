@@ -44,10 +44,12 @@
 #include <cstdlib>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <optional>
 #include <random>
 #include <string>
+#include <string_view>
 
 
 using namespace Solace;
@@ -59,7 +61,6 @@ namespace /* anonymous */ {
 
 Version const         AppVersion{0, 1, 0};
 constexpr std::size_t MaxCliSeeds       = 16;
-constexpr uint8       KeyNumber         = 1;  ///< Of the secret, which has to be the same on all nodes.
 
 /// Batches to receive before timers and signals get their turn.
 constexpr std::size_t MaxBatchesInARow  = 4;
@@ -68,10 +69,13 @@ constexpr std::size_t MaxBatchesInARow  = 4;
 struct PeerConfig {
 	StringView                          configFile{};
 	uint32                              clusterId{1};
-	uint64                              nodeId{1};
+	NodeID                              nodeId{};  ///< 0 => a random one.
 	uint64                              generation{0};  ///< 0 => the time of day in milliseconds.
 	StringView                          bindText{"127.0.0.1:0"};
 	StringView                          clusterSecret{};
+	uint8                               secretNumber{1};    ///< The same on all nodes, and another one for each secret.
+	StringView                          acceptedSecret{};   ///< A second one, while the secret is changed.
+	uint8                               acceptedNumber{0};
 	uint32                              maxPeers{8};
 	uint32                              targetPeers{6};
 	uint32                              maxSeeds{16};
@@ -117,9 +121,20 @@ loadConfigFile(StringView path, std::string& storage, PeerConfig& config) {
 
 	auto const& cfg = *maybeParsed;
 	if (auto v = cfg.getAs<uint32>("cluster-id"); v)       { config.clusterId = *v; }
-	if (auto v = cfg.getAs<uint64>("node-id"); v)          { config.nodeId = *v; }
+	if (auto v = cfg.get("node-id"); v) {
+		auto const maybeId = tryParseNodeID(*v);
+		if (!maybeId) {
+			std::cerr << "Invalid node-id in config file: '" << *v << "'. It has 1 to 32 hexadecimal digits\n";
+
+			return false;
+		}
+		config.nodeId = *maybeId;
+	}
 	if (auto v = cfg.get("bind"); v)                       { config.bindText = *v; }
 	if (auto v = cfg.get("cluster-secret"); v)             { config.clusterSecret = *v; }
+	if (auto v = cfg.getAs<uint8>("cluster-secret-number"); v) { config.secretNumber = *v; }
+	if (auto v = cfg.get("accepted-secret"); v)            { config.acceptedSecret = *v; }
+	if (auto v = cfg.getAs<uint8>("accepted-secret-number"); v) { config.acceptedNumber = *v; }
 	if (auto v = cfg.getAs<uint32>("max-peers"); v)        { config.maxPeers = *v; }
 	if (auto v = cfg.getAs<uint32>("target-peers"); v)     { config.targetPeers = *v; }
 	if (auto v = cfg.getAs<uint32>("max-seeds"); v)        { config.maxSeeds = *v; }
@@ -158,6 +173,82 @@ loadConfigFile(StringView path, std::string& storage, PeerConfig& config) {
 }
 
 
+/// A random id that no other node has.
+NodeID
+makeRandomId() {
+	std::random_device entropy{};
+	auto const         next = [&entropy] { return (static_cast<uint64>(entropy()) << 32U) | entropy(); };
+	NodeID             id{.low = next(), .high = next()};
+	while (id == NodeID{}) {
+		id.low = next();
+	}
+
+	return id;
+}
+
+
+/// The secrets of a cluster, as they are in the settings.
+struct Secrets {
+	struct Secret {
+		uint8       number{0};
+		std::string text{};
+
+		Seal::Secret forSeal() const noexcept { return {.number = number, .bytes = wrapMemory(text.data(), text.size())}; }
+	};
+
+	Secret signing{};
+	Secret accepted{};
+
+	explicit Secrets(PeerConfig const& config)
+		: signing{config.secretNumber, {config.clusterSecret.data(), config.clusterSecret.size()}}
+		, accepted{config.acceptedNumber, {config.acceptedSecret.data(), config.acceptedSecret.size()}}
+	{}
+
+	/// @return What is wrong with these secrets, or nothing.
+	std::string_view findProblem() const noexcept {
+		if (signing.text.empty() && !accepted.text.empty()) {
+			return "accepted-secret has no effect without cluster-secret";
+		}
+		if (signing.number == 0 || (!accepted.text.empty() && accepted.number == 0)) {
+			return "each needs a number from 1 to 255: cluster-secret-number, accepted-secret-number";
+		}
+		if (!accepted.text.empty() && accepted.number == signing.number) {
+			return "the two need different numbers";
+		}
+
+		return {};
+	}
+
+	/// @return Why a node can not change to these secrets while it runs with those of @p old, or nothing.
+	std::string_view findProblemAfter(Secrets const& old) const noexcept {
+		if (signing.text.empty() != old.signing.text.empty()) {
+			return "a cluster can not get its first secret, or lose its last one, while it runs";
+		}
+		for (auto const* now : {&signing, &accepted}) {
+			for (auto const* before : {&old.signing, &old.accepted}) {
+				if (!now->text.empty() && !before->text.empty() && now->number == before->number
+					&& now->text != before->text) {
+					return "a new secret needs a new number, or other nodes take it for the old one";
+				}
+			}
+		}
+
+		return findProblem();
+	}
+
+	/// @pre findProblem() has found nothing.
+	void applyTo(Seal& seal) const {
+		if (signing.text.empty()) {
+			return;
+		}
+		auto const second = accepted.text.empty() ? Optional<Seal::Secret>{none} : Optional<Seal::Secret>{accepted.forSeal()};
+		if (!seal.setKeys(signing.forSeal(), second)) {
+			throw std::runtime_error{"The secrets of the cluster can not be used"};
+		}
+	}
+};
+
+
 class AsioTribeNode {
 public:
 	AsioTribeNode(asio::io_context& io,
@@ -166,7 +257,7 @@ public:
 				  SocketSettings const& socketSettings,
 				  MembershipSettings const& settings,
 				  NodeInfo selfInfo,
-				  StringView clusterSecret,
+				  Secrets secrets,
 				  std::chrono::milliseconds statsInterval,
 				  bool sendLeaveOnStop,
 				  InplaceVector<Address, MaxCliSeeds> const& initialSeeds)
@@ -176,6 +267,7 @@ public:
 		, _statsTimer{io}
 		, _startTime{std::chrono::steady_clock::now()}
 		, _seal{settings.clusterId, settings.maxClockSkewMs}
+		, _secrets{mv(secrets)}
 		, _boundAddress{_socket.localAddress()}
 		, _wantedReceiveBuffer{socketSettings.receiveBufferBytes}
 		, _statsInterval{statsInterval}
@@ -189,9 +281,7 @@ public:
 		}
 		_engine = maybeEngine.moveResult();
 		_engine.setClock(nowMs(), wallTimeUs() / 1000U);
-		if (!clusterSecret.empty() && !_seal.addKey(KeyNumber, clusterSecret.view())) {
-			throw std::runtime_error{"The secret of the cluster can not be used"};
-		}
+		_secrets.applyTo(_seal);
 
 		for (auto const& seedAddr : initialSeeds) {
 			static_cast<void>(_engine.addBootstrap(seedAddr, nowMs()));
@@ -232,6 +322,19 @@ public:
 				.refused      = _seal.counters(),
 				.lostLogLines = _log.lostLines(),
 		};
+	}
+
+	void changeSecrets(Secrets secrets) {
+		auto const self = _engine.self().id;  // streamed() only keeps a reference
+		if (auto const problem = secrets.findProblemAfter(_secrets); !problem.empty()) {
+			_log.warning("[SECRET] node={} the secrets stay as they are: {}", fmt::streamed(self), problem);
+
+			return;
+		}
+		_secrets = mv(secrets);
+		_secrets.applyTo(_seal);
+		_log.info("[SECRET] node={} signs={} accepts={}", fmt::streamed(self), _seal.signingKey(),
+				  _secrets.accepted.text.empty() ? 0 : _secrets.accepted.number);
 	}
 
 	void stop() {
@@ -493,6 +596,7 @@ private:
 	asio::steady_timer                    _statsTimer;
 	std::chrono::steady_clock::time_point _startTime;
 	Seal                                  _seal;
+	Secrets                               _secrets;
 	TribeEngine                           _engine;
 	Address                               _boundAddress{};
 	Optional<TimestampMs>                 _armedDeadline{};
@@ -541,6 +645,16 @@ main(int argc, char const* argv[]) {
 		return none;
 	};
 
+	auto idOption = [&config](Optional<StringView> const& val, Parser::Context const&) -> Optional<Error> {
+		auto maybeId = tryParseNodeID(val.orElse(StringView{}));
+		if (!maybeId) {
+			return maybeId.moveError();
+		}
+		config.nodeId = *maybeId;
+
+		return none;
+	};
+
 	auto const action = Parser{"Run a partial-view SWIM + Lifeguard tribe peer over Asio UDP"}
 								.options({
 										Parser::printHelp(),
@@ -549,12 +663,14 @@ main(int argc, char const* argv[]) {
 										 &config.configFile},
 										{{"g", "cluster-id"}, "Cluster / group identifier (default: 1)",
 										 &config.clusterId},
-										{{"i", "id"}, "Numeric node identifier (default: 1)", &config.nodeId},
-										{{"G", "gen"}, "Starting incarnation (0 = Unix epoch seconds, default: 0)",
+										{{"i", "id"}, "Id of the node, 1 to 32 hexadecimal digits (default: a random one)",
+										 Parser::ArgumentValue::Required, idOption},
+										{{"G", "gen"}, "Starting incarnation (0 = milliseconds since 1970, default: 0)",
 										 &config.generation},
 										{{"b", "bind"}, "Local UDP bind endpoint ip:port (default: 127.0.0.1:0)",
 										 &config.bindText},
-										{{"K", "cluster-secret"}, "Optional shared HMAC-SHA256 cluster secret",
+										{{"K", "cluster-secret"}, "Optional secret of the cluster. Other users of the computer can "
+																  "see it here: better put it into the config file",
 										 &config.clusterSecret},
 										{{"s", "seed"}, "Seed peer endpoint ip:port (repeatable)",
 										 Parser::ArgumentValue::Required, addSeedOption},
@@ -610,9 +726,20 @@ main(int argc, char const* argv[]) {
 		return EXIT_FAILURE;
 	}
 
+	if (config.nodeId == NodeID{}) {
+		config.nodeId = makeRandomId();
+	}
+
 	auto const maybeBind = tryParseAddress(config.bindText);
 	if (!maybeBind) {
 		std::cerr << "Invalid --bind address '" << config.bindText << "': " << maybeBind.getError() << '\n';
+
+		return EXIT_FAILURE;
+	}
+
+	Secrets const secrets{config};
+	if (auto const problem = secrets.findProblem(); !problem.empty()) {
+		std::cerr << "Invalid secrets: " << problem << '\n';
 
 		return EXIT_FAILURE;
 	}
@@ -675,16 +802,41 @@ main(int argc, char const* argv[]) {
 				*maybeBind,
 				config.socket,
 				settings,
-				NodeInfo{.id = {.low = config.nodeId}, .gen = startGen},
-				config.clusterSecret,
+				NodeInfo{.id = config.nodeId, .gen = startGen},
+				secrets,
 				std::chrono::milliseconds{config.statsIntervalMs},
 				!config.noLeave,
 				config.seeds,
 		};
 
+		asio::signal_set reload{io};
+#ifdef SIGHUP
+		reload.add(SIGHUP);
+#endif
+		// Reads the file again, for the secrets. The ones on the command line can not be changed.
+		std::function<void()> const awaitReload = [&] {
+			reload.async_wait([&](asio::error_code const& ec, int) {
+				if (ec) {
+					return;
+				}
+				PeerConfig  changed{};
+				std::string storage{};
+				if (config.configFile.empty() || !loadConfigFile(config.configFile, storage, changed)) {
+					log.warning("[SECRET] there is no config file that could be read again");
+				} else {
+					node.changeSecrets(Secrets{changed});  // All else in the file only counts at the start
+				}
+				awaitReload();
+			});
+		};
+#ifdef SIGHUP
+		awaitReload();
+#endif
+
 		asio::signal_set signals{io, SIGINT, SIGTERM};
-		signals.async_wait([&node](asio::error_code const& ec, int) {
+		signals.async_wait([&node, &reload](asio::error_code const& ec, int) {
 			if (!ec) {
+				reload.cancel();
 				node.stop();
 			}
 		});
@@ -692,9 +844,10 @@ main(int argc, char const* argv[]) {
 		asio::steady_timer durationTimer{io};
 		if (config.durationMs > 0) {
 			durationTimer.expires_after(std::chrono::milliseconds{config.durationMs});
-			durationTimer.async_wait([&node, &signals](asio::error_code const& ec) {
+			durationTimer.async_wait([&node, &signals, &reload](asio::error_code const& ec) {
 				if (!ec) {
 					signals.cancel();
+					reload.cancel();
 					node.stop();
 				}
 			});
@@ -711,8 +864,8 @@ main(int argc, char const* argv[]) {
 									  .service  = "tribe_peer",
 									  .version  = std::format("{}.{}.{}", AppVersion.majorNumber, AppVersion.minorNumber,
 															  AppVersion.patchNumber),
-									  .instance = std::format("{}/{}/{}/{}", host, config.clusterId, config.nodeId,
-															  address.port),
+									  .instance = fmt::format("{}/{}/{}/{}", host, config.clusterId,
+															  fmt::streamed(config.nodeId), address.port),
 									  .host     = host,
 							  },
 							  log, io, [&node]() noexcept { return node.numbers(); });

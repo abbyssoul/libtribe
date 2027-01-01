@@ -315,7 +315,8 @@ All members of a cluster share a secret, and sign each datagram with it. `Seal` 
   signature. Nothing but the header is read before that. It does not answer, and counts them: see `Seal::counters()`.
 - **A node without a secret refuses signed datagrams,** as it could not check them.
 - **The secret can be changed while the cluster runs,** as a node accepts two: `addKey()` on all nodes, then `signWith()` on
-  all nodes, then `removeKey()`.
+  all nodes, then `removeKey()`. Or replace both in each step with `setKeys()`. `tribe_peer` shows
+  [how](../README.md#examples).
 
 A signature tells that the sender is a member, but not which one, and members are believed. It does not hide the content. What
 happens to datagrams that somebody records and sends again is [below](#44-recorded-datagrams).

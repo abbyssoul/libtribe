@@ -223,6 +223,8 @@ TEST_F(TestSeal, secretIsChangedWhileNodesTalk) {
 	ASSERT_TRUE(second.signWith(2).isOk());
 	talk();
 	ASSERT_TRUE(first.removeKey(1).isOk());
+	EXPECT_FALSE(first.hasKey(1));
+	EXPECT_TRUE(first.hasKey(2));
 	talk();
 	ASSERT_TRUE(second.removeKey(1).isOk());
 	talk();
@@ -235,6 +237,39 @@ TEST_F(TestSeal, secretIsChangedWhileNodesTalk) {
 	ASSERT_TRUE(second.addKey(1, StringView{"newer"}.view()).isOk());
 	ASSERT_TRUE(first.signWith(1).isOk());
 	talk();
+}
+
+
+TEST_F(TestSeal, allSecretsAreReplacedAtOnce) {
+	auto const secret = [](uint8 number, StringView text) { return Seal::Secret{.number = number, .bytes = text.view()}; };
+	auto       first  = makeSeal(1, "old");
+	auto       second = makeSeal(1, "old");
+	auto const stamp  = first.open(viewOf(closed(first, ping())), Now).unwrap().header.stamp;
+
+	ASSERT_TRUE(first.setKeys(secret(2, "new"), secret(1, "old")).isOk());
+	EXPECT_EQ(2U, first.signingKey());
+	EXPECT_EQ(0, errorOf(first, closed(second, ping())));
+	EXPECT_EQ(static_cast<int>(TribeError::UnknownKey), errorOf(second, closed(first, ping())));
+	ASSERT_TRUE(second.setKeys(secret(1, "old"), secret(2, "new")).isOk());
+	EXPECT_EQ(0, errorOf(second, closed(first, ping())));
+
+	// What it has counted, and the last time, stay.
+	EXPECT_EQ(1U, second.counters().unknownKey);
+	EXPECT_LT(stamp, first.open(viewOf(closed(first, ping(), Now)), Now).unwrap().header.stamp);
+
+	// An error changes nothing.
+	EXPECT_TRUE(first.setKeys(secret(0, "x")).isError());
+	EXPECT_TRUE(first.setKeys(secret(3, "")).isError());
+	EXPECT_TRUE(first.setKeys(secret(3, "x"), secret(3, "y")).isError());
+	EXPECT_TRUE(first.setKeys(secret(3, "x"), secret(0, "y")).isError());
+	EXPECT_EQ(2U, first.signingKey());
+	EXPECT_TRUE(first.hasKey(1));
+
+	// Both are new: nothing is left of the old ones.
+	ASSERT_TRUE(first.setKeys(secret(3, "newer"), secret(4, "newest")).isOk());
+	EXPECT_FALSE(first.hasKey(1));
+	EXPECT_FALSE(first.hasKey(2));
+	EXPECT_EQ(static_cast<int>(TribeError::UnknownKey), errorOf(first, closed(second, ping())));
 }
 
 

@@ -22,6 +22,9 @@
 #ifndef TRIBE_NODEINFO_HPP
 #define TRIBE_NODEINFO_HPP
 
+#include <solace/error.hpp>
+#include <solace/result.hpp>
+#include <solace/stringView.hpp>
 #include <solace/types.hpp>
 
 #include <cstddef>     // std::size_t
@@ -60,6 +63,10 @@ struct NodeInfo {
 
 	constexpr bool operator== (NodeInfo const&) const noexcept = default;
 };
+
+/// Read an id of 1 to 32 hexadecimal digits, as it is written to a std::ostream. 0 is not an id.
+[[nodiscard]]
+Solace::Result<NodeID, Solace::Error> tryParseNodeID(Solace::StringView value) noexcept;
 
 /// Return a copy of @p info with generation incremented by one.
 [[nodiscard]]

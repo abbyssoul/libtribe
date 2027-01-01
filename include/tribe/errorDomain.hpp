@@ -46,6 +46,7 @@ enum class TribeError : int {
 	WrongSignature     = 10,   ///< Datagram was changed, or signed with another secret.
 	InvalidKey         = 11,   ///< Number or secret can not be used, or the secret is still needed.
 	InvalidSettings    = 12,   ///< Settings that do not fit together.
+	InvalidNodeID      = 13,   ///< Not an id of a node, which has 1 to 32 hexadecimal digits and is not 0.
 	Unauthorized       = 401,  ///< Join request failed authentication.
 	Forbidden          = 403,  ///< Node is configured not to accept new peers.
 	Overloaded         = 529,  ///< Node is at peer capacity and cannot accept another peer.

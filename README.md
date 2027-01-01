@@ -161,6 +161,26 @@ Two examples are built by `make examples`:
     --promiscuous --cluster-secret demo-secret
 ```
 
+Without `--id`, a peer takes a random id of 128 bits. Use that, except to try something: two nodes must never have the same.
+
+**Put the secret into the config file** (`--config`), which only the user of the peer should be able to read. On the command line,
+all users of the computer can see it. The file also lets you change it while the cluster runs. `tribe_peer` reads the secrets
+again when it gets `SIGHUP` (not on Windows). Do each step on all nodes before the next one:
+
+| Step | `cluster-secret` | `cluster-secret-number` | `accepted-secret` | `accepted-secret-number` |
+| --- | --- | --- | --- | --- |
+| Before | old | 1 | | |
+| 1. All accept the new one | old | 1 | new | 2 |
+| 2. All sign with it | new | 2 | old | 1 |
+| 3. The old one is gone | new | 2 | | |
+
+```shell
+kill -HUP $(pidof tribe_peer)
+```
+
+The log tells `[SECRET] signs=... accepts=...`, or why the secrets stay as they are. Without step 1, nodes refuse each other and
+are declared dead. Before step 3, `unknownKey` in `[STATS]` has to stand still everywhere. Otherwise a node was forgotten.
+
 `tribe_peer` asks for a receive buffer of 4 MiB, as datagrams of a burst are lost when it is full. Linux grants no more than
 `net.core.rmem_max`, which is 208 KiB by default. The peer warns about that when it starts:
 

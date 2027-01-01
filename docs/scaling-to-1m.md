@@ -260,7 +260,8 @@ build/Release/bin/tribe_flood --target 127.0.0.1:5670 --seconds 5
 ### 6. Version 2 of the wire format
 
 These break compatibility, so they come together and once. There is an agreed
-[proposal](proposals/wire-version-2.md). It is built, except for `tribe_peer` and the proof:
+[proposal](proposals/wire-version-2.md). It is built, and only the proof with
+many nodes is missing:
 
 - **Wider node ids.** With random 32-bit ids, 1,000,000 nodes have about 116 pairs with the same id, and 100,000 have one.
   Two such nodes fight over one identity. Use 128 bits, or assign ids centrally and refuse duplicates.

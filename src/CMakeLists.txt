@@ -1,6 +1,7 @@
 set(SOURCE_FILES
     errorDomain.cpp
     networkAddress.cpp
+    nodeInfo.cpp
     ostream.cpp
     slotIndex.cpp
     tribe.cpp

@@ -34,5 +34,11 @@ if(TRIBE_BUILD_TESTS)
                  COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/verify_cluster.py"
                          "$<TARGET_FILE:tribe_peer>")
         set_tests_properties(example_asio_cluster PROPERTIES TIMEOUT 30)
+        if(UNIX)  # It is told to read its settings again with a signal.
+            add_test(NAME example_secret_change
+                     COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/verify_cluster.py"
+                             "$<TARGET_FILE:tribe_peer>" --secret-change)
+            set_tests_properties(example_secret_change PROPERTIES TIMEOUT 60)
+        endif()
     endif()
 endif()

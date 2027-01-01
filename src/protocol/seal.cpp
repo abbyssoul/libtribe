@@ -88,6 +88,24 @@ Seal::addKey(uint8 number, MemoryView secret) noexcept {
 
 
 Result<void, Error>
+Seal::setKeys(Secret const& signing, Optional<Secret> const& accepted) noexcept {
+	Seal changed{_clusterId};
+	if (auto res = changed.addKey(signing.number, signing.bytes); !res) {
+		return res;
+	}
+	if (accepted) {
+		if (auto res = changed.addKey((*accepted).number, (*accepted).bytes); !res) {
+			return res;
+		}
+	}
+	_keys       = changed._keys;
+	_signingKey = changed._signingKey;
+
+	return Ok();
+}
+
+
+Result<void, Error>
 Seal::signWith(uint8 number) noexcept {
 	if (!findKey(number)) {
 		return makeError(TribeError::UnknownKey, "Seal::signWith");

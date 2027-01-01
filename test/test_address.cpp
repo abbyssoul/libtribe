@@ -20,8 +20,11 @@
  ******************************************************************************/
 #include "tribe/networkAddress.hpp"  // Class being tested.
 #include "tribe/nodeInfo.hpp"
+#include "tribe/ostream.hpp"
 
 #include <gtest/gtest.h>
+
+#include <sstream>
 
 #include <type_traits>
 
@@ -114,4 +117,24 @@ TEST(TestNodeInfo, equalityAndInequality) {
 
 	EXPECT_FALSE(a == diffId);
 	EXPECT_TRUE(a != diffId);
+}
+
+
+TEST(TestNodeId, isReadAsItIsWritten) {
+	for (auto const id : {NodeID{.low = 1}, NodeID{.low = 0xABC}, NodeID{.low = 1, .high = 1},
+						  NodeID{.low = 0x0123456789ABCDEFU, .high = 0xFEDCBA9876543210U}, NodeID{.high = 7}}) {
+		std::ostringstream text{};
+		text << id;
+		auto const written = text.str();
+		auto const read	   = tryParseNodeID(
+			Solace::StringView{written.data(), static_cast<Solace::StringView::size_type>(written.size())});
+		ASSERT_TRUE(read.isOk()) << written;
+		EXPECT_EQ(id, *read) << written;
+	}
+	EXPECT_EQ((NodeID{.low = 0xAB}), tryParseNodeID("00Ab").unwrap());
+
+	for (auto const* wrong : {"", "0", "00000000000000000000000000000000", "xyz", "0x1", "-1", " 1", "1 ",
+							  "123456789012345678901234567890123"}) {
+		EXPECT_TRUE(tryParseNodeID(Solace::StringView{wrong}).isError()) << wrong;
+	}
 }
