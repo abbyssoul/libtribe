@@ -18,7 +18,6 @@
  *	@file		fuzz/fuzz_corpus_gen.cpp
  *	@brief		Generate valid seed inputs for fuzz_address, fuzz_protocol, fuzz_engine
  ******************************************************************************/
-#include "tribe/errorDomain.hpp"
 #include "tribe/protocol/gossip.hpp"
 #include "tribe/protocol/messageWriter.hpp"
 
@@ -101,32 +100,29 @@ buildProtocolPackets(GroupID clusterId) {
 	addr6.bytes[0]  = 0xFDU;
 	addr6.bytes[15] = 0x05U;
 
-	byte const tokenBytes[4]{0x11, 0x22, 0x33, 0x44};
-	byte const authBytes[4]{0xAA, 0xBB, 0xCC, 0xDD};
-	auto const tokenView = wrapMemory(tokenBytes, sizeof(tokenBytes));
-	auto const authView  = wrapMemory(authBytes, sizeof(authBytes));
+	constexpr uint64 Token = 0x1122334455667788U;
 
 	GossipList gossip{};
 	static_cast<void>(gossip.push_back(GossipItem{
 			.kind    = GossipKind::Alive,
 			.node    = NodeInfo{.id = {2}, .gen = 3},
-			.from    = NodeID{.value = 2},
+			.from    = NodeID{.low = 2},
 			.address = addr4,
 	}));
 	static_cast<void>(gossip.push_back(GossipItem{
 			.kind = GossipKind::Suspect,
 			.node = NodeInfo{.id = {1}, .gen = 1},
-			.from = NodeID{.value = 3},
+			.from = NodeID{.low = 3},
 	}));
 	static_cast<void>(gossip.push_back(GossipItem{
 			.kind = GossipKind::Dead,
 			.node = NodeInfo{.id = {4}, .gen = 2},
-			.from = NodeID{.value = 2},
+			.from = NodeID{.low = 2},
 	}));
 	static_cast<void>(gossip.push_back(GossipItem{
 			.kind = GossipKind::Left,
 			.node = NodeInfo{.id = {5}, .gen = 1},
-			.from = NodeID{.value = 5},
+			.from = NodeID{.low = 5},
 	}));
 
 	SampleList samples{};
@@ -142,44 +138,69 @@ buildProtocolPackets(GroupID clusterId) {
 	}));
 
 	std::vector<std::pair<std::string, Message>> const msgs{
-			{"join_req", ConnectRequest{.nodeInfo = NodeInfo{.id = {2}, .gen = 1}, .token = tokenView, .auth = authView}},
+			{"join_req", ConnectRequest{
+					.nodeInfo  = NodeInfo{.id = {2}, .gen = 1},
+					.token     = Token,
+					.address   = addr4,
+					.toAddress = addrB,
+			}},
 			{"join_ack", ConnectResponseAck{
-					.token     = tokenView,
+					.token     = Token,
 					.self      = NodeInfo{.id = {3}, .gen = 2},
 					.peerCount = 4,
 					.capacity  = 8,
 					.sample    = samples,
 			}},
 			{"join_redirect", ConnectResponseRedirect{
+					.from       = NodeID{.low = 3},
+					.to         = NodeID{.low = 2},
+					.token      = Token,
 					.altAddress = addrB,
-					.reason     = makeError(TribeError::Overloaded, "full"),
+					.reason     = JoinRefusal::Overloaded,
 			}},
 			{"join_rejected", ConnectResponseRejected{
-					.reason = makeError(TribeError::Forbidden, "denied"),
+					.from         = NodeID{.low = 3},
+					.to           = NodeID{.low = 2},
+					.token        = Token,
+					.reason       = JoinRefusal::Forbidden,
+					.retryAfterMs = 500,
 			}},
 			{"ping", PingMessage{
 					.seqNo    = 7,
 					.origin   = NodeInfo{.id = {2}, .gen = 2},
-					.targetId = NodeID{.value = 1},
+					.targetId = NodeID{.low = 1},
 					.gossip   = gossip,
 					.sample   = samples,
 			}},
 			{"ping_req", PingRequestMessage{
 					.seqNo         = 8,
 					.origin        = NodeInfo{.id = {2}, .gen = 2},
-					.targetId      = NodeID{.value = 3},
+					.to            = NodeID{.low = 1},
+					.targetId      = NodeID{.low = 3},
 					.targetAddress = addrB,
 					.gossip        = gossip,
 			}},
 			{"ack", AckMessage{
 					.seqNo     = 7,
 					.responder = NodeInfo{.id = {2}, .gen = 2},
+					.to        = NodeID{.low = 1},
 					.gossip    = gossip,
 					.sample    = samples,
 			}},
-			{"nack", NackMessage{.seqNo = 8, .targetId = NodeID{.value = 3}}},
-			{"leave", LeaveMessage{.nodeInfo = NodeInfo{.id = {2}, .gen = 1}, .token = tokenView}},
-			{"disconnect", DisconnectMessage{.nodeInfo = NodeInfo{.id = {2}, .gen = 1}, .altAddress = addrB}},
+			{"relayed_ack", RelayedAckMessage{
+					.seqNo     = 7,
+					.from      = NodeID{.low = 2},
+					.to        = NodeID{.low = 1},
+					.responder = NodeInfo{.id = {3}, .gen = 2},
+					.gossip    = gossip,
+			}},
+			{"nack", NackMessage{.seqNo = 8, .from = NodeID{.low = 2}, .to = NodeID{.low = 1}, .targetId = NodeID{.low = 3}}},
+			{"leave", LeaveMessage{.nodeInfo = NodeInfo{.id = {2}, .gen = 1}, .to = NodeID{.low = 1}}},
+			{"disconnect", DisconnectMessage{
+					.nodeInfo   = NodeInfo{.id = {2}, .gen = 1},
+					.to         = NodeID{.low = 1},
+					.altAddress = addrB,
+			}},
 			{"broadcast", BroadcastMessage{.nodeInfo = NodeInfo{.id = {9}, .gen = 1}}},
 	};
 

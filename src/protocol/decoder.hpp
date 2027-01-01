@@ -26,14 +26,11 @@
 
 #include <solace/byteReader.hpp>
 #include <solace/error.hpp>
-#include <solace/memoryView.hpp>
 #include <solace/result.hpp>
-#include <solace/stringView.hpp>
 
 
 namespace tribe {
 
-/// Distinct wrapper so Decoder::readError() can return Result<WireError, Error>.
 struct WireError {
 	Solace::Error value;
 };
@@ -51,12 +48,11 @@ public:
 	[[nodiscard]] Solace::Result<Solace::uint16, Solace::Error>     readUInt16() noexcept;
 	[[nodiscard]] Solace::Result<Solace::uint32, Solace::Error>     readUInt32() noexcept;
 	[[nodiscard]] Solace::Result<Solace::uint64, Solace::Error>     readUInt64() noexcept;
-	[[nodiscard]] Solace::Result<Solace::StringView, Solace::Error> readStringView() noexcept;
-	[[nodiscard]] Solace::Result<Solace::MemoryView, Solace::Error> readMemoryView() noexcept;
 	[[nodiscard]] Solace::Result<NodeID, Solace::Error>             readNodeID() noexcept;
 	[[nodiscard]] Solace::Result<NodeInfo, Solace::Error>           readNodeInfo() noexcept;
 	[[nodiscard]] Solace::Result<Address, Solace::Error>            readAddress() noexcept;
-	[[nodiscard]] Solace::Result<WireError, Solace::Error>          readError() noexcept;
+	/// An empty address is valid here.
+	[[nodiscard]] Solace::Result<Address, Solace::Error>            readOptionalAddress() noexcept;
 	[[nodiscard]] Solace::Result<GossipItem, Solace::Error>         readGossipItem() noexcept;
 	[[nodiscard]] Solace::Result<GossipList, Solace::Error>         readGossipList() noexcept;
 	[[nodiscard]] Solace::Result<PeerSample, Solace::Error>         readPeerSample() noexcept;

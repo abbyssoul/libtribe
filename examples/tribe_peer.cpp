@@ -68,8 +68,8 @@ constexpr std::size_t MaxBatchesInARow  = 4;
 struct PeerConfig {
 	StringView                          configFile{};
 	uint32                              clusterId{1};
-	uint32                              nodeId{1};
-	uint32                              generation{0};  ///< 0 => seed from Unix wall-clock seconds.
+	uint64                              nodeId{1};
+	uint64                              generation{0};  ///< 0 => the time of day in milliseconds.
 	StringView                          bindText{"127.0.0.1:0"};
 	StringView                          clusterSecret{};
 	uint32                              maxPeers{8};
@@ -117,7 +117,7 @@ loadConfigFile(StringView path, std::string& storage, PeerConfig& config) {
 
 	auto const& cfg = *maybeParsed;
 	if (auto v = cfg.getAs<uint32>("cluster-id"); v)       { config.clusterId = *v; }
-	if (auto v = cfg.getAs<uint32>("node-id"); v)          { config.nodeId = *v; }
+	if (auto v = cfg.getAs<uint64>("node-id"); v)          { config.nodeId = *v; }
 	if (auto v = cfg.get("bind"); v)                       { config.bindText = *v; }
 	if (auto v = cfg.get("cluster-secret"); v)             { config.clusterSecret = *v; }
 	if (auto v = cfg.getAs<uint32>("max-peers"); v)        { config.maxPeers = *v; }
@@ -181,12 +181,13 @@ public:
 		, _wantedReceiveBuffer{socketSettings.receiveBufferBytes}
 		, _statsInterval{statsInterval}
 		, _sendLeaveOnStop{sendLeaveOnStop} {
-		auto const rngSeed = (static_cast<uint64>(selfInfo.id.value) << 32U) ^ _boundAddress.port ^ 0x517CC1B727220A95ULL;
+		auto const rngSeed = (selfInfo.id.low << 32U) ^ _boundAddress.port ^ 0x517CC1B727220A95ULL;
 		auto maybeEngine = makeTribeEngine(selfInfo, _boundAddress, settings, rngSeed);
 		if (!maybeEngine) {
 			throw std::runtime_error{"Failed to allocate TribeEngine"};
 		}
 		_engine = maybeEngine.moveResult();
+		_engine.setClock(nowMs(), wallTimeUs() / 1000U);
 
 		for (auto const& seedAddr : initialSeeds) {
 			static_cast<void>(_engine.addBootstrap(seedAddr, nowMs()));
@@ -198,7 +199,7 @@ public:
 	void start() {
 		_log.info("[START] node={} gen={} cluster={} bind={} maxPeers={} targetPeers={} bootstraps={} auth={} "
 				  "receiveBuffer={} sendBuffer={}",
-				  _engine.self().id.value, _engine.self().gen, _clusterId.value, fmt::streamed(_boundAddress),
+				  fmt::streamed(_engine.self().id), _engine.self().gen, _clusterId.value, fmt::streamed(_boundAddress),
 				  _engine.model().params().maxPeers, _engine.model().params().effectiveTargetPeers(),
 				  _engine.bootstraps().size(), _signature ? "hmac-sha256" : "open", _socket.receiveBufferBytes(),
 				  _socket.sendBufferBytes());
@@ -254,9 +255,9 @@ public:
 				}
 				send(*out);
 			}
-			_log.info("[LEAVE] node={} notified={}", _engine.self().id.value, notified);
+			_log.info("[LEAVE] node={} notified={}", fmt::streamed(_engine.self().id), notified);
 		} else {
-			_log.info("[CRASH] node={} exiting without LeaveMessage", _engine.self().id.value);
+			_log.info("[CRASH] node={} exiting without LeaveMessage", fmt::streamed(_engine.self().id));
 		}
 
 		reportStats();
@@ -276,6 +277,13 @@ private:
 		return static_cast<TimestampMs>(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count());
 	}
 
+	/// Microseconds since 1970.
+	static uint64 wallTimeUs() noexcept {
+		auto const now = std::chrono::system_clock::now().time_since_epoch();
+
+		return static_cast<uint64>(std::chrono::duration_cast<std::chrono::microseconds>(now).count());
+	}
+
 	/// Encode a datagram into the batch of the socket. The caller has to flush it.
 	void sendDatagram(SendDatagram const& dir) {
 		if (dir.destination.empty()) {
@@ -284,7 +292,7 @@ private:
 
 		auto          buffer = _socket.nextDatagram();
 		ByteWriter    writer{buffer};
-		MessageWriter msgWriter{writer, _clusterId};
+		MessageWriter msgWriter{writer, _clusterId, wallTimeUs()};
 		if (auto const res = msgWriter.write(dir.message); !res) {
 			_log.warning("Encode failed: {}", fmt::streamed(res.getError()));
 
@@ -307,7 +315,8 @@ private:
 	void reportLosses() {
 		auto const& now     = _socket.counters();
 		auto const  dropped = _socket.kernelDrops().orElse(0U);
-		auto const  node    = _engine.self().id.value;
+		auto const  self    = _engine.self().id;  // streamed() only keeps a reference
+		auto const  node    = fmt::streamed(self);
 		if (dropped != _reportedDrops) {
 			_log.warning("node={} receive buffer full, datagrams lost: {}", node, dropped - _reportedDrops);
 		}
@@ -329,7 +338,7 @@ private:
 		auto const  drops = _socket.kernelDrops();
 		_log.info("[NET] node={} received={} receiveCalls={} receiveErrors={} oversized={} kernelDrops={} sent={} "
 				  "sendCalls={} sendBufferFull={} sendErrors={} lostLogLines={}",
-				  _engine.self().id.value, total.received, total.receiveCalls, total.receiveErrors, total.oversized,
+				  fmt::streamed(_engine.self().id), total.received, total.receiveCalls, total.receiveErrors, total.oversized,
 				  drops ? std::to_string(*drops) : "unknown", total.sent, total.sendCalls, total.sendBufferFull,
 				  total.sendErrors, _log.lostLines());
 	}
@@ -340,11 +349,12 @@ private:
 		auto const& total = stats.counters;
 		_log.info("[STATS] node={} members={} suspects={} seeds={} rumorsWaiting={} tombstones={} lhm={} probes={} "
 				  "probesUnanswered={} probesFailed={} joined={} suspected={} refuted={} died={} left={} released={} "
-				  "selfRefuted={} joinsSentOn={} untrusted={} undecodable={} rumorsDisplaced={} outputLost={}",
-				  _engine.self().id.value, stats.members, stats.suspects, stats.seeds, stats.rumorsWaiting,
+				  "selfRefuted={} joinsSentOn={} untrusted={} fromFuture={} undecodable={} rumorsDisplaced={} outputLost={}",
+				  fmt::streamed(_engine.self().id), stats.members, stats.suspects, stats.seeds, stats.rumorsWaiting,
 				  stats.tombstones, stats.localHealthMultiplier, total.probes, total.probesUnanswered,
 				  total.probesFailed, total.joined, total.suspected, total.refuted, total.died, total.left,
-				  total.released, total.selfRefuted, total.joinsSentOn, total.untrusted, _undecodable,
+				  total.released, total.selfRefuted, total.joinsSentOn, total.untrusted, total.fromFuture,
+				  _undecodable,
 				  total.rumorsDisplaced, total.outputLost);
 	}
 
@@ -364,24 +374,25 @@ private:
 	}
 
 	void logEvents(StepOutput const& out) const {
-		auto const selfId = _engine.self().id.value;
+		auto const self   = _engine.self().id;  // streamed() only keeps a reference
+		auto const selfId = fmt::streamed(self);
 		for (auto const& ev : out.events) {
 			std::visit([selfId, this](auto const& e) {
 				using T = std::decay_t<decltype(e)>;
 				if constexpr (std::is_same_v<T, PeerJoined>) {
-					_log.info("[MEMBER+] node={} peer={} addr={} members={}", selfId, e.node.id.value,
+					_log.info("[MEMBER+] node={} peer={} addr={} members={}", selfId, fmt::streamed(e.node.id),
 							  fmt::streamed(e.address), _engine.model().members().size());
 				} else if constexpr (std::is_same_v<T, PeerSuspected>) {
-					_log.info("[STATE] node={} peer={} Alive->Suspected confirmations={}", selfId, e.node.id.value,
+					_log.info("[STATE] node={} peer={} Alive->Suspected confirmations={}", selfId, fmt::streamed(e.node.id),
 							  e.confirmations);
 				} else if constexpr (std::is_same_v<T, PeerRefuted>) {
-					_log.info("[STATE] node={} peer={} Suspected->Alive gen={}", selfId, e.node.id.value, e.node.gen);
+					_log.info("[STATE] node={} peer={} Suspected->Alive gen={}", selfId, fmt::streamed(e.node.id), e.node.gen);
 				} else if constexpr (std::is_same_v<T, PeerDead>) {
-					_log.info("[STATE] node={} peer={} Suspected->Dead", selfId, e.node.id.value);
+					_log.info("[STATE] node={} peer={} Suspected->Dead", selfId, fmt::streamed(e.node.id));
 				} else if constexpr (std::is_same_v<T, PeerLeft>) {
-					_log.info("[STATE] node={} peer={} Alive->Left", selfId, e.node.id.value);
+					_log.info("[STATE] node={} peer={} Alive->Left", selfId, fmt::streamed(e.node.id));
 				} else if constexpr (std::is_same_v<T, PeerRemoved>) {
-					_log.info("[MEMBER-] node={} peer={} members={}", selfId, e.id.value,
+					_log.info("[MEMBER-] node={} peer={} members={}", selfId, fmt::streamed(e.id),
 							  _engine.model().members().size());
 				} else if constexpr (std::is_same_v<T, SelfRefuted>) {
 					_log.info("[REFUTE] node={} newGen={}", selfId, e.newIncarnation);
@@ -449,6 +460,7 @@ private:
 	void receiveBatches() {
 		for (std::size_t i = 0; i < MaxBatchesInARow; ++i) {
 			auto const now   = nowMs();
+			_engine.setClock(now, wallTimeUs() / 1000U);
 			auto const count = _socket.receive([this, now](Address const& source, MemoryView datagram) {
 				onDatagram(now, source, datagram);
 			});
@@ -485,8 +497,13 @@ private:
 
 		if (std::holds_alternative<ConnectResponseRedirect>(*maybeMsg)) {
 			auto const& redir = std::get<ConnectResponseRedirect>(*maybeMsg);
-			_log.info("[REDIRECT] node={} from={} alt={}", _engine.self().id.value, fmt::streamed(srcAddr),
+			_log.info("[REDIRECT] node={} from={} alt={}", fmt::streamed(_engine.self().id), fmt::streamed(srcAddr),
 					  fmt::streamed(redir.altAddress));
+		}
+
+		if (auto const* rejected = std::get_if<ConnectResponseRejected>(&*maybeMsg);
+			rejected && rejected->reason == JoinRefusal::ClockSkew && trust == SenderTrust::ClusterMember) {
+			_log.warning("{} does not accept this node: the clock here is ahead of the one there", fmt::streamed(srcAddr));
 		}
 
 		auto const out = _engine.onMessage(now, srcAddr, *maybeMsg, trust);
@@ -668,14 +685,13 @@ main(int argc, char const* argv[]) {
 			.allowedRedirect       = config.allowRedirect,
 	};
 
-	auto const startGen = [&config]() noexcept -> uint32 {
+	auto const startGen = [&config]() noexcept -> uint64 {
 		if (config.generation > 0U) {
 			return config.generation;
 		}
-		auto const nowSec = std::chrono::duration_cast<std::chrono::seconds>(
-				std::chrono::system_clock::now().time_since_epoch()).count();
+		auto const sinceEpoch = std::chrono::system_clock::now().time_since_epoch();
 
-		return (nowSec > 0) ? static_cast<uint32>(nowSec) : 1U;
+		return static_cast<uint64>(std::chrono::duration_cast<std::chrono::milliseconds>(sinceEpoch).count());
 	}();
 
 	try {
@@ -688,7 +704,7 @@ main(int argc, char const* argv[]) {
 				*maybeBind,
 				config.socket,
 				settings,
-				NodeInfo{.id = {.value = config.nodeId}, .gen = startGen},
+				NodeInfo{.id = {.low = config.nodeId}, .gen = startGen},
 				config.clusterSecret,
 				std::chrono::milliseconds{config.statsIntervalMs},
 				!config.noLeave,

@@ -29,213 +29,166 @@ using namespace tribe;
 
 namespace /* anonymous */ {
 
+/// Write one field after the other, up to the first that does not fit.
+template <typename... Fields>
 Result<void, Error>
-writeHeader(Encoder& encoder, Gossip::MessageType messageType, GroupID clusterId) noexcept {
-	if (auto res = encoder.write(Gossip::ProtocolVersion); !res) {
-		return res;
-	}
-	if (auto res = encoder.write(static_cast<byte>(messageType)); !res) {
-		return res;
-	}
+writeFields(Encoder& encoder, Fields const&... fields) noexcept {
+	Result<void, Error> result = Ok();
+	static_cast<void>(((result = encoder.write(fields)).isOk() && ...));
 
-	return encoder.write(clusterId.value);
+	return result;
 }
 
 }  // anonymous namespace
 
 
 Result<void, Error>
-MessageWriter::write(BroadcastMessage const& message) noexcept {
+MessageWriter::writeHeader(Gossip::MessageType type, NodeID from, NodeID to) noexcept {
+	constexpr uint8 NotSigned = 0;
+	constexpr uint8 NoFlags   = 0;
+
 	Encoder encode{_writer};
 
-	if (auto res = writeHeader(encode, Gossip::MessageType::Broadcast, _clusterId); !res) {
+	return writeFields(encode, Gossip::ProtocolVersion, static_cast<uint8>(type), NotSigned, NoFlags, _clusterId.value,
+					   from, to, _stamp);
+}
+
+
+Result<void, Error>
+MessageWriter::write(BroadcastMessage const& message) noexcept {
+	Encoder encode{_writer};
+	if (auto res = writeHeader(Gossip::MessageType::Broadcast, message.nodeInfo.id, NodeID{}); !res) {
 		return res;
 	}
 
-	return encode.write(message.nodeInfo);
+	return encode.write(message.nodeInfo.gen);
 }
 
 
 Result<void, Error>
 MessageWriter::write(ConnectRequest const& message) noexcept {
 	Encoder encode{_writer};
+	if (auto res = writeHeader(Gossip::MessageType::JoinReq, message.nodeInfo.id, message.to); !res) {
+		return res;
+	}
+	if (auto res = writeFields(encode, message.nodeInfo.gen, message.token); !res) {
+		return res;
+	}
+	if (auto res = encode.writeOptional(message.address); !res) {
+		return res;
+	}
 
-	if (auto res = writeHeader(encode, Gossip::MessageType::JoinReq, _clusterId); !res) {
-		return res;
-	}
-	if (auto res = encode.write(message.nodeInfo); !res) {
-		return res;
-	}
-	if (auto res = encode.write(message.token); !res) {
-		return res;
-	}
-
-	return encode.write(message.auth);
+	return encode.writeOptional(message.toAddress);
 }
 
 
 Result<void, Error>
 MessageWriter::write(ConnectResponseAck const& message) noexcept {
 	Encoder encode{_writer};
-
-	if (auto res = writeHeader(encode, Gossip::MessageType::JoinAck, _clusterId); !res) {
-		return res;
-	}
-	if (auto res = encode.write(message.token); !res) {
-		return res;
-	}
-	if (auto res = encode.write(message.self); !res) {
-		return res;
-	}
-	if (auto res = encode.write(message.peerCount); !res) {
-		return res;
-	}
-	if (auto res = encode.write(message.capacity); !res) {
+	if (auto res = writeHeader(Gossip::MessageType::JoinAck, message.self.id, message.to); !res) {
 		return res;
 	}
 
-	return encode.write(message.sample);
+	return writeFields(encode, message.token, message.self.gen, message.peerCount, message.capacity, message.sample);
 }
 
 
 Result<void, Error>
 MessageWriter::write(ConnectResponseRedirect const& message) noexcept {
 	Encoder encode{_writer};
-
-	if (auto res = writeHeader(encode, Gossip::MessageType::JoinRedirect, _clusterId); !res) {
-		return res;
-	}
-	if (auto res = encode.write(message.altAddress); !res) {
+	if (auto res = writeHeader(Gossip::MessageType::JoinRedirect, message.from, message.to); !res) {
 		return res;
 	}
 
-	return encode.write(message.reason);
+	return writeFields(encode, message.token, static_cast<uint8>(message.reason), message.altAddress);
 }
 
 
 Result<void, Error>
 MessageWriter::write(ConnectResponseRejected const& message) noexcept {
 	Encoder encode{_writer};
-
-	if (auto res = writeHeader(encode, Gossip::MessageType::JoinNak, _clusterId); !res) {
+	if (auto res = writeHeader(Gossip::MessageType::JoinNak, message.from, message.to); !res) {
 		return res;
 	}
 
-	return encode.write(message.reason);
+	return writeFields(encode, message.token, static_cast<uint8>(message.reason), message.retryAfterMs);
 }
 
 
 Result<void, Error>
 MessageWriter::write(PingMessage const& message) noexcept {
 	Encoder encode{_writer};
-
-	if (auto res = writeHeader(encode, Gossip::MessageType::Ping, _clusterId); !res) {
-		return res;
-	}
-	if (auto res = encode.write(message.seqNo); !res) {
-		return res;
-	}
-	if (auto res = encode.write(message.origin); !res) {
-		return res;
-	}
-	if (auto res = encode.write(message.targetId); !res) {
-		return res;
-	}
-	if (auto res = encode.write(message.gossip); !res) {
+	if (auto res = writeHeader(Gossip::MessageType::Ping, message.origin.id, message.targetId); !res) {
 		return res;
 	}
 
-	return encode.write(message.sample);
+	return writeFields(encode, message.seqNo, message.origin.gen, message.gossip, message.sample);
 }
 
 
 Result<void, Error>
 MessageWriter::write(PingRequestMessage const& message) noexcept {
 	Encoder encode{_writer};
-
-	if (auto res = writeHeader(encode, Gossip::MessageType::PingReq, _clusterId); !res) {
-		return res;
-	}
-	if (auto res = encode.write(message.seqNo); !res) {
-		return res;
-	}
-	if (auto res = encode.write(message.origin); !res) {
-		return res;
-	}
-	if (auto res = encode.write(message.targetId); !res) {
-		return res;
-	}
-	if (auto res = encode.write(message.targetAddress); !res) {
+	if (auto res = writeHeader(Gossip::MessageType::PingReq, message.origin.id, message.to); !res) {
 		return res;
 	}
 
-	return encode.write(message.gossip);
+	return writeFields(encode, message.seqNo, message.origin.gen, message.targetId, message.targetAddress, message.gossip);
 }
 
 
 Result<void, Error>
 MessageWriter::write(AckMessage const& message) noexcept {
 	Encoder encode{_writer};
-
-	if (auto res = writeHeader(encode, Gossip::MessageType::Ack, _clusterId); !res) {
-		return res;
-	}
-	if (auto res = encode.write(message.seqNo); !res) {
-		return res;
-	}
-	if (auto res = encode.write(message.responder); !res) {
-		return res;
-	}
-	if (auto res = encode.write(message.gossip); !res) {
+	if (auto res = writeHeader(Gossip::MessageType::Ack, message.responder.id, message.to); !res) {
 		return res;
 	}
 
-	return encode.write(message.sample);
+	return writeFields(encode, message.seqNo, message.responder.gen, message.gossip, message.sample);
+}
+
+
+Result<void, Error>
+MessageWriter::write(RelayedAckMessage const& message) noexcept {
+	Encoder encode{_writer};
+	if (auto res = writeHeader(Gossip::MessageType::RelayedAck, message.from, message.to); !res) {
+		return res;
+	}
+
+	return writeFields(encode, message.seqNo, message.responder, message.gossip);
 }
 
 
 Result<void, Error>
 MessageWriter::write(NackMessage const& message) noexcept {
 	Encoder encode{_writer};
-
-	if (auto res = writeHeader(encode, Gossip::MessageType::Nack, _clusterId); !res) {
-		return res;
-	}
-	if (auto res = encode.write(message.seqNo); !res) {
+	if (auto res = writeHeader(Gossip::MessageType::Nack, message.from, message.to); !res) {
 		return res;
 	}
 
-	return encode.write(message.targetId);
+	return writeFields(encode, message.seqNo, message.targetId);
 }
 
 
 Result<void, Error>
 MessageWriter::write(LeaveMessage const& message) noexcept {
 	Encoder encode{_writer};
-
-	if (auto res = writeHeader(encode, Gossip::MessageType::Leave, _clusterId); !res) {
-		return res;
-	}
-	if (auto res = encode.write(message.nodeInfo); !res) {
+	if (auto res = writeHeader(Gossip::MessageType::Leave, message.nodeInfo.id, message.to); !res) {
 		return res;
 	}
 
-	return encode.write(message.token);
+	return encode.write(message.nodeInfo.gen);
 }
 
 
 Result<void, Error>
 MessageWriter::write(DisconnectMessage const& message) noexcept {
 	Encoder encode{_writer};
-
-	if (auto res = writeHeader(encode, Gossip::MessageType::Disconnect, _clusterId); !res) {
-		return res;
-	}
-	if (auto res = encode.write(message.nodeInfo); !res) {
+	if (auto res = writeHeader(Gossip::MessageType::Disconnect, message.nodeInfo.id, message.to); !res) {
 		return res;
 	}
 
-	return encode.write(message.altAddress);
+	return writeFields(encode, message.nodeInfo.gen, message.altAddress);
 }
 
 

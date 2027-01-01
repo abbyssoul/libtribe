@@ -32,294 +32,139 @@ using namespace tribe;
 
 namespace /* anonymous */ {
 
+/// Reads the fields of a message one after the other, up to the first that is wrong.
+class FieldReader {
+public:
+	explicit FieldReader(ByteReader& src) noexcept : _decoder{src} {}
+
+	FieldReader& read(uint8& dest) noexcept      { return take(&Decoder::readUInt8, dest); }
+	FieldReader& read(uint32& dest) noexcept     { return take(&Decoder::readUInt32, dest); }
+	FieldReader& read(uint64& dest) noexcept     { return take(&Decoder::readUInt64, dest); }
+	FieldReader& read(NodeID& dest) noexcept     { return take(&Decoder::readNodeID, dest); }
+	FieldReader& read(NodeInfo& dest) noexcept   { return take(&Decoder::readNodeInfo, dest); }
+	FieldReader& read(Address& dest) noexcept    { return take(&Decoder::readAddress, dest); }
+	FieldReader& read(GossipList& dest) noexcept { return take(&Decoder::readGossipList, dest); }
+	FieldReader& read(SampleList& dest) noexcept { return take(&Decoder::readSampleList, dest); }
+	FieldReader& readOptional(Address& dest) noexcept { return take(&Decoder::readOptionalAddress, dest); }
+
+	FieldReader& read(JoinRefusal& dest) noexcept {
+		uint8 value = 0;
+		read(value);
+		dest = static_cast<JoinRefusal>(value);
+
+		return *this;
+	}
+
+	/// @return @p value, or what was wrong with the first bad field.
+	template <typename T, typename V>
+	Result<T, Error> result(V&& value) noexcept {
+		if (!_status) {
+			return _status.moveError();
+		}
+
+		return Ok(T{fwd<V>(value)});
+	}
+
+private:
+	template <typename T>
+	FieldReader& take(Result<T, Error> (Decoder::*readField)() noexcept, T& dest) noexcept {
+		if (_status) {
+			if (auto maybeValue = (_decoder.*readField)(); maybeValue) {
+				dest = maybeValue.moveResult();
+			} else {
+				_status = maybeValue.moveError();
+			}
+		}
+
+		return *this;
+	}
+
+	Decoder             _decoder;
+	Result<void, Error> _status{Ok()};
+};
+
+
+/// @param header Its sender and receiver belong to the message too.
 Result<Message, Error>
-parseJoinRequest(ByteReader& reader) noexcept {
-	Decoder decoder{reader};
+parseBody(Gossip::MessageHeader const& header, ByteReader& src) noexcept {
+	FieldReader reader{src};
 
-	auto maybeInfo = decoder.readNodeInfo();
-	if (!maybeInfo) {
-		return maybeInfo.moveError();
+	switch (header.type) {
+	case Gossip::MessageType::JoinReq: {
+		ConnectRequest message{.nodeInfo = {.id = header.from}, .to = header.to};
+		reader.read(message.nodeInfo.gen).read(message.token);
+		reader.readOptional(message.address).readOptional(message.toAddress);
+
+		return reader.result<Message>(message);
 	}
+	case Gossip::MessageType::JoinAck: {
+		ConnectResponseAck message{.self = {.id = header.from}, .to = header.to};
+		reader.read(message.token).read(message.self.gen).read(message.peerCount).read(message.capacity);
+		reader.read(message.sample);
 
-	auto maybeToken = decoder.readMemoryView();
-	if (!maybeToken) {
-		return maybeToken.moveError();
+		return reader.result<Message>(message);
 	}
+	case Gossip::MessageType::JoinRedirect: {
+		ConnectResponseRedirect message{.from = header.from, .to = header.to};
+		reader.read(message.token).read(message.reason).read(message.altAddress);
 
-	auto maybeAuth = decoder.readMemoryView();
-	if (!maybeAuth) {
-		return maybeAuth.moveError();
+		return reader.result<Message>(message);
 	}
+	case Gossip::MessageType::JoinNak: {
+		ConnectResponseRejected message{.from = header.from, .to = header.to};
+		reader.read(message.token).read(message.reason).read(message.retryAfterMs);
 
-	return Ok(Message{ConnectRequest{.nodeInfo = *maybeInfo, .token = *maybeToken, .auth = *maybeAuth}});
-}
-
-
-Result<Message, Error>
-parseJoinAck(ByteReader& reader) noexcept {
-	Decoder decoder{reader};
-
-	auto maybeToken = decoder.readMemoryView();
-	if (!maybeToken) {
-		return maybeToken.moveError();
+		return reader.result<Message>(message);
 	}
+	case Gossip::MessageType::Ping: {
+		PingMessage message{.origin = {.id = header.from}, .targetId = header.to};
+		reader.read(message.seqNo).read(message.origin.gen).read(message.gossip).read(message.sample);
 
-	auto maybeSelf = decoder.readNodeInfo();
-	if (!maybeSelf) {
-		return maybeSelf.moveError();
+		return reader.result<Message>(message);
 	}
+	case Gossip::MessageType::PingReq: {
+		PingRequestMessage message{.origin = {.id = header.from}, .to = header.to};
+		reader.read(message.seqNo).read(message.origin.gen).read(message.targetId).read(message.targetAddress);
+		reader.read(message.gossip);
 
-	auto maybePeerCount = decoder.readUInt32();
-	if (!maybePeerCount) {
-		return maybePeerCount.moveError();
+		return reader.result<Message>(message);
 	}
+	case Gossip::MessageType::Ack: {
+		AckMessage message{.responder = {.id = header.from}, .to = header.to};
+		reader.read(message.seqNo).read(message.responder.gen).read(message.gossip).read(message.sample);
 
-	auto maybeCapacity = decoder.readUInt32();
-	if (!maybeCapacity) {
-		return maybeCapacity.moveError();
+		return reader.result<Message>(message);
 	}
+	case Gossip::MessageType::RelayedAck: {
+		RelayedAckMessage message{.from = header.from, .to = header.to};
+		reader.read(message.seqNo).read(message.responder).read(message.gossip);
 
-	auto maybeSample = decoder.readSampleList();
-	if (!maybeSample) {
-		return maybeSample.moveError();
+		return reader.result<Message>(message);
 	}
+	case Gossip::MessageType::Nack: {
+		NackMessage message{.from = header.from, .to = header.to};
+		reader.read(message.seqNo).read(message.targetId);
 
-	return Ok(Message{ConnectResponseAck{
-			.token     = *maybeToken,
-			.self      = *maybeSelf,
-			.peerCount = *maybePeerCount,
-			.capacity  = *maybeCapacity,
-			.sample    = maybeSample.moveResult(),
-	}});
-}
-
-
-Result<Message, Error>
-parseJoinRedirect(ByteReader& reader) noexcept {
-	Decoder decoder{reader};
-
-	auto maybeAddr = decoder.readAddress();
-	if (!maybeAddr) {
-		return maybeAddr.moveError();
+		return reader.result<Message>(message);
 	}
+	case Gossip::MessageType::Leave: {
+		LeaveMessage message{.nodeInfo = {.id = header.from}, .to = header.to};
+		reader.read(message.nodeInfo.gen);
 
-	auto maybeReason = decoder.readError();
-	if (!maybeReason) {
-		return maybeReason.moveError();
+		return reader.result<Message>(message);
 	}
+	case Gossip::MessageType::Disconnect: {
+		DisconnectMessage message{.nodeInfo = {.id = header.from}, .to = header.to};
+		reader.read(message.nodeInfo.gen).read(message.altAddress);
 
-	return Ok(Message{ConnectResponseRedirect{.altAddress = *maybeAddr, .reason = (*maybeReason).value}});
-}
-
-
-Result<Message, Error>
-parseConnectRejected(ByteReader& reader) noexcept {
-	Decoder decoder{reader};
-
-	auto maybeReason = decoder.readError();
-	if (!maybeReason) {
-		return maybeReason.moveError();
+		return reader.result<Message>(message);
 	}
+	case Gossip::MessageType::Broadcast: {
+		BroadcastMessage message{.nodeInfo = {.id = header.from}};
+		reader.read(message.nodeInfo.gen);
 
-	return Ok(Message{ConnectResponseRejected{.reason = (*maybeReason).value}});
-}
-
-
-Result<Message, Error>
-parsePingMessage(ByteReader& reader) noexcept {
-	Decoder decoder{reader};
-
-	auto maybeSeq = decoder.readUInt32();
-	if (!maybeSeq) {
-		return maybeSeq.moveError();
+		return reader.result<Message>(message);
 	}
-
-	auto maybeOrigin = decoder.readNodeInfo();
-	if (!maybeOrigin) {
-		return maybeOrigin.moveError();
-	}
-
-	auto maybeTarget = decoder.readNodeID();
-	if (!maybeTarget) {
-		return maybeTarget.moveError();
-	}
-
-	auto maybeGossip = decoder.readGossipList();
-	if (!maybeGossip) {
-		return maybeGossip.moveError();
-	}
-
-	auto maybeSample = decoder.readSampleList();
-	if (!maybeSample) {
-		return maybeSample.moveError();
-	}
-
-	return Ok(Message{PingMessage{
-			.seqNo    = *maybeSeq,
-			.origin   = *maybeOrigin,
-			.targetId = *maybeTarget,
-			.gossip   = maybeGossip.moveResult(),
-			.sample   = maybeSample.moveResult(),
-	}});
-}
-
-
-Result<Message, Error>
-parsePingRequestMessage(ByteReader& reader) noexcept {
-	Decoder decoder{reader};
-
-	auto maybeSeq = decoder.readUInt32();
-	if (!maybeSeq) {
-		return maybeSeq.moveError();
-	}
-
-	auto maybeOrigin = decoder.readNodeInfo();
-	if (!maybeOrigin) {
-		return maybeOrigin.moveError();
-	}
-
-	auto maybeTargetId = decoder.readNodeID();
-	if (!maybeTargetId) {
-		return maybeTargetId.moveError();
-	}
-
-	auto maybeTargetAddr = decoder.readAddress();
-	if (!maybeTargetAddr) {
-		return maybeTargetAddr.moveError();
-	}
-
-	auto maybeGossip = decoder.readGossipList();
-	if (!maybeGossip) {
-		return maybeGossip.moveError();
-	}
-
-	return Ok(Message{PingRequestMessage{
-			.seqNo         = *maybeSeq,
-			.origin        = *maybeOrigin,
-			.targetId      = *maybeTargetId,
-			.targetAddress = *maybeTargetAddr,
-			.gossip        = maybeGossip.moveResult(),
-	}});
-}
-
-
-Result<Message, Error>
-parseAckMessage(ByteReader& reader) noexcept {
-	Decoder decoder{reader};
-
-	auto maybeSeq = decoder.readUInt32();
-	if (!maybeSeq) {
-		return maybeSeq.moveError();
-	}
-
-	auto maybeResponder = decoder.readNodeInfo();
-	if (!maybeResponder) {
-		return maybeResponder.moveError();
-	}
-
-	auto maybeGossip = decoder.readGossipList();
-	if (!maybeGossip) {
-		return maybeGossip.moveError();
-	}
-
-	auto maybeSample = decoder.readSampleList();
-	if (!maybeSample) {
-		return maybeSample.moveError();
-	}
-
-	return Ok(Message{AckMessage{
-			.seqNo     = *maybeSeq,
-			.responder = *maybeResponder,
-			.gossip    = maybeGossip.moveResult(),
-			.sample    = maybeSample.moveResult(),
-	}});
-}
-
-
-Result<Message, Error>
-parseNackMessage(ByteReader& reader) noexcept {
-	Decoder decoder{reader};
-
-	auto maybeSeq = decoder.readUInt32();
-	if (!maybeSeq) {
-		return maybeSeq.moveError();
-	}
-
-	auto maybeTarget = decoder.readNodeID();
-	if (!maybeTarget) {
-		return maybeTarget.moveError();
-	}
-
-	return Ok(Message{NackMessage{
-			.seqNo    = *maybeSeq,
-			.targetId = *maybeTarget,
-	}});
-}
-
-
-Result<Message, Error>
-parseLeaveMessage(ByteReader& reader) noexcept {
-	Decoder decoder{reader};
-
-	auto maybeInfo = decoder.readNodeInfo();
-	if (!maybeInfo) {
-		return maybeInfo.moveError();
-	}
-
-	auto maybeToken = decoder.readMemoryView();
-	if (!maybeToken) {
-		return maybeToken.moveError();
-	}
-
-	return Ok(Message{LeaveMessage{.nodeInfo = *maybeInfo, .token = *maybeToken}});
-}
-
-
-Result<Message, Error>
-parseDisconnectMessage(ByteReader& reader) noexcept {
-	Decoder decoder{reader};
-
-	auto maybeInfo = decoder.readNodeInfo();
-	if (!maybeInfo) {
-		return maybeInfo.moveError();
-	}
-
-	auto maybeAddr = decoder.readAddress();
-	if (!maybeAddr) {
-		return maybeAddr.moveError();
-	}
-
-	return Ok(Message{DisconnectMessage{.nodeInfo = *maybeInfo, .altAddress = *maybeAddr}});
-}
-
-
-Result<Message, Error>
-parseBroadcastMessage(ByteReader& reader) noexcept {
-	Decoder decoder{reader};
-
-	auto maybeInfo = decoder.readNodeInfo();
-	if (!maybeInfo) {
-		return maybeInfo.moveError();
-	}
-
-	return Ok(Message{BroadcastMessage{.nodeInfo = *maybeInfo}});
-}
-
-
-Result<Message, Error>
-parseBody(Gossip::MessageType type, ByteReader& src) noexcept {
-	switch (type) {
-	case Gossip::MessageType::JoinReq:      return parseJoinRequest(src);
-	case Gossip::MessageType::JoinAck:      return parseJoinAck(src);
-	case Gossip::MessageType::JoinRedirect: return parseJoinRedirect(src);
-	case Gossip::MessageType::JoinNak:      return parseConnectRejected(src);
-	case Gossip::MessageType::Ping:         return parsePingMessage(src);
-	case Gossip::MessageType::PingReq:      return parsePingRequestMessage(src);
-	case Gossip::MessageType::Ack:          return parseAckMessage(src);
-	case Gossip::MessageType::Nack:         return parseNackMessage(src);
-	case Gossip::MessageType::Leave:        return parseLeaveMessage(src);
-	case Gossip::MessageType::Disconnect:   return parseDisconnectMessage(src);
-	case Gossip::MessageType::Broadcast:    return parseBroadcastMessage(src);
 	}
 
 	return makeError(TribeError::InvalidMessage, "MessageParser::parse");
@@ -330,51 +175,28 @@ parseBody(Gossip::MessageType type, ByteReader& src) noexcept {
 
 Result<Gossip::MessageHeader, Error>
 MessageParser::parseMessageHeader(ByteReader& src) const noexcept {
+	// A short datagram of another version is still one of another version.
+	if (src.remaining() > 0 && src.viewRemaining()[0] != Gossip::ProtocolVersion) {
+		return makeError(TribeError::UnsupportedVersion, "MessageParser::parseMessageHeader");
+	}
 	if (src.remaining() < Gossip::headerSize()) {
 		return makeError(TribeError::TruncatedMessage, "MessageParser::parseMessageHeader");
 	}
 
-	Decoder decoder{src};
+	Gossip::MessageHeader header{};
+	uint8                 type  = 0;
+	uint8                 flags = 0;
+	FieldReader           reader{src};
+	reader.read(header.version).read(type).read(header.key).read(flags).read(header.clusterId.value);
+	reader.read(header.from).read(header.to).read(header.stamp);
 
-	auto maybeVersion = decoder.readUInt8();
-	if (!maybeVersion) {
-		return maybeVersion.moveError();
+	// A later version gives the flags a meaning, which this one would miss.
+	if (flags != 0) {
+		return makeError(TribeError::InvalidMessage, "MessageParser::parseMessageHeader");
 	}
-	if (*maybeVersion != Gossip::ProtocolVersion) {
-		return makeError(TribeError::UnsupportedVersion, "MessageParser::parseMessageHeader");
-	}
+	header.type = static_cast<Gossip::MessageType>(type);
 
-	auto maybeBytecode = decoder.readUInt8();
-	if (!maybeBytecode) {
-		return maybeBytecode.moveError();
-	}
-
-	auto maybeClusterId = decoder.readUInt32();
-	if (!maybeClusterId) {
-		return maybeClusterId.moveError();
-	}
-
-	auto const type = static_cast<Gossip::MessageType>(*maybeBytecode);
-	switch (type) {
-	case Gossip::MessageType::JoinReq:
-	case Gossip::MessageType::JoinAck:
-	case Gossip::MessageType::JoinRedirect:
-	case Gossip::MessageType::JoinNak:
-	case Gossip::MessageType::Ping:
-	case Gossip::MessageType::PingReq:
-	case Gossip::MessageType::Ack:
-	case Gossip::MessageType::Nack:
-	case Gossip::MessageType::Leave:
-	case Gossip::MessageType::Disconnect:
-	case Gossip::MessageType::Broadcast:
-		return Ok(Gossip::MessageHeader{
-				.version   = *maybeVersion,
-				.type      = type,
-				.clusterId = GroupID{.value = *maybeClusterId},
-		});
-	}
-
-	return makeError(TribeError::InvalidMessage, "MessageParser::parseMessageHeader");
+	return reader.result<Gossip::MessageHeader>(header);
 }
 
 
@@ -385,15 +207,12 @@ MessageParser::parseEnvelope(ByteReader& src) const noexcept {
 		return maybeHeader.moveError();
 	}
 
-	auto maybeMsg = parseBody((*maybeHeader).type, src);
+	auto maybeMsg = parseBody(*maybeHeader, src);
 	if (!maybeMsg) {
 		return maybeMsg.moveError();
 	}
 
-	return Ok(Envelope{
-			.clusterId = (*maybeHeader).clusterId,
-			.message   = maybeMsg.moveResult(),
-	});
+	return Ok(Envelope{.header = *maybeHeader, .message = maybeMsg.moveResult()});
 }
 
 
@@ -404,7 +223,7 @@ MessageParser::parse(ByteReader& src, GroupID expectedCluster) const noexcept {
 		return maybeEnv.moveError();
 	}
 
-	if ((*maybeEnv).clusterId != expectedCluster) {
+	if ((*maybeEnv).header.clusterId != expectedCluster) {
 		return makeError(TribeError::ClusterMismatch, "MessageParser::parse");
 	}
 

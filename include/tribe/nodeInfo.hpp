@@ -31,11 +31,13 @@
 namespace tribe {
 
 /**
- * Unique identifier of a node within a cluster / group.
+ * Unique identifier of a node within a cluster / group: 128 bits, chosen at random by the node itself.
+ * 0 stands for "not known" or "anybody", and is not the id of a node.
  * @note The identifier need not be unique across separate clusters.
  */
 struct NodeID {
-	Solace::uint32 value{};
+	Solace::uint64 low{};
+	Solace::uint64 high{};
 
 	constexpr bool operator== (NodeID const&) const noexcept = default;
 };
@@ -52,7 +54,9 @@ struct GroupID {
  */
 struct NodeInfo {
 	NodeID		   id{};   ///< Node identifier within the cluster.
-	Solace::uint32 gen{};  ///< Monotonically increasing generation / incarnation counter.
+	/// Generation / incarnation. It begins with the time when the node started, in milliseconds since 1970, and only the
+	/// node itself raises it. One that lies in the future can not be true, see TribeEngine::setClock().
+	Solace::uint64 gen{};
 
 	constexpr bool operator== (NodeInfo const&) const noexcept = default;
 };
@@ -79,7 +83,7 @@ namespace std {
 template <>
 struct hash<tribe::NodeID> {
 	size_t operator() (tribe::NodeID const& value) const noexcept {
-		return std::hash<Solace::uint32>{}(value.value);
+		return std::hash<Solace::uint64>{}(value.low ^ value.high);
 	}
 };
 

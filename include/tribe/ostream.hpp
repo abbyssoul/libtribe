@@ -24,6 +24,7 @@
 
 #include "tribe/networkAddress.hpp"
 #include "tribe/nodeInfo.hpp"
+#include "tribe/protocol/gossip.hpp"
 #include "tribe/tribeModel.hpp"
 
 #include <ostream>
@@ -34,6 +35,7 @@ namespace tribe {
 std::ostream& operator<< (std::ostream& ostr, Address const& address);
 std::ostream& operator<< (std::ostream& ostr, NodeID nodeId);
 std::ostream& operator<< (std::ostream& ostr, NodeInfo node);
+std::ostream& operator<< (std::ostream& ostr, JoinRefusal reason);
 std::ostream& operator<< (std::ostream& ostr, Peer const& peer);
 
 }  // End of namespace tribe

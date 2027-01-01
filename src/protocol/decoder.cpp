@@ -74,56 +74,19 @@ Decoder::readUInt64() noexcept {
 }
 
 
-Result<StringView, Error>
-Decoder::readStringView() noexcept {
-	auto maybeLen = readUInt16();
-	if (!maybeLen) {
-		return maybeLen.moveError();
-	}
-
-	auto const dataSize = *maybeLen;
-	if (dataSize > _src.remaining()) {
-		return makeError(TribeError::TruncatedMessage, "Decoder::readStringView");
-	}
-
-	auto const bytes = _src.viewRemaining().slice(0, dataSize);
-	if (auto const res = _src.advance(dataSize); !res) {
-		return makeError(TribeError::TruncatedMessage, "Decoder::readStringView");
-	}
-
-	return Ok(StringView{reinterpret_cast<char const*>(bytes.dataAddress()), dataSize});
-}
-
-
-Result<MemoryView, Error>
-Decoder::readMemoryView() noexcept {
-	auto maybeLen = readUInt16();
-	if (!maybeLen) {
-		return maybeLen.moveError();
-	}
-
-	auto const dataSize = *maybeLen;
-	if (dataSize > _src.remaining()) {
-		return makeError(TribeError::TruncatedMessage, "Decoder::readMemoryView");
-	}
-
-	auto const data = _src.viewRemaining().slice(0, dataSize);
-	if (auto const res = _src.advance(dataSize); !res) {
-		return makeError(TribeError::TruncatedMessage, "Decoder::readMemoryView");
-	}
-
-	return Ok(data);
-}
-
-
 Result<NodeID, Error>
 Decoder::readNodeID() noexcept {
-	auto maybeId = readUInt32();
-	if (!maybeId) {
-		return maybeId.moveError();
+	auto maybeLow = readUInt64();
+	if (!maybeLow) {
+		return maybeLow.moveError();
 	}
 
-	return Ok(NodeID{.value = *maybeId});
+	auto maybeHigh = readUInt64();
+	if (!maybeHigh) {
+		return maybeHigh.moveError();
+	}
+
+	return Ok(NodeID{.low = *maybeLow, .high = *maybeHigh});
 }
 
 
@@ -134,7 +97,7 @@ Decoder::readNodeInfo() noexcept {
 		return maybeId.moveError();
 	}
 
-	auto maybeGen = readUInt32();
+	auto maybeGen = readUInt64();
 	if (!maybeGen) {
 		return maybeGen.moveError();
 	}
@@ -145,6 +108,17 @@ Decoder::readNodeInfo() noexcept {
 
 Result<Address, Error>
 Decoder::readAddress() noexcept {
+	auto maybeAddress = readOptionalAddress();
+	if (maybeAddress && (*maybeAddress).empty()) {
+		return makeError(TribeError::InvalidAddress, "Decoder::readAddress");
+	}
+
+	return maybeAddress;
+}
+
+
+Result<Address, Error>
+Decoder::readOptionalAddress() noexcept {
 	auto maybeFamily = readUInt8();
 	if (!maybeFamily) {
 		return maybeFamily.moveError();
@@ -179,31 +153,10 @@ Decoder::readAddress() noexcept {
 		return Ok(addr);
 	}
 	case AddressFamily::Unspecified:
-		break;
+		return Ok(Address{});
 	}
 
 	return makeError(TribeError::InvalidAddress, "Decoder::readAddress");
-}
-
-
-Result<WireError, Error>
-Decoder::readError() noexcept {
-	auto maybeDomain = readUInt64();
-	if (!maybeDomain) {
-		return maybeDomain.moveError();
-	}
-
-	auto maybeCode = readUInt64();
-	if (!maybeCode) {
-		return maybeCode.moveError();
-	}
-
-	auto maybeTag = readStringView();
-	if (!maybeTag) {
-		return maybeTag.moveError();
-	}
-
-	return Ok(WireError{Error{static_cast<AtomValue>(*maybeDomain), static_cast<int>(*maybeCode), *maybeTag}});
 }
 
 
@@ -230,32 +183,25 @@ Decoder::readGossipItem() noexcept {
 		return maybeNode.moveError();
 	}
 
-	auto maybeFrom = readNodeID();
-	if (!maybeFrom) {
-		return maybeFrom.moveError();
-	}
-
-	auto maybeHasAddr = readUInt8();
-	if (!maybeHasAddr) {
-		return maybeHasAddr.moveError();
-	}
-
-	Address addr{};
-	if (*maybeHasAddr == 1) {
-		auto maybeAddr = readAddress();
-		if (!maybeAddr) {
-			return maybeAddr.moveError();
+	NodeID from{};
+	if (isReporterSent(kind)) {
+		auto maybeFrom = readNodeID();
+		if (!maybeFrom) {
+			return maybeFrom.moveError();
 		}
-		addr = *maybeAddr;
-	} else if (*maybeHasAddr != 0) {
-		return makeError(TribeError::InvalidMessage, "Decoder::readGossipItem");
+		from = *maybeFrom;
+	}
+
+	auto maybeAddr = readOptionalAddress();
+	if (!maybeAddr) {
+		return maybeAddr.moveError();
 	}
 
 	return Ok(GossipItem{
 			.kind    = kind,
 			.node    = *maybeNode,
-			.from    = *maybeFrom,
-			.address = addr,
+			.from    = from,
+			.address = *maybeAddr,
 	});
 }
 

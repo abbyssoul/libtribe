@@ -195,8 +195,8 @@ public:
 			}
 			for (auto const& m : n.engine.model().members()) {
 				if (!TribeModel::isDead(m.peer)) {
-					adj[n.id].push_back(m.id.value);
-					adj[m.id.value].push_back(n.id);
+					adj[n.id].push_back(m.id.low);
+					adj[m.id.low].push_back(n.id);
 				}
 			}
 		}
@@ -308,8 +308,8 @@ TEST(TestSimulator, asymmetricPartitionSavedByIndirectPingReq) {
 
 	EXPECT_EQ(0U, n1.deadEvents);
 	EXPECT_EQ(0U, n3.deadEvents);
-	ASSERT_TRUE(n1.engine.model().findMember(NodeID{.value = 3}).isSome());
-	EXPECT_EQ(Peer::State::Alive, (*n1.engine.model().findMember(NodeID{.value = 3})).liveness.state);
+	ASSERT_TRUE(n1.engine.model().findMember(NodeID{.low = 3}).isSome());
+	EXPECT_EQ(Peer::State::Alive, (*n1.engine.model().findMember(NodeID{.low = 3})).liveness.state);
 }
 
 
@@ -345,8 +345,8 @@ TEST(TestSimulator, lifeguardLhmAndBuddyRefutationSurviveTemporaryPause) {
 	EXPECT_GT(n3.engine.self().gen, 1U);
 	EXPECT_EQ(0U, n1.deadEvents);
 	EXPECT_EQ(0U, n2.deadEvents);
-	ASSERT_TRUE(n1.engine.model().findMember(NodeID{.value = 3}).isSome());
-	EXPECT_EQ(Peer::State::Alive, (*n1.engine.model().findMember(NodeID{.value = 3})).liveness.state);
+	ASSERT_TRUE(n1.engine.model().findMember(NodeID{.low = 3}).isSome());
+	EXPECT_EQ(Peer::State::Alive, (*n1.engine.model().findMember(NodeID{.low = 3})).liveness.state);
 }
 
 
@@ -376,10 +376,11 @@ TEST(TestSimulator, thirtyNodePartialViewFormsConnectedOverlayAndSelfHealsAfterC
 	auto const&           seed0     = sim.addNode(1, cfg, 1001);
 	auto const            seedAddr  = seed0.addr;
 
-	// All 29 other nodes know ONLY the single bootstrap seed (node 1).
+	// All 29 other nodes know ONLY node 1. As a seed they would forget it after some tries, and one of five clusters had a
+	// node that stayed alone.
 	for (uint32 id = 2; id <= NodeCount; ++id) {
 		auto& n = sim.addNode(id, cfg, 1000ULL + id * 17ULL);
-		ASSERT_TRUE(n.engine.addSeed(seedAddr, 0).isOk());
+		ASSERT_TRUE(n.engine.addBootstrap(seedAddr, 0).isOk());
 	}
 
 	sim.runUntil(12000);
@@ -404,7 +405,7 @@ TEST(TestSimulator, thirtyNodePartialViewFormsConnectedOverlayAndSelfHealsAfterC
 		auto const& m = sim.node(i).engine.model();
 		EXPECT_LE(m.members().size(), cfg.maxPeers);
 		for (uint32 crashedId = 25; crashedId <= NodeCount; ++crashedId) {
-			EXPECT_TRUE(m.findMember(NodeID{.value = crashedId}).isNone())
+			EXPECT_TRUE(m.findMember(NodeID{.low = crashedId}).isNone())
 					<< "Survivor " << sim.node(i).id << " still holds crashed peer " << crashedId;
 		}
 	}
@@ -443,8 +444,8 @@ TEST(TestSimulator, rollingRestartsWithResetGenHealMaroonedNodeViaPersistentBoot
 	// with NO seeds and reset gen=1!
 	sim.restartNode(0, cfg, /*startGen=*/1, 1001, /*sendLeave=*/true);
 	sim.runUntil(2200);
-	EXPECT_TRUE(n2.engine.model().findMember(NodeID{.value = 1}).isNone());
-	EXPECT_TRUE(n3.engine.model().findMember(NodeID{.value = 1}).isNone());
+	EXPECT_TRUE(n2.engine.model().findMember(NodeID{.low = 1}).isNone());
+	EXPECT_TRUE(n3.engine.model().findMember(NodeID{.low = 1}).isNone());
 
 	// Persistent bootstraps on nodes 2 & 3 automatically rediscover node 1, trigger tombstone
 	// incarnation catch-up (bumping node 1 gen > 1), and reform the 3-node triangle well before 30s!
@@ -517,7 +518,7 @@ TEST(TestSimulator, newsOfDeathsEndsOnceEverybodyHasHeard) {
 
 	for (std::size_t i = 0; i < NodeCount - 1; ++i) {
 		auto const& engine = sim.node(i).engine;
-		EXPECT_TRUE(engine.model().findMember(NodeID{.value = NodeCount}).isNone());
+		EXPECT_TRUE(engine.model().findMember(NodeID{.low = NodeCount}).isNone());
 		EXPECT_TRUE(engine.gossipQueue().empty()) << "node " << sim.node(i).id << " still spreads old news";
 		EXPECT_TRUE(engine.tombstones().empty()) << "node " << sim.node(i).id << " was told again and again";
 	}

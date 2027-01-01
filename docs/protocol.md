@@ -1,4 +1,4 @@
-# libtribe Protocol Specification (v1)
+# libtribe Protocol Specification (v2)
 
 This document specifies the **Partial-View SWIM + Lifeguard** group membership and failure detection protocol
 implemented by `libtribe`.
@@ -110,10 +110,25 @@ Views of 4 peers or fewer are too small: some clusters of 16 to 30 nodes are in 
 
 Each node is identified by `NodeInfo`:
 
-- `id` (`NodeID`, `uint32`): logical identifier of the node (`0` is reserved / wildcard target).
-- `gen` (`uint32`): monotonically increasing **incarnation number** owned solely by the node itself.
+- `id` (`NodeID`, 128 bits): identifier that the node chose for itself (`0` stands for a receiver that is not known). Choose it
+  at random: with so many bits, two nodes never get the same one by chance.
+- `gen` (`uint64`): monotonically increasing **incarnation number** owned solely by the node itself. It starts as the time
+  of day in milliseconds since 1970.
 
 Only the node itself may increment its own `gen`. Higher `gen` always supersedes lower `gen` for the same `NodeID`.
+
+**A `gen` that lies in the future is ignored.** More than `maxClockSkewMs` (15 s) ahead of the own clock, it can not be true. A
+message whose sender claims one is ignored as a whole, and so is each rumor, sample and relayed answer with one. Otherwise a
+single wrong claim with a very high `gen` would leave its victim none to refute it with. The worst claim that is still
+believed is 15 s ahead. The victim goes one further, and is believed as soon as the time has come.
+
+- The application tells the time with `TribeEngine::setClock()`. Without it, only the highest possible `gen` is ignored.
+- A newcomer from the future gets `Rejected` with `ClockSkew`. It can join when its `gen` has become true, without a restart.
+- A node without peers whose clock was set back takes a new `gen`. With peers it keeps its own, as they ignore a lower one.
+- **Keep clocks within 15 s of each other.** If they differ by more, a young node is ignored by some and not by others, and
+  healthy nodes are declared dead until time has caught up: see
+  [what was measured](proposals/wire-version-2.md#after-step-2).
+
 For equal `gen`, state precedence is strictly ordered:
 
 ```
@@ -173,7 +188,7 @@ the `Suspect` item, and nobody waits for its `Ack`: a healthy peer answers with 
    `targetId` and **`targetAddress`**. Carrying `targetAddress` is essential in a partial-view overlay because a
    chosen relay may not have `T` in its own active view.
 3. **Relay forwarding & `Nack`**: Each relay sends a `PingMessage` to `targetAddress` and tracks a `PendingRelay`.
-   - If `T` replies with `AckMessage`, the relay forwards an `AckMessage` back to the originator.
+   - If `T` replies with `AckMessage`, the relay tells the originator with a `RelayedAckMessage`.
    - If `T` does not reply before the relay's `effectiveAckTimeoutMs()`, the relay sends an explicit **`NackMessage`**
      back to the originator.
 4. **End of indirect phase**: If no `AckMessage` arrives by the indirect deadline, the originator marks `T` as
@@ -330,56 +345,64 @@ altering `A`'s worldview**:
 
 ---
 
-## 5. Wire Protocol (Version 1)
+## 5. Wire Protocol (Version 2)
 
 All protocol messages are framed inside a single datagram with a maximum payload budget of
 **`Gossip::MaxMessageSize = 1200` bytes** (safe under standard IPv4 and IPv6 path MTUs without UDP fragmentation).
 All multi-byte integers are encoded in **little-endian byte order**. Only the octets of an IP address are in network order.
 
-### 5.1 Common 6-Byte Header
+This is the format of the [proposal for version 2](proposals/wire-version-2.md). Its rules for stamps, tokens and addresses
+are not checked yet.
 
-Every datagram begins with a fixed 6-byte header (`MessageHeader`):
+### 5.1 Common 48-Byte Header
 
-```
- 0               1               2               3               4               5
-+---------------+---------------+---------------+---------------+---------------+---------------+
-|  version (1B) |   type (1B)   |                     clusterId (4B, uint32)                    |
-+---------------+---------------+---------------+---------------+---------------+---------------+
-```
+| Offset | Field | Size | |
+| ---: | :--- | ---: | :--- |
+| 0 | `version` | 1 | `Gossip::ProtocolVersion` (`2`). Any other value returns `TribeError::UnsupportedVersion` |
+| 1 | `type` | 1 | Message type code (`Gossip::MessageType`). Unknown codes return `TribeError::InvalidMessage` |
+| 2 | `key` | 1 | Number of the secret that signed the message. Always 0 for now: not said |
+| 3 | `flags` | 1 | 0. Anything else returns `TribeError::InvalidMessage`, as a later version gives it a meaning |
+| 4 | `clusterId` | 4 | Cluster group identifier (`GroupID`). `MessageParser::parse(src, expectedCluster)` returns `TribeError::ClusterMismatch` for another one |
+| 8 | `from` | 16 | The sender |
+| 24 | `to` | 16 | The receiver, or 0 if the sender does not know its id: in a `ConnectRequest`, a `Broadcast` and the check of an entry point |
+| 40 | `stamp` | 8 | When it was sent: microseconds since 1970, or 0 if the sender does not tell |
 
-- `version`: must equal `Gossip::ProtocolVersion` (`1`). Any other value returns `TribeError::UnsupportedVersion`.
-- `type`: message type code (`Gossip::MessageType`, `0x01`..`0x0A` and `0xFA`). Unknown codes return `TribeError::InvalidMessage`.
-- `clusterId`: 32-bit cluster group identifier (`GroupID`). When `MessageParser::parse(src, expectedCluster)` is
-  supplied a non-zero `expectedCluster`, mismatches return `TribeError::ClusterMismatch` before parsing the payload.
+The ids in the header are part of each message, and are not repeated in its fields.
 
 ### 5.2 Primitive Encodings
 
-- **`NodeInfo`** (8 bytes): `id[4]` (`uint32`) + `gen[4]` (`uint32`).
-- **`Address`**: `family[1]` (`4` = IPv4, `6` = IPv6; an empty address is not valid) + `port[2]` (`uint16`) + `addr[4 or 16]`.
-- **`Bytes` (`token`, `auth`, `etag`)**: `len[2]` (`uint16`) + `data[len]`. A `ConnectRequest` with a `token` above
-  `Gossip::MaxTokenSize` (256 bytes) is ignored: the answer repeats it, and would not fit into a datagram.
-- **`Error`**: `domain[8]` (`uint64`) + `code[8]` (`uint64`) + `tag[Bytes]`.
-- **`GossipItem`**: `kind[1]` (`1=Alive, 2=Suspect, 3=Dead, 4=Left`) + `node[NodeInfo]` + `from[4]` (`NodeID`) +
-  `address[Address]`.
+- **`NodeID`** (16 bytes): `low[8]` + `high[8]`. **`NodeInfo`** (24 bytes): `id[NodeID]` + `gen[8]` (`uint64`).
+- **`Address`**: `family[1]` (`4` = IPv4, `6` = IPv6) + `port[2]` (`uint16`) + `addr[4 or 16]`.
+- **`Address?`**: the same, or only `family[1]` = `0` for no address.
+- **`token`**: 8 bytes. An answer repeats the one of the `ConnectRequest`.
+- **`reason`**: 1 byte (`JoinRefusal`): `1=Unauthorized, 2=Overloaded, 3=Forbidden,
+  4=ClockSkew`. Others may follow.
+- **`GossipItem`**: `kind[1]` (`1=Alive, 2=Suspect, 3=Dead, 4=Left`) + `node[NodeInfo]` + `from[NodeID]` + `address[Address?]`.
+  `from` tells who reports it, and is only there for `Suspect` and `Dead`.
 - **`GossipList`**: `count[1]` (`<= 8`) + `count * GossipItem`.
-- **`PeerSample`**: `node[NodeInfo]` + `address[Address]` + `age[2]` (`uint16`).
+- **`PeerSample`**: `node[NodeInfo]` + `age[2]` (`uint16`) + `address[Address]`.
 - **`SampleList`**: `count[1]` (`<= 4`) + `count * PeerSample`.
+
+**More bytes after the last field are ignored.** So a field can be added at the end without a new version.
 
 ### 5.3 Message Types
 
-| Type | Code | Payload Fields (after 6-byte header) | Purpose |
+| Type | Code | Fields after the header | Purpose |
 | :--- | :--- | :--- | :--- |
-| `ConnectRequest` | `0x01` | `nodeInfo[NodeInfo]`, `token[Bytes]`, `auth[Bytes]` | Explicit request to join receiver's active view |
-| `ConnectResponseAck` | `0x02` | `token[Bytes]`, `self[NodeInfo]`, `peerCount[4]`, `capacity[4]`, `sample[SampleList]` | Join accepted; echoes `token` + peer sample |
-| `ConnectResponseRedirect` | `0x03` | `altAddress[Address]`, `reason[Error]` | Receiver at capacity; suggests healthier/less-loaded peer |
-| `ConnectResponseRejected` | `0x04` | `reason[Error]` | Join rejected with structured error |
-| `Ping` | `0x05` | `seqNo[4]`, `origin[NodeInfo]`, `targetId[4]`, `gossip[GossipList]`, `sample[SampleList]` | Direct liveness probe + piggybacked gossip & peer samples |
-| `PingRequest` | `0x06` | `seqNo[4]`, `origin[NodeInfo]`, `targetId[4]`, `targetAddress[Address]`, `gossip[GossipList]` | Indirect probe request routed via relay to `targetAddress` |
-| `Ack` | `0x07` | `seqNo[4]`, `responder[NodeInfo]`, `gossip[GossipList]`, `sample[SampleList]` | Probe acknowledgement + piggybacked gossip & peer samples |
-| `Nack` | `0x08` | `seqNo[4]`, `targetId[4]` | Lifeguard negative ack when relay's probe to target timed out |
-| `Leave` | `0x09` | `nodeInfo[NodeInfo]`, `token[Bytes]` | Graceful voluntary departure notification |
-| `Disconnect` | `0x0A` | `nodeInfo[NodeInfo]`, `altAddress[Address]` | Sender made room for `altAddress` and no longer tracks the receiver |
-| `Broadcast` | `0xFA` | `nodeInfo[NodeInfo]` | Optional LAN discovery seed announcement |
+| `ConnectRequest` | `0x01` | `gen[8]`, `token[8]`, `address[Address?]`, `toAddress[Address?]` | Explicit request to join receiver's active view. `address` is where others reach the sender, `toAddress` where the request was sent |
+| `ConnectResponseAck` | `0x02` | `token[8]`, `gen[8]`, `peerCount[4]`, `capacity[4]`, `sample[SampleList]` | Join accepted, with a peer sample |
+| `ConnectResponseRedirect` | `0x03` | `token[8]`, `reason[1]`, `altAddress[Address]` | Receiver at capacity: suggests another peer |
+| `ConnectResponseRejected` | `0x04` | `token[8]`, `reason[1]`, `retryAfterMs[4]` | Join rejected. `retryAfterMs` is 0 for now: not said |
+| `Ping` | `0x05` | `seqNo[4]`, `gen[8]`, `gossip[GossipList]`, `sample[SampleList]` | Direct liveness probe + piggybacked gossip & peer samples |
+| `PingRequest` | `0x06` | `seqNo[4]`, `gen[8]`, `targetId[NodeID]`, `targetAddress[Address]`, `gossip[GossipList]` | Asks a helper to probe `targetId` at `targetAddress` |
+| `Ack` | `0x07` | `seqNo[4]`, `gen[8]`, `gossip[GossipList]`, `sample[SampleList]` | Probe acknowledgement + piggybacked gossip & peer samples |
+| `Nack` | `0x08` | `seqNo[4]`, `targetId[NodeID]` | Lifeguard negative ack when relay's probe to target timed out |
+| `Leave` | `0x09` | `gen[8]` | Graceful voluntary departure of the sender |
+| `Disconnect` | `0x0A` | `gen[8]`, `altAddress[Address]` | Sender made room for `altAddress` and no longer tracks the receiver |
+| `RelayedAck` | `0x0B` | `seqNo[4]`, `responder[NodeInfo]`, `gossip[GossipList]` | A helper tells that `responder` has answered its probe |
+| `Broadcast` | `0xFA` | `gen[8]` | Optional LAN discovery seed announcement |
+
+`gen` is the incarnation of the sender.
 
 ---
 
@@ -388,7 +411,8 @@ Every datagram begins with a fixed 6-byte header (`MessageHeader`):
 A driver integrates `TribeEngine` using a single wakeup timer and a single datagram receive handler:
 
 1. Construct the engine once with `makeTribeEngine(memManager, selfInfo, selfAddr, settings, rngSeed)`.
-2. Register the entry points with `engine.addBootstrap(address, nowMs)`.
+2. Tell the time with `engine.setClock(nowMs, wallMs)`, now and with each batch of datagrams, and register the entry points with
+   `engine.addBootstrap(address, nowMs)`.
 3. On each received datagram:
    - Verify transport framing / HMAC (if configured) to obtain `SenderTrust` and inner payload.
    - Parse the payload with `MessageParser::parse(reader, clusterId)`.
@@ -431,5 +455,6 @@ suspect it. Each peer makes about 55 series, so let only some peers of a large c
 | `selfRefuted` | How often others suspected this node. If it grows, this node or its network is too slow |
 | `joinsSentOn` | Newcomers that were sent to another node, or turned away |
 | `untrusted` | Messages without proof that the sender belongs to the cluster |
+| `fromFuture` | Claims that were ignored, as their `gen` lies in the future. If it grows, a clock is wrong, here or elsewhere |
 | `rumorsDisplaced` | Rumors that made room for newer ones too early. If it grows, raise `maxGossipEntries` |
 | `outputLost` | Output that did not fit into a step. Anything but 0 is a fault of the engine: please report it |

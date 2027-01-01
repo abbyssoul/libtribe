@@ -91,7 +91,9 @@ spreadBits(uint32 value) noexcept {
 
 constexpr uint32
 hashOf(NodeID id) noexcept {
-	return spreadBits(id.value);
+	auto const mixed = id.low ^ id.high;
+
+	return spreadBits(static_cast<uint32>(mixed ^ (mixed >> 32U)));
 }
 
 uint32
@@ -102,19 +104,6 @@ hashOf(Address const& address) noexcept {
 }
 
 }  // anonymous namespace
-
-
-SeedToken
-makeSeedToken(UUID const& uuid) noexcept {
-	SeedToken token{};
-	auto const src = uuid.view();
-	auto const len = (src.size() < SeedToken::Size) ? src.size() : SeedToken::Size;
-	for (std::size_t i = 0; i < len; ++i) {
-		token.bytes[i] = src[i];
-	}
-
-	return token;
-}
 
 
 Optional<uint32>
@@ -221,9 +210,9 @@ TribeModel::findSeed(Address const& address) noexcept {
 
 
 Optional<Address>
-TribeModel::findSeedByToken(MemoryView token) const noexcept {
+TribeModel::findSeedByToken(SeedToken token) const noexcept {
 	for (auto const& entry : _seeds) {
-		if (entry.seed.token.view() == token) {
+		if (entry.seed.token == token) {
 			return entry.address;
 		}
 	}
@@ -523,7 +512,7 @@ TribeModel::updatePeerAddress(NodeInfo nodeInfo, Address const& newAddress) noex
 
 
 void
-TribeModel::updatePeerGeneration(NodeID peerId, uint32 gen, uint16 ttl, TimestampMs nowMs) noexcept {
+TribeModel::updatePeerGeneration(NodeID peerId, uint64 gen, uint16 ttl, TimestampMs nowMs) noexcept {
 	auto maybePeer = findMember(peerId);
 	if (!maybePeer) {
 		return;

@@ -24,9 +24,6 @@
 
 #include <solace/utils.hpp>
 
-#include <limits>
-
-
 using namespace Solace;
 
 
@@ -73,46 +70,12 @@ Encoder::write(uint64 value) noexcept {
 
 
 Result<void, Error>
-Encoder::write(StringView data) noexcept {
-	auto const len = narrow_cast<Gossip::size_type>(data.size());
-	if (auto res = write(len); !res) {
-		return res;
-	}
-
-	if (!data.empty()) {
-		if (auto res = _dest.write(data.view()); !res) {
-			return makeError(TribeError::BufferOverflow, "Encoder::write(StringView)");
-		}
-	}
-
-	return Ok();
-}
-
-
-Result<void, Error>
-Encoder::write(MemoryView data) noexcept {
-	if (data.size() > std::numeric_limits<Gossip::size_type>::max()) {
-		return makeError(TribeError::BufferOverflow, "Encoder::write(MemoryView)");
-	}
-
-	auto const len = narrow_cast<Gossip::size_type>(data.size());
-	if (auto res = write(len); !res) {
-		return res;
-	}
-
-	if (!data.empty()) {
-		if (auto res = _dest.write(data); !res) {
-			return makeError(TribeError::BufferOverflow, "Encoder::write(MemoryView)");
-		}
-	}
-
-	return Ok();
-}
-
-
-Result<void, Error>
 Encoder::write(NodeID id) noexcept {
-	return write(id.value);
+	if (auto res = write(id.low); !res) {
+		return res;
+	}
+
+	return write(id.high);
 }
 
 
@@ -152,15 +115,8 @@ Encoder::write(Address const& address) noexcept {
 
 
 Result<void, Error>
-Encoder::write(Error error) noexcept {
-	if (auto res = write(static_cast<uint64>(error.domain())); !res) {
-		return res;
-	}
-	if (auto res = write(static_cast<uint64>(static_cast<int64>(error.value()))); !res) {
-		return res;
-	}
-
-	return write(error.tag());
+Encoder::writeOptional(Address const& address) noexcept {
+	return address.empty() ? write(static_cast<uint8>(AddressFamily::Unspecified)) : write(address);
 }
 
 
@@ -172,19 +128,13 @@ Encoder::write(GossipItem const& item) noexcept {
 	if (auto res = write(item.node); !res) {
 		return res;
 	}
-	if (auto res = write(item.from); !res) {
-		return res;
+	if (isReporterSent(item.kind)) {
+		if (auto res = write(item.from); !res) {
+			return res;
+		}
 	}
 
-	auto const hasAddr = !item.address.empty();
-	if (auto res = write(static_cast<uint8>(hasAddr ? 1U : 0U)); !res) {
-		return res;
-	}
-	if (hasAddr) {
-		return write(item.address);
-	}
-
-	return Ok();
+	return writeOptional(item.address);
 }
 
 

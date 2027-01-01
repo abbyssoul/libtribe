@@ -33,8 +33,7 @@ namespace tribe {
 /**
  * Allocation-free gossip message parser.
  *
- * Views returned inside parsed messages (tokens, auth payloads, error tags) borrow
- * directly from the backing storage of the supplied ByteReader and must not outlive it.
+ * Bytes after the last field of a message are left in the reader, and are not an error: a later version may add fields.
  */
 struct MessageParser {
 

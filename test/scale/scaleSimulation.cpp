@@ -87,7 +87,12 @@ indexOf(Address const& address) noexcept {
 
 NodeID
 idOf(uint32 index) noexcept {
-	return NodeID{.value = index + 1U};
+	return NodeID{.low = index + 1U};
+}
+
+uint32
+indexOf(NodeID id) noexcept {
+	return static_cast<uint32>(id.low - 1U);
 }
 
 GossipList const*
@@ -193,13 +198,28 @@ ScaleSimulation::partitioned() const noexcept {
 }
 
 
-void
-ScaleSimulation::startNode(uint32 index, uint32 generation) {
-	auto const now  = _step * StepMs;
-	auto&      node = _nodes[index];
+uint64
+ScaleSimulation::clockOf(uint32 index) const noexcept {
+	constexpr uint64 StartedAtMs = 1'800'000'000'000U;
 
+	auto const range = 2U * uint64{_settings.maxClockErrorMs} + 1U;
+	auto const error = mix(_settings.seed ^ (uint64{index} << 32U)) % range;  // No effect on what else is random
+
+	return StartedAtMs + (_step * StepMs) + error - _settings.maxClockErrorMs;
+}
+
+
+void
+ScaleSimulation::startNode(uint32 index) {
+	auto const now    = _step * StepMs;
+	auto const wallMs = clockOf(index);
+	auto&      node   = _nodes[index];
+
+	// A later process of a node has to start with a higher generation, also within the same millisecond.
+	auto const generation = (node.firstGeneration > 0) ? std::max(node.engine.self().gen + 1U, wallMs) : wallMs;
 	node.engine = makeTribeEngine(_memory, NodeInfo{.id = idOf(index), .gen = generation}, addressOf(index),
 								  _settings.membership, random()).unwrap();
+	node.engine.setClock(now, wallMs);
 	node.firstGeneration = generation;
 	node.up              = true;
 	for (uint32 i = 0; i < _settings.bootstraps; ++i) {
@@ -222,7 +242,7 @@ ScaleSimulation::beginStep() {
 	auto const now = _step * StepMs;
 
 	while (_started < _joinOrder.size() && _joinAt[_joinOrder[_started]] <= now) {
-		startNode(_joinOrder[_started], 1);
+		startNode(_joinOrder[_started]);
 		++_started;
 	}
 
@@ -254,8 +274,7 @@ ScaleSimulation::beginStep() {
 			if (node.up) {
 				stopNode(index);
 			} else if (node.firstGeneration > 0 && now - node.downSinceMs >= MinDownMs) {
-				// As the driver does: later processes start with a higher generation.
-				startNode(index, std::max(node.engine.self().gen + 1U, static_cast<uint32>(now / 1000U)));
+				startNode(index);
 			}
 		}
 	}
@@ -430,7 +449,7 @@ ScaleSimulation::execute(std::size_t workerIndex, uint32 index, StepOutput const
 			continue;
 		}
 		// Nodes only start and stop between steps, so all threads can read this.
-		auto const& peer = _nodes[death->node.id.value - 1U];
+		auto const& peer = _nodes[indexOf(death->node.id)];
 		if (peer.up && death->node.gen >= peer.firstGeneration) {
 			counters.sums.falseDeaths += 1U;
 		} else {
@@ -462,7 +481,7 @@ ScaleSimulation::send(std::size_t workerIndex, uint32 index, SendDatagram const&
 	sums.joinMessages += isAboutJoining(datagram.message) ? 1U : 0U;
 	if (auto const* gossip = gossipOf(datagram.message)) {
 		for (auto const& item : *gossip) {
-			auto const& subject = _nodes[item.node.id.value - 1U];
+			auto const& subject = _nodes[indexOf(item.node.id)];
 			sums.rumors  += 1U;
 			sums.oldNews += (!subject.up && now - subject.downSinceMs > OldNewsMs) ? 1U : 0U;
 		}
@@ -544,7 +563,7 @@ ScaleSimulation::report() {
 		result.links      += members.size();
 		result.tombstones += engine.tombstones().size();
 		for (auto const& member : members) {
-			auto const  other = member.id.value - 1U;
+			auto const  other = indexOf(member.id);
 			auto const& peer  = _nodes[other];
 			if (!peer.up) {
 				result.deadLinks += 1U;

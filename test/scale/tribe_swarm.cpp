@@ -66,6 +66,12 @@ using namespace tribe;
 
 namespace /* anonymous */ {
 
+/// The ids here are the numbers of the peers.
+uint32
+numberOf(NodeID id) noexcept {
+	return static_cast<uint32>(id.low);
+}
+
 using Clock = std::chrono::steady_clock;
 
 Version const         AppVersion{0, 1, 0};
@@ -423,13 +429,13 @@ public:
 				continue;
 			}
 			for (auto const& member : peer.engine.model().members()) {
-				if (!_cluster.isDead(member.id.value, end)) {
+				if (!_cluster.isDead(numberOf(member.id), end)) {
 					continue;
 				}
-				auto const known = _findings.find(keyOf(peer.id, member.id.value));
+				auto const known = _findings.find(keyOf(peer.id, numberOf(member.id)));
 				result.push_back((known != _findings.end() && !known->second.foundMs)
 						? known->second
-						: Finding{.holder = peer.id, .dead = member.id.value});
+						: Finding{.holder = peer.id, .dead = numberOf(member.id)});
 			}
 		}
 
@@ -553,7 +559,7 @@ private:
 	void execute(PeerSlot const& peer, TimestampMs now, StepOutput const& output, bool isTick) {
 		for (auto const& event : output.events) {
 			if (auto const* suspected = std::get_if<PeerSuspected>(&event)) {
-				auto const id = suspected->node.id.value;
+				auto const id = numberOf(suspected->node.id);
 				if (!_cluster.isDead(id, now)) {
 					++_sums.suspected;
 					continue;
@@ -565,16 +571,16 @@ private:
 				}
 				finding.confirmations = suspected->confirmations;
 			} else if (auto const* dead = std::get_if<PeerDead>(&event)) {
-				if (_cluster.isDead(dead->node.id.value, now)) {
+				if (_cluster.isDead(numberOf(dead->node.id), now)) {
 					++_sums.deathsFound;
-					auto const id      = dead->node.id.value;
+					auto const id      = numberOf(dead->node.id);
 					auto&      finding = _findings.try_emplace(keyOf(peer.id, id), Finding{.holder = peer.id, .dead = id})
 												 .first->second;
 					finding.foundMs = now - _cluster.killAtMs();
 					finding.isRumor = !isTick;
 				} else {
 					++_sums.falseDeaths;
-					_sums.falseHubDeaths += (dead->node.id.value < FirstMortalId) ? 1U : 0U;
+					_sums.falseHubDeaths += (numberOf(dead->node.id) < FirstMortalId) ? 1U : 0U;
 				}
 			} else if (std::holds_alternative<SelfRefuted>(event)) {
 				++_sums.refuted;
@@ -644,8 +650,8 @@ private:
 			}
 			for (auto const& member : _peers[_nextChecked].engine.model().members()) {
 				++state.linksChecked;
-				state.hubLinks += (member.id.value < FirstMortalId) ? 1U : 0U;
-				if (_cluster.isDead(member.id.value, now)) {
+				state.hubLinks += (numberOf(member.id) < FirstMortalId) ? 1U : 0U;
+				if (_cluster.isDead(numberOf(member.id), now)) {
 					++state.deadLinks;
 				} else if (TribeModel::isSuspected(member.peer)) {
 					++state.suspects;
@@ -715,7 +721,7 @@ openSocket(Address& address, Options const& options) {
 std::vector<std::vector<PeerSlot>>
 makePeers(Options const& options, MemoryManager& memory, Address address) {
 	std::vector<std::vector<PeerSlot>> result(options.threads);
-	auto const generation = static_cast<uint32>(options.startAt);
+	auto const generation = static_cast<uint64>(options.startAt) * 1000U;
 	for (uint32 i = 0; i < options.peers; ++i) {
 		auto const id     = options.firstId + i;
 		auto const random = mix((static_cast<uint64>(id) << 32U) ^ generation);
@@ -724,12 +730,13 @@ makePeers(Options const& options, MemoryManager& memory, Address address) {
 		peer.descriptor = openSocket(address, options);
 		// Entry points and large views are there from the beginning.
 		peer.startAtMs  = (id < FirstMortalId || options.joinSeconds == 0) ? 0U : random % (options.joinSeconds * 1000U);
-		auto engine     = makeTribeEngine(memory, NodeInfo{.id = {.value = id}, .gen = generation}, address,
+		auto engine     = makeTribeEngine(memory, NodeInfo{.id = {.low = id}, .gen = generation}, address,
 										  options.membership, mix(random));
 		if (!engine) {
 			throw std::runtime_error{"not enough memory for the engines"};
 		}
 		peer.engine = engine.moveResult();
+		peer.engine.setClock(0, generation);  // Cluster::now() counts from there, with the clock of the system.
 		result[i % options.threads].push_back(mv(peer));
 		++address.port;
 	}

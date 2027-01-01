@@ -174,6 +174,7 @@ main(int argc, char const* argv[]) {
 					{{"j", "join-seconds"}, "Nodes start within this time (default: 10)", &options.joinSeconds},
 					{{"d", "delay-ms"}, "Time a datagram takes (default: 10)", &options.delayMs},
 					{{"D", "max-delay-ms"}, "Longest time, if it varies", &options.maxDelayMs},
+					{{"E", "clock-error-ms"}, "How far each clock may be ahead or behind (default: 0)", &simulation.maxClockErrorMs},
 					{{"l", "loss"}, "Share of the datagrams that get lost, such as 0.01", &simulation.loss},
 					{{"k", "kill"}, "Share of the nodes that die at once", &simulation.kill},
 					{{"K", "kill-at"}, "When they die, in seconds (default: 30)", &options.killAt},

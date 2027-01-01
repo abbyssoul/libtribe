@@ -67,7 +67,14 @@ operator<< (std::ostream& ostr, Address const& address) {
 std::ostream&
 operator<< (std::ostream& ostr, NodeID id) {
 	auto const flags = ostr.flags();
-	ostr << std::hex << id.value;
+	ostr << std::hex;
+	if (id.high != 0) {
+		auto const fill = ostr.fill('0');
+		ostr << id.high << std::setw(16) << id.low;
+		ostr.fill(fill);
+	} else {
+		ostr << id.low;
+	}
 	ostr.flags(flags);
 
 	return ostr;
@@ -77,6 +84,19 @@ operator<< (std::ostream& ostr, NodeID id) {
 std::ostream&
 operator<< (std::ostream& ostr, NodeInfo node) {
 	return ostr << "{id: '" << node.id << "', gen: " << node.gen << "}";
+}
+
+
+std::ostream&
+operator<< (std::ostream& ostr, JoinRefusal reason) {
+	switch (reason) {
+	case JoinRefusal::Unauthorized: return ostr << "Unauthorized";
+	case JoinRefusal::Overloaded:   return ostr << "Overloaded";
+	case JoinRefusal::Forbidden:    return ostr << "Forbidden";
+	case JoinRefusal::ClockSkew:    return ostr << "ClockSkew";
+	}
+
+	return ostr << static_cast<uint32>(reason);  // One of a later version
 }
 
 

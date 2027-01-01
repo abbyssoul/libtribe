@@ -253,20 +253,20 @@ TEST(TestTribeModel, ageSeedsAndReplaceSeedCyclonSwap) {
 	auto const seedB = tryParseAddress("10.1.2.4:7654").unwrap();
 	auto const seedC = tryParseAddress("10.1.2.5:7654").unwrap();
 
-	ASSERT_TRUE(model.addSeed(seedA, SeedToken{}, NodeID{.value = 1}, 0, 0).isOk());
-	ASSERT_TRUE(model.addSeed(seedB, SeedToken{}, NodeID{.value = 2}, 0, 0).isOk());
+	ASSERT_TRUE(model.addSeed(seedA, SeedToken{}, NodeID{.low = 1}, 0, 0).isOk());
+	ASSERT_TRUE(model.addSeed(seedB, SeedToken{}, NodeID{.low = 2}, 0, 0).isOk());
 
 	model.ageSeeds();
 	EXPECT_EQ(1U, (*model.findSeed(seedA)).age);
 	EXPECT_EQ(1U, (*model.findSeed(seedB)).age);
 
 	// Cyclon swap replaces the specified victim slot even when table is full.
-	EXPECT_TRUE(model.replaceSeed(seedA, seedC, SeedToken{}, NodeID{.value = 3}, 1, 0));
+	EXPECT_TRUE(model.replaceSeed(seedA, seedC, SeedToken{}, NodeID{.low = 3}, 1, 0));
 	EXPECT_TRUE(model.findSeed(seedA).isNone());
 	EXPECT_TRUE(model.findSeed(seedC).isSome());
 
 	// Forget dead seed by NodeID.
-	model.forgetSeedById(NodeID{.value = 2});
+	model.forgetSeedById(NodeID{.low = 2});
 	EXPECT_TRUE(model.findSeed(seedB).isNone());
 	EXPECT_EQ(1U, model.seeds().size());
 }
@@ -339,4 +339,18 @@ TEST(TestTribeModel, expiredMembersAreNotFoundAnyMore) {
 	ASSERT_TRUE(model.findMember({2}).isSome());
 	EXPECT_EQ(address2, (*model.findMember({2})).address);
 	EXPECT_TRUE(model.isActiveMemberAddress(address2));
+}
+
+
+TEST(TestTribeModel, idsThatDifferInOneHalfAreDifferentNodes) {
+	auto       model   = makeTribeModel(NodeInfo{.id = {.low = 1}, .gen = 1}, MembershipSettings{}).unwrap();
+	auto const address = makeIPv4Address(10, 0, 0, 2, 5670);
+	auto const other   = makeIPv4Address(10, 0, 0, 3, 5670);
+	ASSERT_TRUE(model.addPeer(address, NodeInfo{.id = {.low = 2, .high = 7}, .gen = 1}, 0).isOk());
+	ASSERT_TRUE(model.addPeer(other, NodeInfo{.id = {.low = 2, .high = 8}, .gen = 1}, 0).isOk());
+
+	EXPECT_EQ(2U, model.members().size());
+	EXPECT_EQ(address, (*model.findMember(NodeID{.low = 2, .high = 7})).address);
+	EXPECT_EQ(other, (*model.findMember(NodeID{.low = 2, .high = 8})).address);
+	EXPECT_TRUE(model.findMember(NodeID{.low = 2}).isNone());
 }

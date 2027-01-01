@@ -36,9 +36,11 @@ namespace tribe {
  */
 class MessageWriter {
 public:
-	constexpr explicit MessageWriter(Solace::ByteWriter& dest, GroupID clusterId = {}) noexcept
+	/// @param stamp When the messages are sent: microseconds since 1970, or 0 to leave it open.
+	constexpr explicit MessageWriter(Solace::ByteWriter& dest, GroupID clusterId = {}, Solace::uint64 stamp = 0) noexcept
 		: _writer{dest}
 		, _clusterId{clusterId}
+		, _stamp{stamp}
 	{}
 
 	constexpr Solace::ByteWriter&       writer() noexcept { return _writer; }
@@ -53,14 +55,18 @@ public:
 	[[nodiscard]] Solace::Result<void, Error> write(PingMessage const& message) noexcept;
 	[[nodiscard]] Solace::Result<void, Error> write(PingRequestMessage const& message) noexcept;
 	[[nodiscard]] Solace::Result<void, Error> write(AckMessage const& message) noexcept;
+	[[nodiscard]] Solace::Result<void, Error> write(RelayedAckMessage const& message) noexcept;
 	[[nodiscard]] Solace::Result<void, Error> write(NackMessage const& message) noexcept;
 	[[nodiscard]] Solace::Result<void, Error> write(LeaveMessage const& message) noexcept;
 	[[nodiscard]] Solace::Result<void, Error> write(DisconnectMessage const& message) noexcept;
 	[[nodiscard]] Solace::Result<void, Error> write(Message const& message) noexcept;
 
 private:
+	[[nodiscard]] Solace::Result<void, Error> writeHeader(Gossip::MessageType type, NodeID from, NodeID to) noexcept;
+
 	Solace::ByteWriter& _writer;
 	GroupID             _clusterId{};
+	Solace::uint64      _stamp{0};
 };
 
 }  // End of namespace tribe

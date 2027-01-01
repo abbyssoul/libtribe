@@ -67,7 +67,7 @@ LLVMFuzzerTestOneInput(std::uint8_t const* data, std::size_t size) {
 	{
 		ByteBuffer<8> tiny{};
 		ByteWriter    tinyWriter{tiny};
-		MessageWriter tinyMsgWriter{tinyWriter, env.clusterId};
+		MessageWriter tinyMsgWriter{tinyWriter, env.header.clusterId, env.header.stamp};
 		static_cast<void>(tinyMsgWriter.write(env.message));
 	}
 
@@ -75,7 +75,7 @@ LLVMFuzzerTestOneInput(std::uint8_t const* data, std::size_t size) {
 	if (consumed <= Gossip::MaxMessageSize) {
 		ByteBuffer<Gossip::MaxMessageSize> reencoded{};
 		ByteWriter                         writer{reencoded};
-		MessageWriter                      msgWriter{writer, env.clusterId};
+		MessageWriter                      msgWriter{writer, env.header.clusterId, env.header.stamp};
 		auto const                         writeRes = msgWriter.write(env.message);
 		check(writeRes.isOk());
 
@@ -86,13 +86,15 @@ LLVMFuzzerTestOneInput(std::uint8_t const* data, std::size_t size) {
 		auto const reparsed = parser.parseEnvelope(reparseReader);
 		check(reparsed.isOk());
 		check(reparseReader.position() == written.size());
-		check((*reparsed).clusterId == env.clusterId);
+		check((*reparsed).header.clusterId == env.header.clusterId);
+		check((*reparsed).header.from == env.header.from);
+		check((*reparsed).header.stamp == env.header.stamp);
 		check((*reparsed).message.index() == env.message.index());
 
 		// Canonical idempotence: re-encoding the re-parsed message must produce identical bytes.
 		ByteBuffer<Gossip::MaxMessageSize> canonical{};
 		ByteWriter                         canonWriter{canonical};
-		MessageWriter                      canonMsgWriter{canonWriter, (*reparsed).clusterId};
+		MessageWriter                      canonMsgWriter{canonWriter, env.header.clusterId, env.header.stamp};
 		check(canonMsgWriter.write((*reparsed).message).isOk());
 		check(canonical.data() == written);
 	}

@@ -259,15 +259,16 @@ build/Release/bin/tribe_flood --target 127.0.0.1:5670 --seconds 5
 
 ### 6. Version 2 of the wire format
 
-These break compatibility, so they come together and once:
+These break compatibility, so they come together and once. There is an agreed
+[proposal](proposals/wire-version-2.md). Its format and its rule for generations are built:
 
 - **Wider node ids.** With random 32-bit ids, 1,000,000 nodes have about 116 pairs with the same id, and 100,000 have one.
   Two such nodes fight over one identity. Use 128 bits, or assign ids centrally and refuse duplicates.
 - **Protection against replays.** A recorded datagram is valid for ever. Put the sender, a time and a counter into what is
   authenticated.
-- **Limit jumps of the incarnation.** Any member can announce a peer with the highest possible `gen`, and that peer can
-  never refute it.
-- **Room for a hop count** in `ConnectRequest`, which step 4 needs.
+- **Limit jumps of the incarnation (done).** Any member could announce a peer with the highest possible `gen`. The peer's own
+  one then wrapped to 0, and its holders turned it away for 30 s.
+- **An answer that says when to come back.** A hop count is not needed: step 4 was done without.
 
 ### 7. Prove it
 
@@ -288,6 +289,7 @@ each with `tribe_sim` and its default seed: `--nodes 100000 --seconds 90 --kill 
 | Peers in a view | 15.0 | 15.3 | 15.3 |
 | Messages each second for a node, afterwards | 2.0 | 2.0 | 2.1 |
 | Bytes each second for a node, with UDP and Ethernet headers | 231 | 230 | 243, news still under way |
+| The same with [version 2](proposals/wire-version-2.md#after-step-1) of the format | 408 | not run | not run |
 | Busiest node while joining, average of the first 30 s | 380/s | 3,485/s | 50,262/s, of 20 s |
 | Links to dead nodes left after 30 s | 22% (17% to 22% with 12 seeds) | 17% | 39% after 20 s |
 | Links to dead nodes left after 60 s | none | none | not run |
@@ -321,7 +323,7 @@ make scale-gates
 ```
 
 It runs the simulator for about a minute and ends with an error if a limit is missed: growth from 1,000 to 100,000 nodes, more
-joins than the nodes can handle, and recovery after that, 5% loss, 10% that die, 30% cut off, and churn. Each with three
+joins than the nodes can handle, and recovery after that, 5% loss, 10% that die, 30% cut off, churn, and clocks that differ. Each with three
 seeds. Run it after each change of joining, probing or gossip. It is the first use of the
 [test stages](https://github.com/abbyssoul/libsolace/blob/master/docs/million-clients.md#how-to-test) for all our services.
 
@@ -665,7 +667,7 @@ build/Release/bin/tribe_swarm --bind 127.0.0.1:20000 --bootstraps 127.0.0.1:2000
 
 ## Size of a view
 
-A member takes 224 bytes, of which 88 name other holders, and 32 to 64 more in the index. Time for one `Ping` with 8 rumours and 3 samples, and its `Ack`, on
+A member takes 280 bytes (224 before version 2 of the format), of which 88 name other holders, and 32 to 64 more in the index. Time for one `Ping` with 8 rumours and 3 samples, and its `Ack`, on
 a notebook (i7-1370P):
 
 | Peers in the view | 16 | 64 | 256 | 1,024 | 10,000 | 100,000 |

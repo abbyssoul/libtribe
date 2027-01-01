@@ -51,7 +51,8 @@ struct GossipMessagePrinter {
 	void operator() (ConnectRequest const& msg) const {
 		std::cout << "ConnectRequest { \"nodeInfo\": " << msg.nodeInfo
 				  << ", \"token\": " << msg.token
-				  << ", \"auth\": " << msg.auth << " }\n";
+				  << ", \"address\": " << msg.address
+				  << ", \"toAddress\": " << msg.toAddress << " }\n";
 	}
 
 	void operator() (ConnectResponseAck const& msg) const {
@@ -64,11 +65,14 @@ struct GossipMessagePrinter {
 
 	void operator() (ConnectResponseRedirect const& msg) const {
 		std::cout << "ConnectResponseRedirect { \"altAddress\": " << msg.altAddress
-				  << ", \"reason\": " << msg.reason << " }\n";
+				  << ", \"reason\": " << msg.reason
+				  << ", \"token\": " << msg.token << " }\n";
 	}
 
 	void operator() (ConnectResponseRejected const& msg) const {
-		std::cout << "ConnectResponseRejected { \"reason\": " << msg.reason << " }\n";
+		std::cout << "ConnectResponseRejected { \"reason\": " << msg.reason
+				  << ", \"token\": " << msg.token
+				  << ", \"retryAfterMs\": " << msg.retryAfterMs << " }\n";
 	}
 
 	void operator() (PingMessage const& msg) const {
@@ -94,14 +98,19 @@ struct GossipMessagePrinter {
 				  << ", \"samples\": " << msg.sample.size() << " }\n";
 	}
 
+	void operator() (RelayedAckMessage const& msg) const {
+		std::cout << "RelayedAckMessage { \"seqNo\": " << msg.seqNo
+				  << ", \"responder\": " << msg.responder
+				  << ", \"gossip\": " << msg.gossip.size() << " }\n";
+	}
+
 	void operator() (NackMessage const& msg) const {
 		std::cout << "NackMessage { \"seqNo\": " << msg.seqNo
 				  << ", \"targetId\": " << msg.targetId << " }\n";
 	}
 
 	void operator() (LeaveMessage const& msg) const {
-		std::cout << "LeaveMessage { \"nodeInfo\": " << msg.nodeInfo
-				  << ", \"token\": " << msg.token << " }\n";
+		std::cout << "LeaveMessage { \"nodeInfo\": " << msg.nodeInfo << " }\n";
 	}
 
 	void operator() (DisconnectMessage const& msg) const {
@@ -136,7 +145,9 @@ readAndPrintMessage(std::istream& input, MemoryResource& memBuffer, MessageParse
 		return false;
 	}
 
-	std::cout << "[cluster=" << (*maybeEnvelope).clusterId.value << "] ";
+	auto const& header = (*maybeEnvelope).header;
+	std::cout << "[cluster=" << header.clusterId.value << " key=" << static_cast<uint32>(header.key)
+			  << " from=" << header.from << " to=" << header.to << " stamp=" << header.stamp << "] ";
 	std::visit(GossipMessagePrinter{}, (*maybeEnvelope).message);
 
 	return true;

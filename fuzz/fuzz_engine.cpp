@@ -31,6 +31,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <variant>
 
 
@@ -47,7 +48,7 @@ struct EngineSnapshot {
 	std::size_t seedCount{0};
 	std::size_t tombstoneCount{0};
 	std::size_t gossipCount{0};
-	uint32      selfGen{0};
+	uint64      selfGen{0};
 	uint8       lhm{0};
 	bool        leaving{false};
 
@@ -67,7 +68,7 @@ struct EngineSnapshot {
 };
 
 void
-verifyEngineInvariants(TribeEngine const& engine, StepOutput const& out, GroupID clusterId) noexcept {
+verifyEngineInvariants(TribeEngine const& engine, StepOutput const& out, GroupID clusterId, uint64 latestGen) noexcept {
 	auto const& model  = engine.model();
 	auto const& params = model.params();
 
@@ -75,6 +76,12 @@ verifyEngineInvariants(TribeEngine const& engine, StepOutput const& out, GroupID
 	check(model.seeds().size() <= params.maxSeeds);
 	check(model.findMember(model.self().id).isNone());
 	check(engine.localHealthMultiplier() <= params.maxLocalHealthMultiplier);
+
+	// No claim may raise a generation beyond what the clock allows, not even that of this node by more than one.
+	check(model.self().gen <= latestGen || model.self().gen - latestGen == 1U);
+	for (auto const& member : model.members()) {
+		check(member.peer.generation <= latestGen);
+	}
 
 	// What does not fit into a step has to wait for the next one.
 	check(out.lost == 0U);
@@ -171,13 +178,23 @@ LLVMFuzzerTestOneInput(std::uint8_t const* data, std::size_t size) {
 	// Pre-populate 1–2 initial peers/bootstraps so stateful handlers (Ping, Ack, Leave, Disconnect,
 	// PingReq, splitEdgeFor, Buddy refutation) are reachable on the very first fuzzed packet.
 	TimestampMs nowMs = 0;
+
+	// Half of the inputs have a clock. It is close to the generations of the corpus, so both sides of the limit are found.
+	constexpr uint64 StartedAtMs = 1000;
+	bool const       hasClock    = (data[2] & 0x20U) != 0U;
+	if (hasClock) {
+		engine.setClock(nowMs, StartedAtMs);
+	}
+	auto const latestGen = [&]() noexcept {
+		return hasClock ? StartedAtMs + nowMs + settings.maxClockSkewMs : std::numeric_limits<uint64>::max() - 1U;
+	};
 	if ((data[2] & 0x08U) != 0U) {
 		auto const res1 = engine.onMessage(nowMs,
 										   makeIPv4Address(10, 0, 0, 2, 5670),
 										   ConnectRequest{.nodeInfo = NodeInfo{.id = {2}, .gen = 1}},
 										   SenderTrust::ClusterMember);
 		check(res1.isOk());
-		verifyEngineInvariants(engine, *res1, clusterId);
+		verifyEngineInvariants(engine, *res1, clusterId, latestGen());
 	}
 	if ((data[2] & 0x10U) != 0U) {
 		static_cast<void>(engine.addBootstrap(makeIPv4Address(10, 0, 0, 3, 5670), nowMs));
@@ -223,7 +240,7 @@ LLVMFuzzerTestOneInput(std::uint8_t const* data, std::size_t size) {
 
 			auto const maybeOut = engine.onMessage(nowMs, srcAddr, *maybeMsg, trust);
 			check(maybeOut.isOk());
-			verifyEngineInvariants(engine, *maybeOut, clusterId);
+			verifyEngineInvariants(engine, *maybeOut, clusterId, latestGen());
 
 			if (trust == SenderTrust::Untrusted) {
 				// Security invariant: untrusted packets NEVER mutate state, and only ConnectRequest gets a rejection.
@@ -260,7 +277,7 @@ LLVMFuzzerTestOneInput(std::uint8_t const* data, std::size_t size) {
 				check(steps < 8U);
 				auto const maybeOut = engine.onTick(nowMs);
 				check(maybeOut.isOk());
-				verifyEngineInvariants(engine, *maybeOut, clusterId);
+				verifyEngineInvariants(engine, *maybeOut, clusterId, latestGen());
 
 				auto const nextDl = engine.nextDeadlineMs();
 				if (!nextDl || *nextDl > nowMs) {
@@ -277,7 +294,7 @@ LLVMFuzzerTestOneInput(std::uint8_t const* data, std::size_t size) {
 			} else if ((arg & 0xC0U) == 0x80U) {
 				auto const maybeOut = engine.leave(nowMs);
 				check(maybeOut.isOk());
-				verifyEngineInvariants(engine, *maybeOut, clusterId);
+				verifyEngineInvariants(engine, *maybeOut, clusterId, latestGen());
 			}
 		}
 	}

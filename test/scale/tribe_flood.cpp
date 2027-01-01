@@ -77,10 +77,10 @@ struct ThreadResult {
 /// A signed ping of a stranger: the peer answers it, and does not change its view.
 std::size_t
 encodePing(Options const& options, uint32 sender, MutableMemoryView dest) {
-	PingMessage ping{.seqNo = 1, .origin = {.id = {.value = 0xF0000000U + sender}, .gen = 1}};
+	PingMessage ping{.seqNo = 1, .origin = {.id = {.low = 0xF0000000U + sender}, .gen = 1}};
 	for (uint32 i = 0; i < options.rumors; ++i) {
 		static_cast<void>(ping.gossip.push_back(
-				GossipItem{GossipKind::Suspect, {.id = {.value = 0xE0000000U + i}, .gen = 1}, {.value = 1}, {}}));
+				GossipItem{GossipKind::Suspect, {.id = {.low = 0xE0000000U + i}, .gen = 1}, {.low = 1}, {}}));
 	}
 
 	ByteWriter    writer{dest};

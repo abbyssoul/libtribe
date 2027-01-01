@@ -90,7 +90,7 @@ struct PeerRemoved {
 };
 
 struct SelfRefuted {
-	Solace::uint32 newIncarnation{0};
+	Solace::uint64 newIncarnation{0};
 };
 
 using MembershipEvent = std::variant<PeerJoined,
@@ -110,8 +110,6 @@ struct StepOutput {
 	static constexpr std::size_t MaxEvents     = (2 * Gossip::MaxGossipPerPacket) + 2;
 
 	/// Outbound directives (datagrams to send).
-	/// @note ConnectRequest tokens inside directives borrow from TribeModel::seeds() and must be
-	///       serialized before mutating the engine again.
 	Solace::InplaceVector<Directive, MaxDirectives>     directives{};
 	Solace::InplaceVector<MembershipEvent, MaxEvents>   events{};
 	/// Directives and events that did not fit. This is a fault of the engine: it should stop before.
@@ -133,6 +131,7 @@ struct EngineCounters {
 	Solace::uint64 selfRefuted{0};       ///< How often others took this node for dead or suspected it.
 	Solace::uint64 joinsSentOn{0};       ///< Newcomers that were told to ask another node, or nobody.
 	Solace::uint64 untrusted{0};         ///< Messages without proof that the sender belongs to the cluster.
+	Solace::uint64 fromFuture{0};        ///< Generations that were ignored, as they lie in the future: a clock is wrong.
 	Solace::uint64 rumorsDisplaced{0};   ///< Rumors that made room for newer ones before they were sent often enough.
 	Solace::uint64 outputLost{0};        ///< Sum of StepOutput::lost. Anything but 0 is a fault of the engine.
 };
@@ -153,7 +152,7 @@ struct EngineStats {
 /// Anti-zombie tombstone entry rejecting stale rumors for recently departed/dead peers.
 struct TombstoneEntry {
 	NodeID         id{};
-	Solace::uint32 incarnation{0};
+	Solace::uint64 incarnation{0};
 	TimestampMs    expiresAtMs{0};
 };
 
@@ -181,6 +180,7 @@ struct PendingProbe {
 struct PendingRelay {
 	Solace::uint32 originSeqNo{0};
 	Solace::uint32 localSeqNo{0};
+	NodeID         originId{};
 	Address        originAddress{};
 	NodeID         targetId{};
 	TimestampMs    deadlineMs{0};
@@ -235,6 +235,7 @@ public:
 		, _leaving{rhs._leaving}
 		, _hasFilled{rhs._hasFilled}
 		, _farewell{rhs._farewell}
+		, _clock{rhs._clock}
 		, _counters{rhs._counters}
 	{}
 
@@ -273,6 +274,18 @@ public:
 	/// It has already come if the last step had no room for all there was to do.
 	[[nodiscard]] Solace::Optional<TimestampMs> nextDeadlineMs() const noexcept;
 
+	/**
+	 * Tell the time of day. Call it once before the first step, and again now and then: clocks drift and get corrected.
+	 *
+	 * Generations are times, so one that is more than MembershipSettings::maxClockSkewMs ahead of this clock is not true, and
+	 * is ignored. Otherwise a single wrong claim could raise the generation of a node so far that nobody believes it again.
+	 * Without a clock, this can not be checked.
+	 * A node without peers whose own generation lies in the future takes a new one: it started with a wrong clock.
+	 * @param nowMs Monotonic time, as for onTick().
+	 * @param wallMs Milliseconds since 1970 at the same moment.
+	 */
+	void setClock(TimestampMs nowMs, Solace::uint64 wallMs) noexcept;
+
 	/// Add an ephemeral candidate seed endpoint to the passive view.
 	[[nodiscard]] Solace::Result<void, Error>
 	addSeed(Address const& address, TimestampMs nowMs = 0) noexcept;
@@ -308,14 +321,16 @@ private:
 	TimestampMs    computeSuspicionTimeoutMs(Solace::uint32 confirmations) const noexcept;
 	void           adjustLhm(int delta) noexcept;
 
-	Solace::Optional<Solace::uint32> findTombstoneGeneration(NodeID id) const noexcept;
-	bool isTombstoned(NodeID id, Solace::uint32 gen) const noexcept;
-	void recordTombstone(NodeID id, Solace::uint32 gen, TimestampMs nowMs) noexcept;
-	void eraseTombstone(NodeID id, Solace::uint32 gen) noexcept;
+	Solace::Optional<Solace::uint64> findTombstoneGeneration(NodeID id) const noexcept;
+	/// True if no clock in the cluster can have given a node this generation yet.
+	bool isFromFuture(Solace::uint64 gen, TimestampMs nowMs) const noexcept;
+	bool isTombstoned(NodeID id, Solace::uint64 gen) const noexcept;
+	void recordTombstone(NodeID id, Solace::uint64 gen, TimestampMs nowMs) noexcept;
+	void eraseTombstone(NodeID id, Solace::uint64 gen) noexcept;
 	void pruneTombstones(TimestampMs nowMs) noexcept;
 	void emitTombstoneCatchup(Address const& dest,
 							  NodeID targetId,
-							  Solace::uint32 tombGen,
+							  Solace::uint64 tombGen,
 							  StepOutput& out) noexcept;
 
 	bool isBootstrap(Address const& address) const noexcept;
@@ -349,7 +364,7 @@ private:
 					 StepOutput& out) noexcept;
 
 	/// Remember who else has @p id in its view: the peers of its own that it names in @p sample.
-	void noteOtherHolders(NodeID id, SampleList const& sample) noexcept;
+	void noteOtherHolders(NodeID id, SampleList const& sample, TimestampMs nowMs) noexcept;
 	/// Tell the other holders of @p peer at once. Gossip only goes to our own peers, and few of them know it.
 	/// A node that is slow itself does not: it takes healthy peers for dead, and would be believed at once. Neither does
 	/// one whose view was never full: joining keeps its peers busy, or it holds the whole cluster, and gossip will do.
@@ -379,7 +394,7 @@ private:
 	/// Tell of the newer incarnation of a peer, if @p rumor is about an earlier one.
 	void answerFor(GossipItem const& rumor) noexcept;
 	void markPeerDeadOrLeft(NodeID id,
-							Solace::uint32 gen,
+							Solace::uint64 gen,
 							bool voluntaryLeave,
 							TimestampMs nowMs,
 							StepOutput& out) noexcept;
@@ -482,6 +497,7 @@ private:
 	bool                                                 _leaving{false};
 	bool                                                 _hasFilled{false};  ///< Had targetPeers since it was empty.
 	Farewell                                             _farewell{};
+	Solace::Optional<Solace::uint64>                     _clock{};  ///< Milliseconds since 1970 at monotonic time 0.
 	EngineCounters                                       _counters{};
 };
 

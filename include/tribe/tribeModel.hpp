@@ -46,20 +46,8 @@ namespace tribe {
 /// Driver-supplied monotonic timestamp in milliseconds.
 using TimestampMs = Solace::uint64;
 
-/// Fixed-size 16-byte token used to correlate join handshakes with a seed peer.
-struct SeedToken {
-	static constexpr std::size_t Size = 16;
-
-	Solace::byte bytes[Size]{};
-
-	[[nodiscard]] Solace::MemoryView view() const noexcept { return Solace::wrapMemory(bytes, Size); }
-
-	constexpr bool operator== (SeedToken const&) const noexcept = default;
-};
-
-/// Construct a SeedToken from a Solace::UUID without allocating.
-[[nodiscard]]
-SeedToken makeSeedToken(Solace::UUID const& uuid) noexcept;
+/// Tells which ConnectRequest an answer belongs to.
+using SeedToken = Solace::uint64;
 
 
 /**
@@ -133,7 +121,7 @@ struct Peer {
 		State           state{State::Alive};
 	};
 
-	Solace::uint32 generation{0};         ///< Latest observed incarnation of this peer.
+	Solace::uint64 generation{0};         ///< Latest observed incarnation of this peer.
 	Address        address{};             ///< Network endpoint to reach this peer.
 	Liveness       liveness{};            ///< Current SWIM liveness state.
 	SuspicionState suspicion{};           ///< Active Lifeguard Dogpile suspicion state (when Suspected).
@@ -189,6 +177,8 @@ struct MembershipSettings {
 	Solace::uint32 maxBootstrapBackoffMs{10000};  ///< Exponential backoff cap for re-probing bootstrap peers (ms).
 	Solace::uint32 samplingRate{3};          ///< Max PeerSample entries piggybacked per message.
 	Solace::uint32 flapDecayMs{10000};       ///< Quiet interval (ms) per flapScore decay unit.
+
+	Solace::uint32 maxClockSkewMs{15000};    ///< How far the clocks of two nodes may differ, see TribeEngine::setClock().
 
 	Solace::uint16 seedTtl{8};               ///< Max join attempts before pruning an unresponsive seed.
 	Solace::uint16 ttl{7};                   ///< Base peer liveness TTL ticks.
@@ -278,7 +268,7 @@ public:
 	[[nodiscard]] constexpr MembershipSettings const& params() const noexcept { return _params; }
 
 	/// Bump local incarnation counter (used to refute false suspicions).
-	Solace::uint32 bumpSelfGeneration(Solace::uint32 minTargetGen) noexcept {
+	Solace::uint64 bumpSelfGeneration(Solace::uint64 minTargetGen) noexcept {
 		if (minTargetGen >= _self.gen) {
 			_self.gen = minTargetGen + 1U;
 		} else {
@@ -287,6 +277,9 @@ public:
 
 		return _self.gen;
 	}
+
+	/// Begin anew with @p gen. Only for a node that nobody has accepted yet: others ignore a lower one.
+	void restartSelfGeneration(Solace::uint64 gen) noexcept { _self.gen = gen; }
 
 	[[nodiscard]] Solace::ArrayView<MemberEntry const> members() const noexcept { return _members.view(); }
 	/// Writable entries. Never change an id here, and an address only with updatePeerAddress(): both are indexed.
@@ -315,7 +308,7 @@ public:
 
 	[[nodiscard]] Solace::Optional<SeedPeer>  findSeed(Address const& address) const noexcept;
 	[[nodiscard]] Solace::Optional<SeedPeer&> findSeed(Address const& address) noexcept;
-	[[nodiscard]] Solace::Optional<Address>   findSeedByToken(Solace::MemoryView token) const noexcept;
+	[[nodiscard]] Solace::Optional<Address>   findSeedByToken(SeedToken token) const noexcept;
 
 	/// Choose a healthy peer address to redirect an incoming join request to,
 	/// preferring lower peerCount and lower flapScore.
@@ -348,7 +341,7 @@ public:
 
 	void forgetPeer(NodeID peerId) noexcept;
 	void updatePeerAddress(NodeInfo nodeInfo, Address const& newAddress) noexcept;
-	void updatePeerGeneration(NodeID peerId, Solace::uint32 gen, Solace::uint16 ttl, TimestampMs nowMs = 0) noexcept;
+	void updatePeerGeneration(NodeID peerId, Solace::uint64 gen, Solace::uint16 ttl, TimestampMs nowMs = 0) noexcept;
 	void pronouncePeerDead(NodeInfo nodeInfo, TimestampMs nowMs = 0) noexcept;
 	void decayPeerInfo(Solace::uint16 ttlDelta, Solace::uint32 decayTimeMs, Solace::float32 decayRate) noexcept;
 
@@ -421,7 +414,7 @@ struct UpdatePeerAddress {
 
 struct UpdatePeerGeneration {
 	NodeID         peerId{};
-	Solace::uint32 gen{0};
+	Solace::uint64 gen{0};
 	Solace::uint16 ttl{0};
 };
 

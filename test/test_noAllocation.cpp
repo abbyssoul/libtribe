@@ -85,7 +85,7 @@ TEST(TestNoAllocation, addressParsingAndVersionedCodecDoNotAllocate) {
 		ASSERT_TRUE(gossip.push_back(GossipItem{
 				.kind    = GossipKind::Alive,
 				.node    = NodeInfo{.id = {2}, .gen = 3},
-				.from    = NodeID{.value = 1},
+				.from    = NodeID{.low = 1},
 				.address = *v4,
 		}).isOk());
 		SampleList samples{};
@@ -101,7 +101,7 @@ TEST(TestNoAllocation, addressParsingAndVersionedCodecDoNotAllocate) {
 			ASSERT_TRUE(msgWriter.write(PingMessage{
 					.seqNo    = 11,
 					.origin   = NodeInfo{.id = {1}, .gen = 1},
-					.targetId = NodeID{.value = 2},
+					.targetId = NodeID{.low = 2},
 					.gossip   = gossip,
 					.sample   = samples,
 			}).isOk());
@@ -115,7 +115,7 @@ TEST(TestNoAllocation, addressParsingAndVersionedCodecDoNotAllocate) {
 			ASSERT_TRUE(msgWriter.write(PingRequestMessage{
 					.seqNo         = 12,
 					.origin        = NodeInfo{.id = {1}, .gen = 1},
-					.targetId      = NodeID{.value = 3},
+					.targetId      = NodeID{.low = 3},
 					.targetAddress = *v6,
 					.gossip        = gossip,
 			}).isOk());
@@ -126,7 +126,7 @@ TEST(TestNoAllocation, addressParsingAndVersionedCodecDoNotAllocate) {
 		{
 			ByteWriter    writer{buf};
 			MessageWriter msgWriter{writer, cluster};
-			ASSERT_TRUE(msgWriter.write(NackMessage{.seqNo = 12, .targetId = NodeID{.value = 3}}).isOk());
+			ASSERT_TRUE(msgWriter.write(NackMessage{.seqNo = 12, .targetId = NodeID{.low = 3}}).isOk());
 			ByteReader reader{buf};
 			ASSERT_TRUE(parser.parse(reader, cluster).isOk());
 		}
@@ -164,12 +164,12 @@ TEST(TestNoAllocation, tribeEngineAndBroadcastModelDoNotAllocateOnHotPath) {
 		ASSERT_TRUE(engine.onMessage(30, peerA, PingMessage{
 				.seqNo    = 1,
 				.origin   = NodeInfo{.id = {2}, .gen = 1},
-				.targetId = NodeID{.value = 1},
+				.targetId = NodeID{.low = 1},
 		}).isOk());
 		ASSERT_TRUE(engine.onMessage(40, peerB, PingMessage{
 				.seqNo    = 2,
 				.origin   = NodeInfo{.id = {9}, .gen = 1},
-				.targetId = NodeID{.value = 1},
+				.targetId = NodeID{.low = 1},
 		}, SenderTrust::ClusterMember).isOk());
 		ASSERT_TRUE(engine.onTick(1050).isOk());
 		ASSERT_TRUE(engine.onTick(1600).isOk());
@@ -183,12 +183,12 @@ TEST(TestNoAllocation, tribeEngineAndBroadcastModelDoNotAllocateOnHotPath) {
 			ASSERT_TRUE(engine.onMessage(1760, makeIPv4Address(10, 0, 1, static_cast<uint8>(id), 5670),
 										 ConnectRequest{.nodeInfo = NodeInfo{.id = {id}, .gen = 1}}).isOk());
 		}
-		ASSERT_TRUE(engine.model().findMember(NodeID{.value = 19}).isSome());
+		ASSERT_TRUE(engine.model().findMember(NodeID{.low = 19}).isSome());
 		ASSERT_TRUE(engine.onMessage(1770, makeIPv4Address(10, 0, 1, 19, 5670), DisconnectMessage{
 				.nodeInfo   = NodeInfo{.id = {19}, .gen = 1},
 				.altAddress = peerB,
 		}).isOk());
-		ASSERT_TRUE(engine.model().findMember(NodeID{.value = 19}).isNone());
+		ASSERT_TRUE(engine.model().findMember(NodeID{.low = 19}).isNone());
 		ASSERT_GT(engine.stats().members, 0U);
 		ASSERT_TRUE(engine.leave(1800).isOk());
 		ASSERT_TRUE(engine.onTick(1800).isOk());

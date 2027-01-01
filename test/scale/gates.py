@@ -52,6 +52,8 @@ def scenarios():
     runs['deaths'] = f'{fault} 90 --kill 0.1'
     runs['partition'] = f'{fault} 120 --partition 0.3'
     runs['churn'] = f'{fault} 90 --churn 0.0002 --delay-ms 50'
+    # Two clocks differ by 14 s at most then, just below maxClockSkewMs.
+    runs['clocks'] = f'{fault} 90 --churn 0.001 --clock-error-ms 7000'
     return runs
 
 
@@ -93,6 +95,11 @@ def judge(results):
     yield 'churn: 99% of deaths found within, s', end['p99'], '<= 20', end['p99'] <= 20
     wrong = sum(row['false'] for row in results['churn'].values())
     yield 'churn: healthy peers declared dead', wrong, '= 0', wrong == 0
+    end = results['clocks'][90]
+    joined = end['joined'] / end['up']
+    yield 'churn and clocks 14 s apart: share joined', joined, '>= 0.995', joined >= 0.995
+    wrong = sum(row['false'] for row in results['clocks'].values())
+    yield 'churn and clocks 14 s apart: healthy peers declared dead', wrong, '= 0', wrong == 0
 
 
 def main():

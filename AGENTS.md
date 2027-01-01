@@ -63,6 +63,10 @@ Apply them to library code, examples and tests. Keep changes local and require C
   Try `--delay-ms 50` as well: with 10 ms, a storm of join requests and most one-sided links do not show.
   Run one at a time, it uses all cores. The order in which datagrams of one step arrive must stay random: sorted by
   sender, the cluster looked better at finding deaths than it is.
+- A simulation test that passes with one seed may fail with the next: the one with 30 nodes failed with every fifth, in old
+  code as well. Try a new one with some hundred seeds. Entry points belong into `addBootstrap()`: a seed is forgotten.
+- To show that a change does not alter behaviour, compare the output of `tribe_sim` before and after with the same options. It
+  has to be equal line by line, so draw as many random numbers as before.
 - The driver in `examples/` gets copied, so it must never wait: not to receive, not to send, and not
   to log. Log through `logq::Log`, never to `std::cout`: a peer whose log nobody read was declared dead. Measure it with
   `make flood` and `build/Release/bin/tribe_flood`, in processor cycles for each ping (`perf stat`), as the clock changes.

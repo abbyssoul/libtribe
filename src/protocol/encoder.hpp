@@ -45,12 +45,11 @@ public:
 	[[nodiscard]] Solace::Result<void, Solace::Error> write(Solace::uint16 value) noexcept;
 	[[nodiscard]] Solace::Result<void, Solace::Error> write(Solace::uint32 value) noexcept;
 	[[nodiscard]] Solace::Result<void, Solace::Error> write(Solace::uint64 value) noexcept;
-	[[nodiscard]] Solace::Result<void, Solace::Error> write(Solace::StringView str) noexcept;
-	[[nodiscard]] Solace::Result<void, Solace::Error> write(Solace::MemoryView data) noexcept;
 	[[nodiscard]] Solace::Result<void, Solace::Error> write(NodeID id) noexcept;
 	[[nodiscard]] Solace::Result<void, Solace::Error> write(NodeInfo node) noexcept;
 	[[nodiscard]] Solace::Result<void, Solace::Error> write(Address const& addr) noexcept;
-	[[nodiscard]] Solace::Result<void, Solace::Error> write(Error error) noexcept;
+	/// An empty address takes one byte.
+	[[nodiscard]] Solace::Result<void, Solace::Error> writeOptional(Address const& addr) noexcept;
 	[[nodiscard]] Solace::Result<void, Solace::Error> write(GossipItem const& item) noexcept;
 	[[nodiscard]] Solace::Result<void, Solace::Error> write(GossipList const& list) noexcept;
 	[[nodiscard]] Solace::Result<void, Solace::Error> write(PeerSample const& sample) noexcept;

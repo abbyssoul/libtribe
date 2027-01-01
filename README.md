@@ -34,7 +34,8 @@ field-tested SWIM lessons, [docs/scaling-to-1m.md](docs/scaling-to-1m.md) for th
 
 The driver owns networking, timers, clocks, transport authentication, and configuration loading. Feed incoming
 datagrams to `TribeEngine::onMessage`, advance timers with `TribeEngine::onTick` using `nextDeadlineMs()`, and
-transmit any returned `SendDatagram` directives:
+transmit any returned `SendDatagram` directives. Tell the engine the time of day with `setClock`, or it can not check
+[generations](docs/protocol.md#21-node-identity-and-incarnation):
 
 ```cpp
 #include <tribe/protocol/messageParser.hpp>

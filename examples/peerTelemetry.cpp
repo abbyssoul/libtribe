@@ -61,6 +61,7 @@ tribe::example::writeMetrics(metriq::Writer& out, PeerNumbers const& numbers) {
 
 	out.beginMetric("messages.refused", "{message}", Kind::Total);
 	out.number({{"reason", "untrusted"}}, total.untrusted);
+	out.number({{"reason", "from_future"}}, total.fromFuture);
 	out.number({{"reason", "undecodable"}}, numbers.undecodable);
 	out.endMetric();
 
