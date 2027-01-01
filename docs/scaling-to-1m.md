@@ -1,6 +1,7 @@
 # Plan: a cluster of 1,000,000 peers
 
-**Status:** plan of 28 December 2026. Steps 1, 2 and 3 are done, see [Baseline](#baseline) and [Step 3](#3-an-overlay-that-heals-done). [Step 5](#5-a-driver-for-production) has begun. [Step 4](#4-entry-points-that-survive-a-storm-done) is done. Steps 6 and 7 are open.
+**Status:** plan of 28 December 2026. Steps 1, 2 and 3 are done, see [Baseline](#baseline) and [Step 3](#3-an-overlay-that-heals-done). [Step 4](#4-entry-points-that-survive-a-storm-done) is done. So is [step 5](#5-a-driver-for-production), but for 500,000
+pings/s on one core. Steps 6 and 7 are open. `make scale-gates` checks that none of it gets lost, see [Gates](#gates).
 [Views of 60% to 80% of the cluster](#large-views-on-real-computers) were tested on real computers: they showed a fault, which
 is fixed, and limits.
 
@@ -198,8 +199,6 @@ Newcomers without an answer wait longer each time already.
 - A node has at most `maxJoinsUnderWay` (4) requests that wait for an answer.
 - A seed whose answer is due is not replaced by a fresher one.
 
-The four points above are open. They are about the entry points, and matter with far more than 10,000 peers.
-
 ### 5. A driver for production
 
 `examples/tribe_peer.cpp` is the reference, so its limits get copied:
@@ -315,6 +314,38 @@ this one gets 10% for 100,000. Datagrams do not arrive sorted, so here the order
 **What the simulator leaves out:** the time that a processor needs, and sockets measured in bytes: its queue counts
 datagrams.
 
+### Gates
+
+```shell
+make scale-gates
+```
+
+It runs the simulator for about a minute and ends with an error if a limit is missed: growth from 1,000 to 100,000 nodes, more
+joins than the nodes can handle, and recovery after that, 5% loss, 10% that die, 30% cut off, and churn. Each with three
+seeds. Run it after each change of joining, probing or gossip. It is the first use of the
+[test stages](https://github.com/abbyssoul/libsolace/blob/master/docs/million-clients.md#how-to-test) for all our services.
+
+**With too many joins, the cluster does as much as it can, and not less.** 1 January 2027, 4 entry points, nodes that handle 40
+datagrams a second and let 30 wait, medians of 3 seeds:
+
+| Joins/s that start | 83 | 167 | 333 | 667 | 1,333 |
+| --- | --- | --- | --- | --- | --- |
+| Joins/s done, of 160 possible | 83 | 138 | 153 | 157 | 158 |
+
+**But not if datagrams wait for longer than `seedRetryMs`** (2 s). Then all that is answered was asked again already. Nodes that
+handle 10 datagrams a second, so 40 joins/s are possible:
+
+| Datagrams that can wait | Joins/s done when 40 start | 320 start |
+| --- | --- | --- |
+| 4 (0.4 s) | 22 | 38 |
+| 8 (0.8 s) | 20 | 38 |
+| 15 (1.5 s) | 19 | 31 |
+| 30 (3 s) | 10 | **14** |
+
+A very short queue has a price too: with 320 joins/s, 42 healthy peers per 1,000 joined were declared dead with 4 places, 16 with 8 and
+5 with 15. The driver's buffer of 4 MiB holds some 20 ms of work on a fast core. It holds seconds where a datagram takes long,
+such as 270 µs with a very large view. The engine can not see how long a datagram has waited, and nothing was changed for this.
+
 ### The join storm at the entry points
 
 This table is from the simulator, with 4 entry points and default settings. 100,000 nodes in 6 s bring as many newcomers
@@ -390,7 +421,7 @@ each, except where it says so. At one moment, 1%, 2% or 10% of the peers were ki
 | 100,000 | the same, and 2 peers that want 70,000 | 5 s, but the two hardly grew after 27,000 | **44,842**, all of them the two large peers | 14 s to 18 s, 42 s |
 | 100,000 | the same, and 12 that want 70,000 | the 12 stopped at 14,000 to 19,000 | the large ones first, then others | not comparable, see below |
 
-"Declared dead" counts each peer that did so. An engine reports 8 deaths in a step at most, so deaths found are too few.
+"Declared dead" counts each peer that did so. An engine reported 8 deaths in a step at most then, so deaths found are too few.
 
 **Small views are ready for 100,000.** No datagram was lost, a Pi with 20,000 peers used one core, and a peer took 8 KiB.
 1,000 peers can hold 80% of each other as well. What breaks with more than that:

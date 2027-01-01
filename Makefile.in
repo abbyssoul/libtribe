@@ -20,7 +20,7 @@ ifdef CONAN_PROFILE
     CONAN_INSTALL_PROFILE = --profile:host "$(CONAN_PROFILE)"
 endif
 
-.PHONY: all build-config lib tests test examples simulator simulator-optimised flood flood-optimised swarm swarm-optimised install doc
+.PHONY: all build-config lib tests test examples simulator simulator-optimised scale-gates flood flood-optimised swarm swarm-optimised install doc
 all: lib
 
 # Unreleased dependencies must be in the Conan cache first: see ci/export-deps.sh.
@@ -54,6 +54,10 @@ simulator:
 
 simulator-optimised: build-config
 	cmake --build $(BUILD_DIR) --target tribe_sim --parallel
+
+# Growth, faults and too much load, each with a limit. Fails if one is missed.
+scale-gates: simulator
+	python3 test/scale/gates.py build/Release/bin/tribe_sim
 
 # A peer and a load generator to measure the driver with.
 flood:

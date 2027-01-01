@@ -56,7 +56,9 @@ Apply them to library code, examples and tests. Keep changes local and require C
   Run `./configure` after changing the wrapper. Each `make test` refreshes Conan and CMake configuration.
 - `test/test_noAllocation.cpp` verifies that address parsing, message encoding/decoding, and protocol handling
   perform zero heap allocations: extend it whenever adding new hot-path operations.
-- Changes of joining, probing or gossip can look fine with 30 nodes and fail with 10,000. Compare them with the baseline in
+- Changes of joining, probing or gossip can look fine with 30 nodes and fail with 10,000. Run `make scale-gates` after each (a
+  minute, all cores), and do not loosen a limit before you know why it is missed: one was wrong because nodes also spend their
+  capacity on probes, another showed that requests waited longer than `seedRetryMs`. For more, compare with the baseline in
   [the plan for 1,000,000 peers](docs/scaling-to-1m.md#baseline): `make simulator`, then `build/Release/bin/tribe_sim`.
   Try `--delay-ms 50` as well: with 10 ms, a storm of join requests and most one-sided links do not show.
   Run one at a time, it uses all cores. The order in which datagrams of one step arrive must stay random: sorted by
