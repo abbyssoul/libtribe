@@ -475,13 +475,13 @@ private:
 		++_sums.received;
 		_sums.receivedBytes += datagram.size();
 
-		auto const opened = _seal.open(datagram);
+		auto const opened = _seal.open(datagram, wallTimeUs());
 		if (!opened) {
 			++_sums.invalid;
 			return;
 		}
 		auto const begin  = Clock::now();
-		auto const output = peer.engine.onMessage(now, source, (*opened).message);
+		auto const output = peer.engine.onMessage(now, source, *opened);
 		_sums.engineNanoseconds += nanosecondsSince(begin);
 		if (output) {
 			execute(peer, now, *output, false);

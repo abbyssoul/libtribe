@@ -157,7 +157,7 @@ ScaleSimulation::ScaleSimulation(SimulationSettings const& settings)
 
 	_settings.membership.clusterId     = Cluster;
 	_settings.membership.maxBootstraps = std::max(_settings.membership.maxBootstraps, settings.bootstraps);
-	_slots = static_cast<std::size_t>(settings.maxDelayMs / StepMs) + 1U;
+	_slots = static_cast<std::size_t>((settings.maxDelayMs + settings.replayMs) / StepMs) + 1U;
 
 	auto const cores   = std::max(1U, std::thread::hardware_concurrency());
 	auto const threads = std::min((settings.threads > 0U) ? settings.threads : cores, settings.nodes);
@@ -418,11 +418,17 @@ ScaleSimulation::handleMail(std::size_t workerIndex, uint32 index, std::size_t p
 	for (; position < handled; ++position) {
 		auto const& mail = worker.arrived[position];
 		ByteReader  reader{wrapMemory(mail.payload, mail.header.size)};
-		auto const  message = MessageParser{}.parse(reader, Cluster);
-		assertTrue(message.isOk(), "a datagram of an engine can be parsed");
+		auto        envelope = MessageParser{}.parseEnvelope(reader);
+		assertTrue(envelope.isOk(), "a datagram of an engine can be parsed");
 
-		auto const output = node.engine.onMessage(now, addressOf(mail.header.from), *message,
-												  SenderTrust::ClusterMember);
+		// As Seal does it, but without signatures, which take most of the time.
+		bool const timely = Seal::isTimely((*envelope).header.stamp, clockOf(index) * 1000U,
+										   uint64{_settings.membership.maxClockSkewMs} * 1000U);
+		auto const output = node.engine.onMessage(now, addressOf(mail.header.from), Opened{
+				.header  = (*envelope).header,
+				.message = mv((*envelope).message),
+				.trust   = timely ? SenderTrust::ClusterMember : SenderTrust::WrongTime,
+		});
 		execute(workerIndex, index, *output);
 	}
 
@@ -472,7 +478,8 @@ ScaleSimulation::send(std::size_t workerIndex, uint32 index, SendDatagram const&
 
 	ByteBuffer<Gossip::MaxMessageSize> buffer{};
 	ByteWriter                         writer{buffer};
-	MessageWriter                      messageWriter{writer, Cluster};
+	node.lastStamp = std::max(node.lastStamp + 1U, clockOf(index) * 1000U);
+	MessageWriter                      messageWriter{writer, Cluster, node.lastStamp};
 	assertTrue(messageWriter.write(datagram.message).isOk(), "a message of an engine fits into a datagram");
 	auto const payload = buffer.data();
 
@@ -503,10 +510,20 @@ ScaleSimulation::send(std::size_t workerIndex, uint32 index, SendDatagram const&
 		return;
 	}
 
-	auto const slot = static_cast<std::size_t>((_step + steps) % _slots);
-	append(mailbox(workerIndex, workerOf(to), slot),
-		   Header{.to = to, .from = index, .number = number, .size = static_cast<uint32>(payload.size())},
-		   payload.dataAddress());
+	auto const deliver = [&](uint64 after, uint32 from) {
+		append(mailbox(workerIndex, workerOf(to), static_cast<std::size_t>((_step + after) % _slots)),
+			   Header{.to = to, .from = from, .number = number, .size = static_cast<uint32>(payload.size())},
+			   payload.dataAddress());
+	};
+	deliver(steps, index);
+
+	// Its chance does not come from the node, so that all else stays as it is without a recorder.
+	auto chance = mix((uint64{index} << 32U) ^ number ^ _settings.seed);
+	if (_settings.replay > 0 && happens(chance, _settings.replay)) {
+		// It comes from the address of the recorder. Here that is the one of another node, as all addresses are.
+		auto const again = nextRandom(chance) % (_settings.replayMs / StepMs + 1U);
+		deliver(steps + again, static_cast<uint32>(nextRandom(chance) % _settings.nodes));
+	}
 }
 
 

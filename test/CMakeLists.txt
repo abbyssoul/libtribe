@@ -10,6 +10,7 @@ set(TEST_SOURCE_FILES
         test_gossip_messages.cpp
         test_seal.cpp
         test_protocol.cpp
+        test_replay.cpp
         test_simulator.cpp
         test_scale.cpp
         test_noAllocation.cpp

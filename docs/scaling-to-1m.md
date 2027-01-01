@@ -260,12 +260,11 @@ build/Release/bin/tribe_flood --target 127.0.0.1:5670 --seconds 5
 ### 6. Version 2 of the wire format
 
 These break compatibility, so they come together and once. There is an agreed
-[proposal](proposals/wire-version-2.md). Its format and its rule for generations are built:
+[proposal](proposals/wire-version-2.md). It is built, except for `tribe_peer` and the proof:
 
 - **Wider node ids.** With random 32-bit ids, 1,000,000 nodes have about 116 pairs with the same id, and 100,000 have one.
   Two such nodes fight over one identity. Use 128 bits, or assign ids centrally and refuse duplicates.
-- **Protection against replays.** A recorded datagram is valid for ever. Put the sender, a time and a counter into what is
-  authenticated.
+- **Protection against replays (done).** A recorded datagram was valid for ever. It tells its receiver and its time now.
 - **Limit jumps of the incarnation (done).** Any member could announce a peer with the highest possible `gen`. The peer's own
   one then wrapped to 0, and its holders turned it away for 30 s.
 - **An answer that says when to come back.** A hop count is not needed: step 4 was done without.
@@ -323,7 +322,8 @@ make scale-gates
 ```
 
 It runs the simulator for about a minute and ends with an error if a limit is missed: growth from 1,000 to 100,000 nodes, more
-joins than the nodes can handle, and recovery after that, 5% loss, 10% that die, 30% cut off, churn, and clocks that differ. Each with three
+joins than the nodes can handle, and recovery after that, 5% loss, 10% that die, 30% cut off, churn, clocks that differ,
+and somebody who records half of all messages and sends them again. Each with three
 seeds. Run it after each change of joining, probing or gossip. It is the first use of the
 [test stages](https://github.com/abbyssoul/libsolace/blob/master/docs/million-clients.md#how-to-test) for all our services.
 

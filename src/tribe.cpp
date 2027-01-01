@@ -80,6 +80,20 @@ emitEvent(StepOutput& out, MembershipEvent&& ev) noexcept {
 	static_cast<void>(out.events.emplace_back(mv(ev)));
 }
 
+/// True if the message was sent after @p stamp, or if nobody has checked when it was sent.
+bool
+isLaterThan(Optional<uint64> sentAt, uint64 stamp) noexcept {
+	return !sentAt || *sentAt > stamp;
+}
+
+/// An address that says "any of mine", which no other node can use.
+bool
+isReachable(Address const& address) noexcept {
+	auto const bytes = address.addressBytes();
+
+	return !address.empty() && std::any_of(bytes.begin(), bytes.end(), [](byte value) noexcept { return value != 0; });
+}
+
 /// The generation that the sender of a message claims for itself, if the message has one.
 Optional<uint64>
 generationOfSender(Message const& message) noexcept {
@@ -150,6 +164,7 @@ TribeEngine::swap(TribeEngine& rhs) noexcept {
 	swap(_leaving, rhs._leaving);
 	swap(_hasFilled, rhs._hasFilled);
 	swap(_farewell, rhs._farewell);
+	swap(_ownAddresses, rhs._ownAddresses);
 	swap(_clock, rhs._clock);
 	swap(_counters, rhs._counters);
 
@@ -1312,21 +1327,10 @@ TribeEngine::splitEdgeFor(Address const& newcomer, TimestampMs nowMs, StepOutput
 void
 TribeEngine::handleConnectRequest(ConnectRequest const& req,
 								  Address const& srcAddress,
-								  SenderTrust trust,
 								  TimestampMs nowMs,
+								  Stamp stamp,
 								  StepOutput& out) noexcept {
 	if (_leaving || req.nodeInfo.id == _model.self().id) {
-		return;
-	}
-
-	if (trust != SenderTrust::ClusterMember) {
-		emitSend(out, srcAddress, ConnectResponseRejected{
-				.from   = _model.self().id,
-				.to     = req.nodeInfo.id,
-				.token  = req.token,
-				.reason = JoinRefusal::Unauthorized,
-		});
-
 		return;
 	}
 
@@ -1340,6 +1344,9 @@ TribeEngine::handleConnectRequest(ConnectRequest const& req,
 
 	auto const maybeMember          = _model.findMember(req.nodeInfo.id);
 	auto const existingMember       = maybeMember.isSome();
+	if (existingMember && !isLaterThan(stamp, (*maybeMember).linkedStamp)) {
+		return;  // The request that made this link, or an older one
+	}
 
 	Optional<PeerSample> released{none};
 	if (!existingMember && _model.params().allowedToJoin && _model.membersFull()
@@ -1353,6 +1360,7 @@ TribeEngine::handleConnectRequest(ConnectRequest const& req,
 		if (auto res = _model.addPeer(srcAddress, req.nodeInfo, nowMs); !res) {
 			return;
 		}
+		noteLink(req.nodeInfo.id, stamp);
 		eraseTombstone(req.nodeInfo.id, req.nodeInfo.gen);
 		_model.forgetSeed(srcAddress);
 		noteNewPeer(wasEmpty, nowMs);
@@ -1421,6 +1429,7 @@ void
 TribeEngine::handleConnectAck(ConnectResponseAck const& ack,
 							  Address const& srcAddress,
 							  TimestampMs nowMs,
+							  Stamp stamp,
 							  StepOutput& out) noexcept {
 	if (_leaving || ack.self.id == _model.self().id) {
 		return;
@@ -1436,6 +1445,7 @@ TribeEngine::handleConnectAck(ConnectResponseAck const& ack,
 	}
 
 	if (!matchedSeed) {
+		_counters.notAsked += 1U;
 		return;
 	}
 
@@ -1455,6 +1465,7 @@ TribeEngine::handleConnectAck(ConnectResponseAck const& ack,
 		static_cast<void>(splitEdgeFor(*matchedSeed, nowMs, out));
 	}
 	if (auto res = _model.addPeer(*matchedSeed, ack.self, nowMs); res) {
+		noteLink(ack.self.id, stamp);
 		eraseTombstone(ack.self.id, ack.self.gen);
 		_model.forgetSeed(*matchedSeed);
 		if (auto peer = _model.findMember(ack.self.id); peer) {
@@ -1495,14 +1506,16 @@ void
 TribeEngine::handleConnectRedirect(ConnectResponseRedirect const& redir,
 								   Address const& srcAddress,
 								   TimestampMs nowMs) noexcept {
-	auto const asked = _model.findSeed(srcAddress);
-	if (!asked) {
+	auto const askedAddress = _model.findSeedByToken(redir.token);
+	auto const asked        = askedAddress ? _model.findSeed(*askedAddress) : none;
+	if (!asked || !(*asked).asked || (*asked).rejected) {
+		_counters.notAsked += 1U;
 		return;
 	}
 
 	bool const isCheck = (*asked).isCheck;
 	auto const ttl     = (*asked).ttl;
-	_model.markSeedRejected(srcAddress);
+	_model.markSeedRejected(*askedAddress);
 
 	if (_model.params().isPromiscuous && !redir.altAddress.empty() && redir.altAddress != srcAddress
 		&& (_selfAddress.empty() || redir.altAddress != _selfAddress)) {
@@ -1517,9 +1530,44 @@ TribeEngine::handleConnectRedirect(ConnectResponseRedirect const& redir,
 
 
 void
-TribeEngine::handleConnectRejected(Address const& srcAddress) noexcept {
-	if (_model.findSeed(srcAddress).isSome()) {
-		_model.markSeedRejected(srcAddress);
+TribeEngine::handleConnectRejected(ConnectResponseRejected const& rejected,
+								   TimestampMs nowMs,
+								   Stamp stamp,
+								   StepOutput& out) noexcept {
+	auto const askedAddress = _model.findSeedByToken(rejected.token);
+	auto const asked        = askedAddress ? _model.findSeed(*askedAddress) : none;
+	if (!asked || !(*asked).asked || (*asked).rejected) {
+		_counters.notAsked += 1U;
+		return;
+	}
+
+	if (rejected.reason == JoinRefusal::ClockSkew) {
+		// The token tells that this answer is new, whatever its time says. So the difference is the one of the clocks.
+		auto const aheadMs = (stamp && _clock)
+				? static_cast<int64>(*_clock + nowMs) - static_cast<int64>(*stamp / 1000U)
+				: int64{0};
+		emitEvent(out, ClockRefused{.by = *askedAddress, .aheadMs = aheadMs});
+	}
+	_model.markSeedRejected(*askedAddress);
+}
+
+
+void
+TribeEngine::noteLink(NodeID id, Stamp stamp) noexcept {
+	if (auto peer = _model.findMember(id); peer && stamp) {
+		(*peer).linkedStamp = std::max((*peer).linkedStamp, *stamp);
+		(*peer).latestStamp = std::max((*peer).latestStamp, *stamp);
+	}
+}
+
+
+void
+TribeEngine::noteSignOfLife(Peer& peer, bool isAnswer, TimestampMs nowMs, Stamp stamp) noexcept {
+	if (isAnswer || isLaterThan(stamp, peer.latestStamp)) {
+		peer.lastHeardMs = nowMs;
+	}
+	if (stamp) {
+		peer.latestStamp = std::max(peer.latestStamp, *stamp);
 	}
 }
 
@@ -1528,6 +1576,7 @@ void
 TribeEngine::handlePing(PingMessage const& ping,
 						Address const& srcAddress,
 						TimestampMs nowMs,
+						Stamp stamp,
 						StepOutput& out) noexcept {
 	if (_leaving || ping.origin.id == _model.self().id) {
 		return;
@@ -1543,7 +1592,7 @@ TribeEngine::handlePing(PingMessage const& ping,
 	// Fellow cluster members outside of our active view receive an Ack WITHOUT modifying that view.
 	if (isKnownMember) {
 		auto& peer = *maybeMember;
-		peer.lastHeardMs = nowMs;
+		noteSignOfLife(peer, false, nowMs, stamp);
 		if (ping.origin.gen > peer.generation) {
 			bool const wasSuspected = TribeModel::isSuspected(peer);
 			peer.generation         = ping.origin.gen;
@@ -1564,7 +1613,11 @@ TribeEngine::handlePing(PingMessage const& ping,
 	mergeSamples(ping.sample, nowMs);
 
 	auto const buddyHint = isKnownMember ? Optional<NodeID>{ping.origin.id} : Optional<NodeID>{none};
-	emitSend(out, srcAddress, AckMessage{
+	// A member gets the answer at its own address, so that whoever sends a recording of its Ping gets nothing. The
+	// rumors may just have removed it.
+	auto const  sender  = _model.findMember(ping.origin.id);
+	auto const& replyTo = (sender && stamp) ? (*sender).address : srcAddress;
+	emitSend(out, replyTo, AckMessage{
 			.seqNo     = ping.seqNo,
 			.responder = _model.self(),
 			.to        = ping.origin.id,
@@ -1638,6 +1691,7 @@ TribeEngine::handlePingRequest(PingRequestMessage const& req,
 void
 TribeEngine::handleAck(AckMessage const& ack,
 					   TimestampMs nowMs,
+					   Stamp stamp,
 					   StepOutput& out) noexcept {
 	if (_leaving || ack.responder.id == _model.self().id) {
 		return;
@@ -1679,7 +1733,7 @@ TribeEngine::handleAck(AckMessage const& ack,
 	auto maybePeer = _model.findMember(ack.responder.id);
 	if (maybePeer) {
 		auto& peer = *maybePeer;
-		peer.lastHeardMs = nowMs;
+		noteSignOfLife(peer, matchedLocalProbe, nowMs, stamp);
 
 		if (matchedLocalProbe || ack.responder.gen > peer.generation) {
 			bool const wasSuspected = TribeModel::isSuspected(peer);
@@ -1718,19 +1772,58 @@ TribeEngine::handleAck(AckMessage const& ack,
 }
 
 
+bool
+TribeEngine::takeHelper(uint32 seqNo, NodeID targetId, NodeID helper) noexcept {
+	auto& waiting = _pendingProbe.helpers;
+	if (!_pendingProbe.active || !_pendingProbe.indirectPhase || _pendingProbe.seqNo != seqNo
+		|| _pendingProbe.targetId != targetId) {
+		return false;
+	}
+	for (auto& id : waiting) {
+		if (id == helper) {
+			id = waiting[waiting.size() - 1U];
+			waiting.pop_back();
+
+			return true;
+		}
+	}
+
+	return false;
+}
+
+
 void
-TribeEngine::handleNack(NackMessage const& nack) noexcept {
-	if (_pendingProbe.active && _pendingProbe.indirectPhase
-		&& _pendingProbe.seqNo == nack.seqNo && _pendingProbe.targetId == nack.targetId) {
-		_pendingProbe.nacksReceived += 1U;
+TribeEngine::handleRelayedAck(RelayedAckMessage const& ack, TimestampMs nowMs, StepOutput& out) noexcept {
+	if (_leaving) {
+		return;
+	}
+
+	if (takeHelper(ack.seqNo, ack.responder.id, ack.from)) {
+		// It has no time of the responder, only of the helper.
+		handleAck(AckMessage{.seqNo = ack.seqNo, .responder = ack.responder, .gossip = ack.gossip}, nowMs, none, out);
+	} else {
+		// Late, or from somebody who was not asked. The rumors are as good as those of any other member.
+		_counters.notAsked += 1U;
+		applyGossip(ack.gossip, nowMs, out);
 	}
 }
 
 
 void
-TribeEngine::handleLeave(LeaveMessage const& leaveMsg, TimestampMs nowMs, StepOutput& out) noexcept {
+TribeEngine::handleNack(NackMessage const& nack) noexcept {
+	if (!takeHelper(nack.seqNo, nack.targetId, nack.from)) {
+		_counters.notAsked += 1U;
+	}
+}
+
+
+void
+TribeEngine::handleLeave(LeaveMessage const& leaveMsg, TimestampMs nowMs, Stamp stamp, StepOutput& out) noexcept {
 	if (leaveMsg.nodeInfo.id == _model.self().id) {
 		return;
+	}
+	if (auto const peer = _model.findMember(leaveMsg.nodeInfo.id); peer && !isLaterThan(stamp, (*peer).linkedStamp)) {
+		return;  // From before the peer came back
 	}
 
 	markPeerDeadOrLeft(leaveMsg.nodeInfo.id, leaveMsg.nodeInfo.gen, true, nowMs, out);
@@ -1741,10 +1834,14 @@ void
 TribeEngine::handleDisconnect(DisconnectMessage const& msg,
 							  Address const& srcAddress,
 							  TimestampMs nowMs,
+							  Stamp stamp,
 							  StepOutput& out) noexcept {
 	auto const maybePeer = _model.findMember(msg.nodeInfo.id);
 	if (_leaving || !maybePeer || (*maybePeer).generation > msg.nodeInfo.gen) {
 		return;
+	}
+	if (!isLaterThan(stamp, (*maybePeer).linkedStamp)) {
+		return;  // It is about an earlier link
 	}
 
 	releasePeer(msg.nodeInfo.id, out);
@@ -1793,15 +1890,15 @@ TribeEngine::advancePendingProbe(TimestampMs nowMs, StepOutput& out) noexcept {
 	if (!_pendingProbe.indirectPhase) {
 		_counters.probesUnanswered += 1U;
 		// Direct probe timed out: select up to indirectProbeCount healthy helpers for PingReq.
-		auto const k       = _model.params().indirectProbeCount;
+		auto const k       = std::min<std::size_t>(_model.params().indirectProbeCount, PendingProbe::MaxHelpers);
 		auto const members = _model.members();
 		auto const count   = members.size();
-		uint32     sent    = 0;
 
+		_pendingProbe.helpers.clear();
 		if (k > 0 && count > 1) {
 			auto const start = static_cast<ArrayView<MemberEntry const>::size_type>(nextRandom() % count);
 			for (ArrayView<MemberEntry const>::size_type offset = 0;
-				 offset < count && sent < k && !out.directives.full(); ++offset) {
+				 offset < count && _pendingProbe.helpers.size() < k && !out.directives.full(); ++offset) {
 				auto const& helper = members[(start + offset) % count];
 				if (helper.id == _pendingProbe.targetId || !TribeModel::isHealthy(helper.peer)) {
 					continue;
@@ -1815,15 +1912,13 @@ TribeEngine::advancePendingProbe(TimestampMs nowMs, StepOutput& out) noexcept {
 						.targetAddress = _pendingProbe.targetAddress,
 						.gossip        = packGossip(),
 				});
-				++sent;
+				static_cast<void>(_pendingProbe.helpers.push_back(helper.id));
 			}
 		}
 
-		if (sent > 0) {
-			_pendingProbe.indirectPhase    = true;
-			_pendingProbe.helpersContacted = sent;
-			_pendingProbe.nacksReceived    = 0;
-			_pendingProbe.deadlineMs       = nowMs + (effectiveAckTimeoutMs() * 2U);
+		if (!_pendingProbe.helpers.empty()) {
+			_pendingProbe.indirectPhase = true;
+			_pendingProbe.deadlineMs    = nowMs + (effectiveAckTimeoutMs() * 2U);
 
 			return;
 		}
@@ -1839,7 +1934,7 @@ TribeEngine::advancePendingProbe(TimestampMs nowMs, StepOutput& out) noexcept {
 
 	// Indirect probe window expired with no Ack.
 	auto const failedTarget = _pendingProbe.targetId;
-	bool const missedNacks  = _pendingProbe.nacksReceived < _pendingProbe.helpersContacted;
+	bool const missedNacks  = !_pendingProbe.helpers.empty();
 	_pendingProbe.active    = false;
 
 	if (missedNacks) {
@@ -2150,25 +2245,130 @@ TribeEngine::nextDeadlineMs() const noexcept {
 }
 
 
+Result<void, Error>
+TribeEngine::addOwnAddress(Address const& address) noexcept {
+	if (!isReachable(address)) {
+		return makeError(TribeError::InvalidAddress, "TribeEngine::addOwnAddress");
+	}
+	if (_ownAddresses.contains(address)) {
+		return Ok();
+	}
+	if (!_ownAddresses.push_back(address)) {
+		return makeError(TribeError::CapacityExceeded, "TribeEngine::addOwnAddress");
+	}
+
+	return Ok();
+}
+
+
+bool
+TribeEngine::isOwnAddress(Address const& address) const noexcept {
+	// A node that does not know its address can not tell.
+	return !isReachable(_selfAddress) || address == _selfAddress || _ownAddresses.contains(address);
+}
+
+
+bool
+TribeEngine::isMeantForUs(Message const& message, bool isSealed) const noexcept {
+	auto const self    = _model.self().id;
+	auto const isNamed = [self, isSealed](NodeID to) noexcept { return to == self || (to == NodeID{} && !isSealed); };
+
+	struct Visitor {
+		decltype(isNamed) const& named;
+		NodeID                   self;
+		TribeEngine const&       engine;
+		bool                     sealed;
+
+		// These two can go to somebody whose id is not known.
+		bool operator() (ConnectRequest const& m) const noexcept {
+			return (m.to == NodeID{} || m.to == self) && (!sealed || engine.isOwnAddress(m.toAddress));
+		}
+		bool operator() (PingMessage const& m) const noexcept { return m.targetId == NodeID{} || m.targetId == self; }
+		bool operator() (BroadcastMessage const&) const noexcept { return true; }
+		bool operator() (ConnectResponseAck const& m) const noexcept { return named(m.to); }
+		bool operator() (ConnectResponseRedirect const& m) const noexcept { return named(m.to); }
+		bool operator() (ConnectResponseRejected const& m) const noexcept { return named(m.to); }
+		bool operator() (PingRequestMessage const& m) const noexcept { return named(m.to); }
+		bool operator() (AckMessage const& m) const noexcept { return named(m.to); }
+		bool operator() (RelayedAckMessage const& m) const noexcept { return named(m.to); }
+		bool operator() (NackMessage const& m) const noexcept { return named(m.to); }
+		bool operator() (LeaveMessage const& m) const noexcept { return named(m.to); }
+		bool operator() (DisconnectMessage const& m) const noexcept { return named(m.to); }
+	};
+
+	return std::visit(Visitor{isNamed, self, *this, isSealed}, message);
+}
+
+
+void
+TribeEngine::refuseNewcomer(ConnectRequest const& req,
+							Address const& address,
+							JoinRefusal reason,
+							StepOutput& out) const noexcept {
+	if (_leaving || req.nodeInfo.id == _model.self().id) {
+		return;
+	}
+	emitSend(out, address, ConnectResponseRejected{
+			.from   = _model.self().id,
+			.to     = req.nodeInfo.id,
+			.token  = req.token,
+			.reason = reason,
+	});
+}
+
+
+Result<StepOutput, Error>
+TribeEngine::onMessage(TimestampMs nowMs, Address const& srcAddress, Opened const& opened) noexcept {
+	// Who sent the datagram is not signed, but a newcomer signs where it can be reached.
+	auto const* req     = std::get_if<ConnectRequest>(&opened.message);
+	auto const& address = (req && isReachable(req->address)) ? req->address : srcAddress;
+
+	return process(nowMs, address, opened.message, opened.trust, opened.header.stamp);
+}
+
+
 Result<StepOutput, Error>
 TribeEngine::onMessage(TimestampMs nowMs,
 					   Address const& srcAddress,
 					   Message const& message,
 					   SenderTrust trust) noexcept {
-	StepOutput out{};
+	return process(nowMs, srcAddress, message, trust, none);
+}
+
+
+Result<StepOutput, Error>
+TribeEngine::process(TimestampMs nowMs,
+					 Address const& srcAddress,
+					 Message const& message,
+					 SenderTrust trust,
+					 Stamp stamp) noexcept {
+	StepOutput  out{};
+	auto const* req = std::get_if<ConnectRequest>(&message);
 
 	// An id or an address proves nothing: anybody can write those of a member into a datagram.
 	// Handle all untrusted traffic before touching any engine state (including tombstone pruning).
-	if (trust != SenderTrust::ClusterMember) {
+	if (trust == SenderTrust::Untrusted) {
 		_counters.untrusted += 1U;
-		if (auto const* req = std::get_if<ConnectRequest>(&message);
-			req && !_leaving && req->nodeInfo.id != _model.self().id) {
-			emitSend(out, srcAddress, ConnectResponseRejected{
-					.from   = _model.self().id,
-					.to     = req->nodeInfo.id,
-					.token  = req->token,
-					.reason = JoinRefusal::Unauthorized,
-			});
+		if (req) {
+			refuseNewcomer(*req, srcAddress, JoinRefusal::Unauthorized, out);
+		}
+
+		return Ok(mv(out));
+	}
+
+	if (!isMeantForUs(message, stamp.isSome())) {
+		_counters.misdirected += 1U;
+
+		return Ok(mv(out));
+	}
+
+	if (trust == SenderTrust::WrongTime) {
+		// Recorded, or one of the clocks is wrong. Only that is said, to a newcomer who would wait for ever otherwise.
+		auto const* rejected = std::get_if<ConnectResponseRejected>(&message);
+		if (req) {
+			refuseNewcomer(*req, srcAddress, JoinRefusal::ClockSkew, out);
+		} else if (rejected && rejected->reason == JoinRefusal::ClockSkew) {
+			handleConnectRejected(*rejected, nowMs, stamp, out);
 		}
 
 		return Ok(mv(out));
@@ -2178,13 +2378,8 @@ TribeEngine::onMessage(TimestampMs nowMs,
 	// before any handler can believe a part of it.
 	if (auto const gen = generationOfSender(message); gen && isFromFuture(*gen, nowMs)) {
 		_counters.fromFuture += 1U;
-		if (auto const* req = std::get_if<ConnectRequest>(&message); req && !_leaving) {
-			emitSend(out, srcAddress, ConnectResponseRejected{
-					.from   = _model.self().id,
-					.to     = req->nodeInfo.id,
-					.token  = req->token,
-					.reason = JoinRefusal::ClockSkew,
-			});
+		if (req) {
+			refuseNewcomer(*req, srcAddress, JoinRefusal::ClockSkew, out);
 		}
 
 		return Ok(mv(out));
@@ -2195,49 +2390,49 @@ TribeEngine::onMessage(TimestampMs nowMs,
 	struct Visitor {
 		TribeEngine&   engine;
 		Address const& src;
-		SenderTrust    senderTrust;
 		TimestampMs    now;
+		Stamp          stamp;
 		StepOutput&    output;
 
 		void operator() (ConnectRequest const& m) const noexcept {
-			engine.handleConnectRequest(m, src, senderTrust, now, output);
+			engine.handleConnectRequest(m, src, now, stamp, output);
 		}
 		void operator() (ConnectResponseAck const& m) const noexcept {
-			engine.handleConnectAck(m, src, now, output);
+			engine.handleConnectAck(m, src, now, stamp, output);
 		}
 		void operator() (ConnectResponseRedirect const& m) const noexcept {
 			engine.handleConnectRedirect(m, src, now);
 		}
-		void operator() (ConnectResponseRejected const&) const noexcept {
-			engine.handleConnectRejected(src);
+		void operator() (ConnectResponseRejected const& m) const noexcept {
+			engine.handleConnectRejected(m, now, stamp, output);
 		}
 		void operator() (PingMessage const& m) const noexcept {
-			engine.handlePing(m, src, now, output);
+			engine.handlePing(m, src, now, stamp, output);
 		}
 		void operator() (PingRequestMessage const& m) const noexcept {
 			engine.handlePingRequest(m, src, now, output);
 		}
 		void operator() (AckMessage const& m) const noexcept {
-			engine.handleAck(m, now, output);
+			engine.handleAck(m, now, stamp, output);
 		}
 		void operator() (RelayedAckMessage const& m) const noexcept {
-			engine.handleAck(AckMessage{.seqNo = m.seqNo, .responder = m.responder, .gossip = m.gossip}, now, output);
+			engine.handleRelayedAck(m, now, output);
 		}
 		void operator() (NackMessage const& m) const noexcept {
 			engine.handleNack(m);
 		}
 		void operator() (LeaveMessage const& m) const noexcept {
-			engine.handleLeave(m, now, output);
+			engine.handleLeave(m, now, stamp, output);
 		}
 		void operator() (DisconnectMessage const& m) const noexcept {
-			engine.handleDisconnect(m, src, now, output);
+			engine.handleDisconnect(m, src, now, stamp, output);
 		}
 		void operator() (BroadcastMessage const& m) const noexcept {
 			engine.handleBroadcast(m, src, now);
 		}
 	};
 
-	std::visit(Visitor{*this, srcAddress, trust, nowMs, out}, message);
+	std::visit(Visitor{*this, srcAddress, nowMs, stamp, out}, message);
 	refreshNextSuspicion();
 	_counters.outputLost += out.lost;
 
@@ -2328,6 +2523,11 @@ makeTribeEngine(MemoryManager& memManager,
 				Address selfAddress,
 				MembershipSettings const& settings,
 				uint64 rngSeed) noexcept {
+	// A recording is good for twice the difference of the clocks: its sender may have been ahead, and the receiver behind.
+	if (settings.tombstoneTtlMs < 2U * uint64{settings.maxClockSkewMs}) {
+		return makeError(TribeError::InvalidSettings, "tombstoneTtlMs is less than twice maxClockSkewMs");
+	}
+
 	auto maybeModel = makeTribeModel(memManager, self, settings);
 	if (!maybeModel) {
 		return maybeModel.moveError();

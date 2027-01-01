@@ -53,6 +53,7 @@ struct Options {
 	uint32             partitionSeconds{30};
 	uint32             delayMs{10};
 	uint32             maxDelayMs{0};
+	uint32             replaySeconds{30};
 };
 
 
@@ -73,6 +74,9 @@ findProblem(Options const& options) noexcept {
 	if (options.delayMs < ScaleSimulation::StepMs || options.maxDelayMs < options.delayMs
 		|| options.maxDelayMs > 10000) {
 		return "--delay-ms must be 10 or more, and --max-delay-ms between it and 10000";
+	}
+	if (!isShare(simulation.replay) || options.replaySeconds > 600) {
+		return "--replay is a share between 0 and 1, and --replay-seconds 600 at most";
 	}
 	if (!isShare(simulation.loss) || !isShare(simulation.kill) || !isShare(simulation.churn)
 		|| !isShare(simulation.partition)) {
@@ -175,6 +179,8 @@ main(int argc, char const* argv[]) {
 					{{"d", "delay-ms"}, "Time a datagram takes (default: 10)", &options.delayMs},
 					{{"D", "max-delay-ms"}, "Longest time, if it varies", &options.maxDelayMs},
 					{{"E", "clock-error-ms"}, "How far each clock may be ahead or behind (default: 0)", &simulation.maxClockErrorMs},
+					{{"R", "replay"}, "Share of the datagrams that are recorded and sent again", &simulation.replay},
+					{{"W", "replay-seconds"}, "They come again within this time (default: 30)", &options.replaySeconds},
 					{{"l", "loss"}, "Share of the datagrams that get lost, such as 0.01", &simulation.loss},
 					{{"k", "kill"}, "Share of the nodes that die at once", &simulation.kill},
 					{{"K", "kill-at"}, "When they die, in seconds (default: 30)", &options.killAt},
@@ -218,6 +224,7 @@ main(int argc, char const* argv[]) {
 	simulation.churnFromMs     = TimestampMs{options.churnFrom} * 1000U;
 	simulation.partitionFromMs = TimestampMs{options.partitionAt} * 1000U;
 	simulation.partitionMs     = (simulation.partition > 0) ? TimestampMs{options.partitionSeconds} * 1000U : 0U;
+	simulation.replayMs        = (simulation.replay > 0) ? TimestampMs{options.replaySeconds} * 1000U : 0U;
 	simulation.minDelayMs      = options.delayMs;
 	simulation.maxDelayMs      = options.maxDelayMs;
 

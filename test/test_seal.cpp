@@ -30,6 +30,7 @@
 
 #include <array>
 #include <cstddef>  // std::ptrdiff_t
+#include <limits>
 #include <vector>
 
 
@@ -58,7 +59,7 @@ struct TestSeal : public ::testing::Test {
 	static MemoryView viewOf(std::vector<byte> const& bytes) { return wrapMemory(bytes.data(), bytes.size()); }
 
 	static int errorOf(Seal& seal, std::vector<byte> const& datagram) {
-		auto const result = seal.open(viewOf(datagram));
+		auto const result = seal.open(viewOf(datagram), Now);
 
 		return result ? 0 : result.getError().value();
 	}
@@ -98,7 +99,7 @@ TEST_F(TestSeal, memberReadsWhatAnotherMemberWrote) {
 	auto       sender   = makeSeal(1, "secret");
 	auto       receiver = makeSeal(1, "secret");
 	auto const message  = ping();
-	auto const envelope = receiver.open(viewOf(closed(sender, message))).unwrap();
+	auto const envelope = receiver.open(viewOf(closed(sender, message)), Now).unwrap();
 
 	EXPECT_EQ(1U, envelope.header.key);
 	EXPECT_EQ(Now, envelope.header.stamp);
@@ -164,7 +165,7 @@ TEST_F(TestSeal, withoutASecretNothingIsSigned) {
 	Seal seal{Cluster};
 	EXPECT_EQ(0U, seal.signingKey());
 	auto const datagram = closed(seal, ping());
-	EXPECT_EQ(0U, seal.open(viewOf(datagram)).unwrap().header.key);
+	EXPECT_EQ(0U, seal.open(viewOf(datagram), Now).unwrap().header.key);
 
 	auto const signedSize = [] {
 		auto other = makeSeal(1, "secret");
@@ -258,7 +259,7 @@ TEST_F(TestSeal, keysThatCanNotWorkAreRefused) {
 TEST_F(TestSeal, eachDatagramIsLaterThanTheOneBefore) {
 	auto       seal    = makeSeal(1, "secret");
 	auto const stampAt = [&seal](uint64 now) {
-		return seal.open(viewOf(closed(seal, ping(), now))).unwrap().header.stamp;
+		return seal.open(viewOf(closed(seal, ping(), now)), now).unwrap().header.stamp;
 	};
 
 	EXPECT_EQ(Now, stampAt(Now));
@@ -269,6 +270,25 @@ TEST_F(TestSeal, eachDatagramIsLaterThanTheOneBefore) {
 	// Set back by more than others accept: then it begins anew with the right time.
 	EXPECT_EQ(Now - 20'000'000U, stampAt(Now - 20'000'000U));
 	EXPECT_EQ(Now - 20'000'000U + 1U, stampAt(Now - 20'000'000U));
+}
+
+
+TEST_F(TestSeal, recordingIsNoticedByItsTime) {
+	constexpr uint64 Skew = 15'000'000U;
+
+	auto       seal     = makeSeal(1, "secret");
+	auto const datagram = closed(seal, ping());
+	auto const trustAt  = [&](uint64 now) { return seal.open(viewOf(datagram), now).unwrap().trust; };
+
+	EXPECT_EQ(SenderTrust::ClusterMember, trustAt(Now));
+	EXPECT_EQ(SenderTrust::ClusterMember, trustAt(Now + Skew));
+	EXPECT_EQ(SenderTrust::ClusterMember, trustAt(Now - Skew));
+	EXPECT_EQ(0U, seal.counters().wrongTime);
+	EXPECT_EQ(SenderTrust::WrongTime, trustAt(Now + Skew + 1U));
+	EXPECT_EQ(SenderTrust::WrongTime, trustAt(Now - Skew - 1U));
+	EXPECT_EQ(SenderTrust::WrongTime, trustAt(0));
+	EXPECT_EQ(SenderTrust::WrongTime, trustAt(std::numeric_limits<uint64>::max()));
+	EXPECT_EQ(4U, seal.counters().wrongTime);
 }
 
 

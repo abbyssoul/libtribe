@@ -258,7 +258,7 @@ def main() -> int:
         check(last["joined"] == 2 and last["suspected"] >= 1 and last["died"] == 1, f"Peer 2 counted a death: {last}")
         check(last["probesFailed"] >= 1 and last["probes"] >= last["probesUnanswered"] >= last["probesFailed"],
               f"Peer 2 counted its probes: {last}")
-        check(last["notSigned"] == 0 and last["wrongSignature"] == 0 and last["fromFuture"] == 0 and last["undecodable"] == 0 and last["outputLost"] == 0,
+        check(last["notSigned"] == 0 and last["wrongSignature"] == 0 and last["wrongTime"] == 0 and last["misdirected"] == 0 and last["fromFuture"] == 0 and last["undecodable"] == 0 and last["outputLost"] == 0,
               f"Peer 2 understood all, and lost nothing: {last}")
 
     # 7. The collector got the same numbers.

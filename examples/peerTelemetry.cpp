@@ -63,6 +63,9 @@ tribe::example::writeMetrics(metriq::Writer& out, PeerNumbers const& numbers) {
 	out.number({{"reason", "not_signed"}}, numbers.refused.notSigned);
 	out.number({{"reason", "unknown_key"}}, numbers.refused.unknownKey);
 	out.number({{"reason", "wrong_signature"}}, numbers.refused.wrongSignature);
+	out.number({{"reason", "wrong_time"}}, numbers.refused.wrongTime);
+	out.number({{"reason", "misdirected"}}, total.misdirected);
+	out.number({{"reason", "not_asked"}}, total.notAsked);
 	out.number({{"reason", "from_future"}}, total.fromFuture);
 	out.number({{"reason", "undecodable"}}, numbers.refused.undecodable);
 	out.endMetric();

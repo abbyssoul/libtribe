@@ -317,14 +317,16 @@ All members of a cluster share a secret, and sign each datagram with it. `Seal` 
 - **The secret can be changed while the cluster runs,** as a node accepts two: `addKey()` on all nodes, then `signWith()` on
   all nodes, then `removeKey()`.
 
-A signature tells that the sender is a member, but not which one, and members are believed. It does not hide the content. And
-recorded datagrams are still accepted: the rules against that are [not built yet](proposals/wire-version-2.md#steps).
+A signature tells that the sender is a member, but not which one, and members are believed. It does not hide the content. What
+happens to datagrams that somebody records and sends again is [below](#44-recorded-datagrams).
 
 **Other protection,** such as DTLS, can take the place of `Seal`. Then the driver reads messages with `MessageParser`, and tells
 `TribeEngine::onMessage` what it found:
 
 - `SenderTrust::Untrusted`: the sender did **not** prove that it belongs to the cluster.
-- `SenderTrust::ClusterMember`: it did. This is the default, and right for what `Seal::open()` returns.
+- `SenderTrust::ClusterMember`: it did. This is the default.
+
+Then that protection has to keep recordings away as well, as DTLS does.
 
 ### 4.2 Exact Handling Matrix
 
@@ -337,6 +339,9 @@ recorded datagrams are still accepted: the rules against that are [not built yet
 | `PingReq` | **No** | **`ClusterMember`** | Apply gossip, relay `Ping` to `targetAddress` | **No** |
 | `Leave`, `Disconnect` | Yes | `ClusterMember` | Stop tracking the sender | Removes the sender |
 | `ConnectRequest` | Any | `Untrusted` | Reply `Rejected` | No |
+| `ConnectRequest` | Any | `WrongTime` | Reply `Rejected` with `ClockSkew` | No |
+| `Rejected` with `ClockSkew` | Any | `WrongTime` | If it answers a request under way, tell the driver: `ClockRefused` | No |
+| Any other | Any | `WrongTime` | Silently drop | No |
 | `ConnectRequest` | No | `ClusterMember` | Admit, [splitting an edge](#14-joining-a-full-node) if full; else `Redirect` or `Rejected` | Only via explicit Join |
 
 An id or an address in a datagram proves nothing, as anybody can write those of a member into it. So being in the active
@@ -355,6 +360,31 @@ altering `A`'s worldview**:
 - If `B` wishes to be actively tracked by `A`, `B` must send an explicit `ConnectRequest` and go through `A`'s normal
   capacity check (`maxPeers`), admission policy (`allowedToJoin`), and redirect flow (`ConnectResponseRedirect`).
 
+### 4.4 Recorded Datagrams
+
+Whoever can listen to the network can record a signed datagram, and send it again. Its signature is still right. So a message
+that came through `Seal` only has an effect if all of this holds:
+
+- **It was sent just now:** its `stamp` is at most `maxClockSkewMs` (15 s) away from the receiver's clock. As both clocks can be
+  wrong, a recording is good for 30 s at most. Tombstones have to last as long, so `makeTribeEngine()` refuses settings where
+  they do not.
+- **It was sent to this node:** `to` is its id. Only a `ConnectRequest`, a `Broadcast` and the check of an entry point can leave it open.
+- **A `ConnectRequest` was sent to one of its addresses.** `toAddress` has to be the own address, or one that was given to
+  `addOwnAddress()`. A node behind a load balancer needs that. One that does not know its address can not check it.
+- **A `ConnectRequest`, `Leave` or `Disconnect` is later than the message that made the link** to the peer. So it can not undo
+  what came after it.
+- **An answer was asked for:** the `token` is that of a request under way, a `RelayedAck` or `Nack` comes from a helper that was
+  asked about this probe, and each counts once.
+
+A newcomer is reached at the `address` that it has signed, and not at the one that the datagram came from. A `Ping` of a peer is
+answered at the address of the peer. So whoever sends a recording does not even get an answer. A recorded `Ping` or `Ack` is no
+sign of life, as it is not later than the last one.
+
+**What is left:** within 30 s, a recorded `ConnectRequest` can bring back a link that both sides have given up since. The next
+`Ping` ends it again.
+
+**What it needs:** clocks that agree, and tokens that do not repeat. Seed the engine with real random numbers.
+
 ---
 
 ## 5. Wire Protocol (Version 2)
@@ -363,8 +393,7 @@ All protocol messages are framed inside a single datagram with a maximum payload
 **`Gossip::MaxMessageSize = 1200` bytes** (safe under standard IPv4 and IPv6 path MTUs without UDP fragmentation).
 All multi-byte integers are encoded in **little-endian byte order**. Only the octets of an IP address are in network order.
 
-This is the format of the [proposal for version 2](proposals/wire-version-2.md). Its rules for stamps, tokens and addresses
-are not checked yet.
+This is the format of the [proposal for version 2](proposals/wire-version-2.md).
 
 ### 5.1 Common 48-Byte Header
 
@@ -426,8 +455,8 @@ A driver integrates `TribeEngine` using a single wakeup timer and a single datag
 2. Tell the time with `engine.setClock(nowMs, wallMs)`, now and with each batch of datagrams, and register the entry points with
    `engine.addBootstrap(address, nowMs)`.
 3. On each received datagram:
-   - Check its signature and read it with `seal.open(datagram)`.
-   - Call `engine.onMessage(nowMs, srcAddr, message)`.
+   - Check its signature and read it with `seal.open(datagram, wallTimeUs)`.
+   - Pass what it returns to `engine.onMessage(nowMs, srcAddr, opened)`.
    - Write emitted `StepOutput::directives` (`SendDatagram`) with `seal.close(message, wallTimeUs, buffer)`, send them, and handle `StepOutput::events` (`PeerJoined`,
      `PeerSuspected`, `PeerRefuted`, `PeerDead`, `PeerLeft`, `PeerRemoved`, `SelfRefuted`).
    - Re-arm the single timer to `engine.nextDeadlineMs()`.
@@ -467,6 +496,8 @@ suspect it. Each peer makes about 55 series, so let only some peers of a large c
 | `joinsSentOn` | Newcomers that were sent to another node, or turned away |
 | `untrusted` | Messages that the driver passed on with `SenderTrust::Untrusted` |
 | `fromFuture` | Claims that were ignored, as their `gen` lies in the future. If it grows, a clock is wrong, here or elsewhere |
+| `misdirected` | Messages for another node. Somebody sends recordings, or others use an address that this node does not know: see `addOwnAddress()` |
+| `notAsked` | Answers that nobody waits for. Some come late on a slow network |
 | `rumorsDisplaced` | Rumors that made room for newer ones too early. If it grows, raise `maxGossipEntries` |
 | `outputLost` | Output that did not fit into a step. Anything but 0 is a fault of the engine: please report it |
 
@@ -475,4 +506,5 @@ suspect it. Each peer makes about 55 series, so let only some peers of a large c
 | `notSigned` | Somebody has no secret |
 | `unknownKey` | Signed with a secret that this node does not have. If it grows after a change of the secret, a node was forgotten |
 | `wrongSignature` | Changed on the way, or from somebody with another secret |
+| `wrongTime` | Sent more than `maxClockSkewMs` ago, or in the future. A clock is wrong, or somebody sends recordings |
 | `undecodable` | Not a message, or one of another version or cluster |

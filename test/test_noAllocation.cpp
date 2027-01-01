@@ -214,9 +214,9 @@ TEST(TestNoAllocation, signedDatagramsDoNotAllocate) {
 		ASSERT_TRUE(seal.removeKey(1).isOk());
 		auto const datagram = seal.close(LeaveMessage{.nodeInfo = {.id = {2}, .gen = 1}}, 1, wrapMemory(storage));
 		ASSERT_TRUE(datagram.isOk());
-		EXPECT_TRUE(seal.open(*datagram).isOk());
+		EXPECT_TRUE(seal.open(*datagram, 1).isOk());
 		storage[60] = static_cast<byte>(storage[60] ^ 1U);
-		EXPECT_TRUE(seal.open(*datagram).isError());
+		EXPECT_TRUE(seal.open(*datagram, 1).isError());
 	}
 	EXPECT_EQ(before, allocationCount);
 }

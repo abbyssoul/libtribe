@@ -38,7 +38,9 @@ The driver owns networking, timers, clocks, secrets and configuration loading. F
 [generations](docs/protocol.md#21-node-identity-and-incarnation).
 
 `Seal` turns messages into signed datagrams, and refuses those that nobody of the cluster has signed. Give it the secret
-with `seal.addKey(1, secret)`. Messages are [not encrypted](docs/protocol.md#41-signatures):
+with `seal.addKey(1, secret)`. Recorded datagrams that somebody sends again have
+[no effect](docs/protocol.md#44-recorded-datagrams), if the clocks of all nodes agree within 15 s. Messages are
+[not encrypted](docs/protocol.md#41-signatures):
 
 ```cpp
 #include <tribe/protocol/seal.hpp>
@@ -54,13 +56,13 @@ onDatagram(tribe::TribeEngine& engine,
            tribe::Address const& srcAddress,
            Solace::MemoryView datagram,
            auto&& sendDatagram) {
-	auto const maybeOpened = seal.open(datagram);
+	auto const maybeOpened = seal.open(datagram, wallTimeUs);
 	if (!maybeOpened) {
 		return Solace::Ok();  // From a stranger, or damaged: counted in seal.counters()
 	}
 
 	engine.setClock(nowMs, wallTimeUs / 1000);
-	auto maybeOut = engine.onMessage(nowMs, srcAddress, (*maybeOpened).message);
+	auto maybeOut = engine.onMessage(nowMs, srcAddress, *maybeOpened);
 	if (!maybeOut) {
 		return maybeOut.moveError();
 	}

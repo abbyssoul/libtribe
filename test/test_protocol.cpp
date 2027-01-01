@@ -264,7 +264,7 @@ TEST_F(TestProtocol, directTimeoutTriggersIndirectPingReqAndNackUpdatesLhm) {
 
 	// Helper sends Nack (proving local node is healthy, target didn't reply).
 	ASSERT_TRUE(engine.onMessage(1500, reqSend.destination,
-								 NackMessage{.seqNo = ping.seqNo, .targetId = ping.targetId}).isOk());
+								 NackMessage{.seqNo = ping.seqNo, .from = pingReq.to, .targetId = ping.targetId}).isOk());
 
 	// Indirect phase expires at t=1900 -> target becomes Suspected, LHM stays 0 because Nack arrived!
 	auto const suspectTick = engine.onTick(1900).unwrap();
@@ -370,7 +370,7 @@ TEST_F(TestProtocol, selfRefutationBumpsIncarnationAndLhm) {
 
 
 TEST_F(TestProtocol, tombstoneRejectsZombieResurrection) {
-	auto engine = makeEngine(MembershipSettings{.tombstoneTtlMs = 5000});
+	auto engine = makeEngine(MembershipSettings{.tombstoneTtlMs = 5000, .maxClockSkewMs = 2500});
 	ASSERT_TRUE(engine.onMessage(0, remoteAddr, ConnectRequest{.nodeInfo = peerNodeInfo}).isOk());
 	ASSERT_EQ(1U, engine.model().members().size());
 
@@ -1377,7 +1377,7 @@ TEST_F(TestOtherHolders, areToldOfOurOwnFindingButNotOfAHeardSuspicion) {
 							.seqNo = ping->seqNo, .responder = otherNodeInfo}).isOk());
 				} else if (auto const* req = std::get_if<PingRequestMessage>(&sent.message); req) {
 					ASSERT_TRUE(engine.onMessage(now, otherAddr, NackMessage{
-							.seqNo = req->seqNo, .targetId = req->targetId}).isOk());
+							.seqNo = req->seqNo, .from = otherNodeInfo.id, .targetId = req->targetId}).isOk());
 				}
 			}
 		}
@@ -1630,10 +1630,11 @@ TEST_F(TestProtocol, checkGivesUpWhenItIsOnlySentOn) {
 				auto const responder = isPeer ? NodeInfo{.id = ping->targetId, .gen = 1} : NodeInfo{.id = {99}, .gen = 1};
 				ASSERT_TRUE(engine.onMessage(now, sent.destination, AckMessage{
 						.seqNo = ping->seqNo, .responder = responder, .sample = sample}).isOk());
-			} else if (std::holds_alternative<ConnectRequest>(sent.message)) {
+			} else if (auto const* request = std::get_if<ConnectRequest>(&sent.message); request) {
 				++requests;
 				next = static_cast<uint8>((next % 250U) + 1U);
 				ASSERT_TRUE(engine.onMessage(now, sent.destination, ConnectResponseRedirect{
+						.token      = request->token,
 						.altAddress = makeIPv4Address(10, 0, 7, next, 5670),
 						.reason     = JoinRefusal::Overloaded}).isOk());
 			}
@@ -1932,7 +1933,7 @@ TEST_F(TestProtocol, statsCountProbesAndTheirFailures) {
 			} else if (auto const* ask = std::get_if<PingRequestMessage>(&sent.message); ask) {
 				++requests;
 				ASSERT_TRUE(engine.onMessage(now, otherAddr, NackMessage{
-						.seqNo = ask->seqNo, .targetId = ask->targetId}).isOk());
+						.seqNo = ask->seqNo, .from = otherNodeInfo.id, .targetId = ask->targetId}).isOk());
 			}
 		}
 	}

@@ -1,10 +1,11 @@
 # Proposal: version 2 of the wire format
 
-**Status:** agreed on 1 January 2027, with all four [decisions](#decisions). [Step 1](#after-step-1), the format, is
-built the same day: see [the protocol](../protocol.md#5-wire-protocol-version-2). So is [step 2](#after-step-2),
-generations as times. [Step 3](#after-step-3), signing in the library. The other rules are not
-checked yet. It is step 6 of the [plan for 1,000,000 peers](../scaling-to-1m.md#6-version-2-of-the-wire-format).
-[Encryption between peers](#later-a-channel-for-each-pair) can follow without another break.
+**Status:** agreed on 1 January 2027, with all four [decisions](#decisions). The library part is built: the
+[format](#after-step-1), [generations as times](#after-step-2), [signatures](#after-step-3) and [the rules against
+recordings](#after-step-4). [The protocol](../protocol.md#5-wire-protocol-version-2) describes it. `tribe_peer` and the
+proof with real computers are [still to do](#steps). It is step 6 of the [plan for 1,000,000
+peers](../scaling-to-1m.md#6-version-2-of-the-wire-format). [Encryption between peers](#later-a-channel-for-each-pair)
+can follow without another break.
 
 Version 1 finds dead peers and lets a cluster grow, but it believes too much: who a message is from, when it was sent,
 and how new a claim is. Version 2 closes that in one change, as each of its parts breaks compatibility.
@@ -20,8 +21,8 @@ and how new a claim is. Version 2 closes that in one change, as each of its part
 
 ## What is wrong today
 
-Tried on 1 January 2027 with a throwaway program and the engine at 74a314a. Only the number of pairs is calculated, and
-the last row comes from reading the code:
+**All of it is fixed since.** Tried on 1 January 2027 with a throwaway program and the engine at 74a314a. Only the
+number of pairs is calculated, and the last row comes from reading the code:
 
 | Weakness | What happens | Who can do it |
 | --- | --- | --- |
@@ -319,14 +320,49 @@ Each one ends with all tests, the fuzzers and `make scale-gates` passing:
 2. **Generations as times ([done](#after-step-2)).** From here on, each row of [What is wrong
    today](#what-is-wrong-today) gets a test, in the step that closes it.
 3. **`Seal` ([done](#after-step-3)),** with tests that change each byte of a datagram, and a fuzzer of its own.
-4. **Who, to whom and when:** the rules for stamps, tokens, addresses and helpers. The simulator gets clocks that
-   differ, and a recorder that repeats datagrams. New gates: no dead peer comes back, and no link is cut by a recording.
-5. **`tribe_peer`:** random ids, a good seed for random numbers, two secrets, and the new counters in its metrics. A
-   change of the secret while `verify_cluster.py` runs, without a false death.
+4. **Who, to whom and when ([done](#after-step-4)):** the rules for stamps, tokens, addresses and helpers. The simulator
+   gets clocks that differ, and a recorder that repeats datagrams. New gates: no dead peer comes back, and no link is
+   cut by a recording.
+5. **`tribe_peer`:** random ids, two secrets, and the new counters in its metrics. A change of the secret while
+   `verify_cluster.py` runs, without a false death.
 6. **Prove it:** 1,000,000 simulated nodes again, with joining, deaths, churn and 1% loss. Then 100,000 on real
    computers, where signing and longer messages cost something. Accept it if the busiest entry point stays below 5,000
    messages/s, and a signed `Ping` takes at most 10% more processor cycles than now.
 7. **Channels,** if wanted, as a proposal of their own.
+
+### After step 4
+
+All rules are built, as the protocol tells in [Recorded datagrams](../protocol.md#44-recorded-datagrams). Each of 22
+faults that were put into them on purpose is found by a test.
+
+**What a recorder can do to a cluster.** The simulator has one now (`--replay`), which needs no secret. 10,000 nodes,
+10% die after 30 s, and half of all messages are sent again within 30 s. One run each:
+
+| | Without the rules | With them | No recorder |
+| --- | --- | --- | --- |
+| Healthy peers declared dead in 120 s | **9,398** | **0** | 0 |
+| Links to dead nodes, 30 s and 60 s after the deaths | 1.5%, 0.36% | 0.18%, 0% | 0.11%, 0% |
+| One-sided links after 60 s and 90 s | 9.3%, 4.6% | 0.03%, 0% | 0%, 0% |
+| Traffic of a node at the end | 526 bytes/s | 459 | 408 |
+
+`make scale-gates` checks that, with three seeds.
+
+**Clocks that differ too much do less harm than [after step 2](#after-step-2).** Nobody is declared dead wrongly any
+more, as nobody accepts such a node in the first place. 5,000 nodes, of which 0.1% leave or return each second:
+
+| Clocks differ by up to | 14 s | 20 s | 30 s | 60 s |
+| --- | --- | --- | --- | --- |
+| Healthy peers declared dead in 120 s | 0 | 0 | 0 | 0 |
+| Can not join at the end | 0 | 0 | 2 of 4,592 | 48 of 4,592 |
+
+A node that is refused gets the event `ClockRefused`, which tells by how much the clocks differ. It believes that answer
+although its time is wrong too, as it has the token of its request.
+
+**The checks cost something:** a signed `Ping` with 8 rumours and its `Ack` take 12,300 cycles, 14% more than in version
+1, and 9,300 without rumours (6%). That is above the 10% that step 6 allows. An engine takes 13.1 KB.
+
+Two things were found on the way. A refusal was believed twice. And a check against old `Leave` messages is only needed
+when there are more departed nodes than tombstones, as who comes back has a higher generation. It stays for that case.
 
 ### After step 3
 

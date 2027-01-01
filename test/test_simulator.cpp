@@ -504,7 +504,8 @@ TEST(TestSimulator, clusterGrowsFarBeyondTheSizeOfAView) {
 
 TEST(TestSimulator, newsOfDeathsEndsOnceEverybodyHasHeard) {
 	ClusterSimulator sim{};
-	auto const       cfg = MembershipSettings{.probeIntervalMs = 400, .ackTimeoutMs = 120, .tombstoneTtlMs = 10000};
+	auto const		 cfg = MembershipSettings{
+		.probeIntervalMs = 400, .ackTimeoutMs = 120, .tombstoneTtlMs = 10000, .maxClockSkewMs = 5000};
 
 	constexpr std::size_t NodeCount = 17;
 	auto const            seedAddr  = sim.addNode(1, cfg, 1001).addr;

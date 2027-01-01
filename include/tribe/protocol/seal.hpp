@@ -35,6 +35,13 @@
 
 namespace tribe {
 
+/// A datagram that Seal has checked. Pass it to TribeEngine::onMessage().
+struct Opened {
+	Gossip::MessageHeader header{};
+	Message               message{};
+	SenderTrust           trust{SenderTrust::Untrusted};  ///< ClusterMember, or WrongTime.
+};
+
 /**
  * Turns messages into datagrams and back. With a secret, it signs them, and refuses what is not signed with one it knows.
  *
@@ -54,11 +61,12 @@ public:
 	static constexpr std::size_t TagSize = 16;  ///< Bytes of a signature, at the end of a datagram.
 	static constexpr std::size_t MaxKeys = 2;
 
-	/// Datagrams that open() has refused. The numbers only grow.
+	/// Datagrams that open() did not accept. The numbers only grow.
 	struct Counters {
 		Solace::uint64 notSigned{0};       ///< Somebody has no secret, but this node has one.
 		Solace::uint64 unknownKey{0};      ///< Signed with a secret that this node does not have.
 		Solace::uint64 wrongSignature{0};  ///< Changed on the way, or from somebody with another secret of the same number.
+		Solace::uint64 wrongTime{0};       ///< Recorded and sent again, or one of the two clocks is wrong. Not refused.
 		Solace::uint64 undecodable{0};     ///< Not a message, or one of another version or cluster.
 	};
 
@@ -97,10 +105,18 @@ public:
 
 	/**
 	 * Check and read a datagram. Nothing but its header is looked at before the signature is found to be right.
+	 * @param wallTimeUs Microseconds since 1970. A datagram that was sent at a time more than maxClockSkewMs away is marked as
+	 * 				 @c SenderTrust::WrongTime. The engine believes nothing of it, but answers a newcomer whose clock is wrong.
 	 * @return The message and its header, or why it is refused: @c TribeError::NotSigned, @c UnknownKey, @c WrongSignature,
 	 * 		   or an error of MessageParser.
 	 */
-	[[nodiscard]] Solace::Result<Envelope, Error> open(Solace::MemoryView datagram) noexcept;
+	[[nodiscard]] Solace::Result<Opened, Error> open(Solace::MemoryView datagram, Solace::uint64 wallTimeUs) noexcept;
+
+	/// True if @p stamp is at most @p maxClockSkewUs away from @p wallTimeUs.
+	[[nodiscard]] static constexpr bool
+	isTimely(Solace::uint64 stamp, Solace::uint64 wallTimeUs, Solace::uint64 maxClockSkewUs) noexcept {
+		return ((stamp > wallTimeUs) ? stamp - wallTimeUs : wallTimeUs - stamp) <= maxClockSkewUs;
+	}
 
 	[[nodiscard]] Counters const& counters() const noexcept { return _counters; }
 

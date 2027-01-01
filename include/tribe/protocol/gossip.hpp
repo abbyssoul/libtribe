@@ -259,6 +259,17 @@ using Message = std::variant<ConnectRequest,
 							 DisconnectMessage,
 							 BroadcastMessage>;
 
+/**
+ * What is known about the sender of a message, before the message itself is looked at.
+ *
+ * Seal finds this out. A driver with other protection, such as DTLS, tells it itself.
+ */
+enum class SenderTrust : Solace::uint8 {
+	Untrusted     = 0,  ///< Sender has not cryptographically proved cluster membership.
+	ClusterMember = 1,  ///< Sender belongs to this cluster, and has sent the message just now.
+	WrongTime     = 2,  ///< Sender belongs to this cluster, but the message is old, or one of the two clocks is wrong.
+};
+
 /// Decoded datagram: the header and the message. The ids of the header are those in the message.
 struct Envelope {
 	Gossip::MessageHeader header{};

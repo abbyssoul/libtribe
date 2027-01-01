@@ -23,6 +23,7 @@
 #define TRIBE_TRIBE_HPP
 
 #include "tribe/protocol/gossip.hpp"
+#include "tribe/protocol/seal.hpp"
 #include "tribe/tribeModel.hpp"
 
 #include <solace/arrayView.hpp>
@@ -37,17 +38,6 @@
 
 
 namespace tribe {
-
-/**
- * Cryptographic trust level assigned by the driver to an incoming datagram.
- *
- * libtribe performs no crypto or socket I/O itself; the driver verifies transport-layer
- * authentication (e.g. AEAD or HMAC with the cluster secret) and passes the resulting trust.
- */
-enum class SenderTrust : Solace::uint8 {
-	Untrusted     = 0,  ///< Sender has not cryptographically proved cluster membership.
-	ClusterMember = 1,  ///< Driver verified sender belongs to this cluster.
-};
 
 /// Directive instructing the driver to serialize and transmit a datagram.
 struct SendDatagram {
@@ -93,13 +83,20 @@ struct SelfRefuted {
 	Solace::uint64 newIncarnation{0};
 };
 
+/// A node that this one wanted to join has refused it, because the two clocks differ by too much.
+struct ClockRefused {
+	Address       by{};
+	Solace::int64 aheadMs{0};  ///< How far the clock here is ahead of that one. Negative: behind. 0: not known.
+};
+
 using MembershipEvent = std::variant<PeerJoined,
 									 PeerSuspected,
 									 PeerRefuted,
 									 PeerDead,
 									 PeerLeft,
 									 PeerRemoved,
-									 SelfRefuted>;
+									 SelfRefuted,
+									 ClockRefused>;
 
 
 /// Fixed-capacity inline output of a single engine step (never allocates).
@@ -137,6 +134,8 @@ struct EngineCounters {
 	Solace::uint64 joinsSentOn{0};       ///< Newcomers that were told to ask another node, or nobody.
 	Solace::uint64 untrusted{0};         ///< Messages without proof that the sender belongs to the cluster.
 	Solace::uint64 fromFuture{0};        ///< Generations that were ignored, as they lie in the future: a clock is wrong.
+	Solace::uint64 misdirected{0};       ///< Messages for another node: recorded, or its address is a wrong one.
+	Solace::uint64 notAsked{0};          ///< Answers that nobody asked for: too late, or recorded.
 	Solace::uint64 rumorsDisplaced{0};   ///< Rumors that made room for newer ones before they were sent often enough.
 	Solace::uint64 outputLost{0};        ///< Sum of StepOutput::lost. Anything but 0 is a fault of the engine.
 };
@@ -170,14 +169,16 @@ struct GossipQueueEntry {
 
 /// In-flight direct/indirect probe state tracked by the local failure detector.
 struct PendingProbe {
+	static constexpr std::size_t MaxHelpers = 8;  ///< MembershipSettings::indirectProbeCount has no effect above this.
+
 	bool                                                        active{false};
 	bool                                                        indirectPhase{false};
 	Solace::uint32                                              seqNo{0};
 	NodeID                                                      targetId{};
 	Address                                                     targetAddress{};
 	TimestampMs                                                 deadlineMs{0};
-	Solace::uint32                                              helpersContacted{0};
-	Solace::uint32                                              nacksReceived{0};
+	/// Helpers that were asked and did not answer yet. Only they can answer, and only once.
+	Solace::InplaceVector<NodeID, MaxHelpers>                   helpers{};
 	Solace::InplaceVector<Address, Gossip::MaxSamplesPerPacket> sentSamples{};
 };
 
@@ -210,6 +211,7 @@ struct PendingRelay {
 class TribeEngine {
 public:
 	static constexpr std::size_t MaxPendingRelays = 16;
+	static constexpr std::size_t MaxOwnAddresses  = 4;
 	static constexpr Solace::uint32 MaxRemindersPerProbe = 2;  ///< Suspects that are asked again at a time.
 	static constexpr Solace::uint32 RoundsToCheckADeath  = 3;  ///< Time for a peer to answer if its death is doubted.
 	/// Other holders are only told while a step has fewer datagrams than this. The rest is for answers and probes.
@@ -240,6 +242,7 @@ public:
 		, _leaving{rhs._leaving}
 		, _hasFilled{rhs._hasFilled}
 		, _farewell{rhs._farewell}
+		, _ownAddresses{rhs._ownAddresses}
 		, _clock{rhs._clock}
 		, _counters{rhs._counters}
 	{}
@@ -302,6 +305,21 @@ public:
 	[[nodiscard]] Solace::Result<void, Error>
 	addBootstrap(Address const& address, TimestampMs nowMs = 0) noexcept;
 
+	/// Others reach this node at @p address as well, such as through a load balancer. A request to join that was sent to
+	/// an address that is none of its own is ignored: it could be the recording of a request to another node.
+	[[nodiscard]] Solace::Result<void, Error>
+	addOwnAddress(Address const& address) noexcept;
+
+	/**
+	 * Process a datagram that Seal has opened.
+	 *
+	 * Somebody may have recorded it, and sends it again. So a message only has an effect if it was meant for this node, and if
+	 * it is not older than what it would undo. The address of a newcomer is the one that it has signed, and not @p srcAddress.
+	 */
+	[[nodiscard]] Solace::Result<StepOutput, Error>
+	onMessage(TimestampMs nowMs, Address const& srcAddress, Opened const& opened) noexcept;
+
+	/// Process a message that was not opened by Seal. Whatever protects it has to keep recordings away as well.
 	/// Process an incoming decoded protocol message from @p srcAddress at monotonic time @p nowMs.
 	[[nodiscard]] Solace::Result<StepOutput, Error>
 	onMessage(TimestampMs nowMs,
@@ -319,6 +337,28 @@ public:
 	leave(TimestampMs nowMs) noexcept;
 
 private:
+	/// When a message was sent, if Seal has checked that. Later messages of a sender have a higher one.
+	using Stamp = Solace::Optional<Solace::uint64>;
+
+	Solace::Result<StepOutput, Error>
+	process(TimestampMs nowMs,
+			Address const& srcAddress,
+			Message const& message,
+			SenderTrust trust,
+			Stamp stamp) noexcept;
+	/// True if this node is the receiver that @p message names.
+	bool isMeantForUs(Message const& message, bool isSealed) const noexcept;
+	bool isOwnAddress(Address const& address) const noexcept;
+	void refuseNewcomer(ConnectRequest const& req,
+						Address const& address,
+						JoinRefusal reason,
+						StepOutput& out) const noexcept;
+
+	/// Remember which message has made the link to a peer.
+	void noteLink(NodeID id, Stamp stamp) noexcept;
+	/// Note that a peer lives, unless the message may be a recording. @p isAnswer: it answers a question of this node.
+	static void noteSignOfLife(Peer& peer, bool isAnswer, TimestampMs nowMs, Stamp stamp) noexcept;
+
 	Solace::uint64 nextRandom() noexcept;
 	Solace::uint64 jitterDelayMs(Solace::uint64 baseMs) noexcept;
 	SeedToken      generateToken() noexcept;
@@ -406,20 +446,25 @@ private:
 
 	void handleConnectRequest(ConnectRequest const& req,
 							  Address const& srcAddress,
-							  SenderTrust trust,
 							  TimestampMs nowMs,
+							  Stamp stamp,
 							  StepOutput& out) noexcept;
 	void handleConnectAck(ConnectResponseAck const& ack,
 						  Address const& srcAddress,
 						  TimestampMs nowMs,
+						  Stamp stamp,
 						  StepOutput& out) noexcept;
 	void handleConnectRedirect(ConnectResponseRedirect const& redir,
 							   Address const& srcAddress,
 							   TimestampMs nowMs) noexcept;
-	void handleConnectRejected(Address const& srcAddress) noexcept;
+	void handleConnectRejected(ConnectResponseRejected const& rejected,
+							   TimestampMs nowMs,
+							   Stamp stamp,
+							   StepOutput& out) noexcept;
 	void handlePing(PingMessage const& ping,
 					Address const& srcAddress,
 					TimestampMs nowMs,
+					Stamp stamp,
 					StepOutput& out) noexcept;
 	void handlePingRequest(PingRequestMessage const& req,
 						   Address const& srcAddress,
@@ -427,12 +472,17 @@ private:
 						   StepOutput& out) noexcept;
 	void handleAck(AckMessage const& ack,
 				   TimestampMs nowMs,
+				   Stamp stamp,
 				   StepOutput& out) noexcept;
+	void handleRelayedAck(RelayedAckMessage const& ack, TimestampMs nowMs, StepOutput& out) noexcept;
 	void handleNack(NackMessage const& nack) noexcept;
-	void handleLeave(LeaveMessage const& leaveMsg, TimestampMs nowMs, StepOutput& out) noexcept;
+	/// Note that @p helper has answered the probe under way. False if it was not asked, or has answered already.
+	bool takeHelper(Solace::uint32 seqNo, NodeID targetId, NodeID helper) noexcept;
+	void handleLeave(LeaveMessage const& leaveMsg, TimestampMs nowMs, Stamp stamp, StepOutput& out) noexcept;
 	void handleDisconnect(DisconnectMessage const& msg,
 						  Address const& srcAddress,
 						  TimestampMs nowMs,
+						  Stamp stamp,
 						  StepOutput& out) noexcept;
 	void handleBroadcast(BroadcastMessage const& bcast,
 						 Address const& srcAddress,
@@ -502,6 +552,7 @@ private:
 	bool                                                 _leaving{false};
 	bool                                                 _hasFilled{false};  ///< Had targetPeers since it was empty.
 	Farewell                                             _farewell{};
+	Solace::InplaceVector<Address, MaxOwnAddresses>      _ownAddresses{};  ///< Besides _selfAddress
 	Solace::Optional<Solace::uint64>                     _clock{};  ///< Milliseconds since 1970 at monotonic time 0.
 	EngineCounters                                       _counters{};
 };

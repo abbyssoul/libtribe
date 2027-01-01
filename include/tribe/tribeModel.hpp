@@ -134,6 +134,9 @@ struct Peer {
 	Solace::uint16 flapScore{0};          ///< Ringpop-style flap dampening penalty score.
 	TimestampMs    lastHeardMs{0};        ///< Monotonic timestamp when we last heard directly/indirectly from peer.
 	TimestampMs    lastStateChangeMs{0};  ///< Monotonic timestamp of the previous state transition.
+	/// When the peer has sent the message that made this link, and the latest one that we got. A recording is never later.
+	Solace::uint64 linkedStamp{0};
+	Solace::uint64 latestStamp{0};
 	/// Some that have this peer in their view as well. They are told directly when something happens to it.
 	Solace::InplaceVector<Address, MaxOtherHolders> otherHolders{};
 };
@@ -172,7 +175,9 @@ struct MembershipSettings {
 	Solace::uint32 suspicionConfirmations{3};  ///< Lifeguard Dogpile confirmation cap K.
 	Solace::uint32 indirectProbeCount{3};    ///< Number of relay peers k for PingReq.
 	Solace::uint32 retransmitMult{3};        ///< Gossip retransmit multiplier lambda.
-	Solace::uint32 tombstoneTtlMs{30000};    ///< Duration (ms) dead/left tombstones reject stale rumors.
+	/// Duration (ms) dead/left tombstones reject stale rumors. At least twice maxClockSkewMs, as recordings are good for
+	/// that long.
+	Solace::uint32 tombstoneTtlMs{30000};
 	Solace::uint32 seedRetryMs{2000};        ///< Delay (ms) between outbound JoinReq retries to a seed.
 	Solace::uint32 maxJoinsUnderWay{4};      ///< ConnectRequests that wait for an answer at a time.
 	Solace::uint32 bootstrapCheckMs{900000};  ///< An entry point is pinged about twice in this time. 0: never.

@@ -45,6 +45,7 @@ errorDescription(int code) noexcept {
 	case TribeError::UnknownKey:         return "No secret with this number";
 	case TribeError::WrongSignature:     return "Wrong signature";
 	case TribeError::InvalidKey:         return "Secret can not be used or removed";
+	case TribeError::InvalidSettings:    return "Settings do not fit together";
 	case TribeError::Unauthorized:       return "Unauthorized join request";
 	case TribeError::Forbidden:          return "Joining is forbidden";
 	case TribeError::Overloaded:         return "Node peer capacity is full";

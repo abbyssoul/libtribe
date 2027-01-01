@@ -160,6 +160,7 @@ LLVMFuzzerTestOneInput(std::uint8_t const* data, std::size_t size) {
 			.bootstrapCheckMs      = 2000,
 			.maxSplitsPerSecond    = data[3] % 3U,
 			.maxBootstrapBackoffMs = 1200,
+			.maxClockSkewMs        = 2500,
 			.seedTtl               = 3,
 			.isPromiscuous         = promiscuous,
 			.allowedToJoin         = allowJoin,
@@ -226,10 +227,11 @@ LLVMFuzzerTestOneInput(std::uint8_t const* data, std::size_t size) {
 			nowMs += static_cast<TimestampMs>(arg & 0x1FU);
 
 			ByteReader reader{raw};
-			auto const maybeMsg = parser.parse(reader, clusterId);
-			if (!maybeMsg) {
+			auto const maybeEnvelope = parser.parseEnvelope(reader);
+			if (!maybeEnvelope || (*maybeEnvelope).header.clusterId != clusterId) {
 				continue;
 			}
+			auto const* maybeMsg = &(*maybeEnvelope).message;
 
 			auto const srcAddr = pickSenderAddress(arg);
 			auto const trust   = (op == 0U) ? SenderTrust::Untrusted : SenderTrust::ClusterMember;
@@ -238,7 +240,15 @@ LLVMFuzzerTestOneInput(std::uint8_t const* data, std::size_t size) {
 			bool const pingFromNonMember = std::holds_alternative<PingMessage>(*maybeMsg)
 					&& engine.model().findMember(std::get<PingMessage>(*maybeMsg).origin.id).isNone();
 
-			auto const maybeOut = engine.onMessage(nowMs, srcAddr, *maybeMsg, trust);
+			// With a clock, members send through a seal. Their time decides then, and is another one than that of the input.
+			bool const isSealed = hasClock && trust == SenderTrust::ClusterMember;
+			auto const maybeOut = isSealed
+					? engine.onMessage(nowMs, srcAddr, Opened{
+							.header  = (*maybeEnvelope).header,
+							.message = *maybeMsg,
+							.trust   = ((arg & 0x20U) != 0U) ? SenderTrust::WrongTime : trust,
+					})
+					: engine.onMessage(nowMs, srcAddr, *maybeMsg, trust);
 			check(maybeOut.isOk());
 			verifyEngineInvariants(engine, *maybeOut, clusterId, latestGen());
 
@@ -253,6 +263,11 @@ LLVMFuzzerTestOneInput(std::uint8_t const* data, std::size_t size) {
 				} else {
 					check((*maybeOut).directives.empty());
 				}
+			} else if (isSealed && (arg & 0x20U) != 0U) {
+				// Nothing that comes at the wrong time changes the view.
+				check(engine.model().members().size() == before.memberCount);
+				check(engine.self().gen == before.selfGen);
+				check(engine.tombstones().size() == before.tombstoneCount);
 			} else if (pingFromNonMember) {
 				// Worldview invariant: Ping from an authenticated non-member never adds it to our active view.
 				auto const originId = std::get<PingMessage>(*maybeMsg).origin.id;

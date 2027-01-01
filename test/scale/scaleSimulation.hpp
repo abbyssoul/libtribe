@@ -44,6 +44,8 @@ struct SimulationSettings {
 	TimestampMs     minDelayMs{10};  ///< Each datagram takes a random time between these two.
 	TimestampMs     maxDelayMs{10};
 	Solace::uint32  maxClockErrorMs{0};  ///< Each clock is ahead or behind by up to this.
+	Solace::float64 replay{0};       ///< Share of the datagrams that somebody records, and sends again once.
+	TimestampMs     replayMs{0};     ///< They come again at a random time within this.
 	Solace::float64 loss{0};         ///< Share of the datagrams that get lost.
 
 	Solace::float64 kill{0};         ///< Share of the nodes that die at the same moment, at killAtMs.
@@ -141,6 +143,7 @@ private:
 		Solace::uint64 random{0};
 		Solace::uint64 firstGeneration{0};  ///< Of the running process.
 		Solace::uint32 sent{0};
+		Solace::uint64 lastStamp{0};
 		bool           up{false};
 		bool           cutOff{false};       ///< On the smaller side of a partition.
 	};

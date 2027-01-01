@@ -152,8 +152,8 @@ Seal::close(Message const& message, uint64 wallTimeUs, MutableMemoryView dest) n
 }
 
 
-Result<Envelope, Error>
-Seal::open(MemoryView datagram) noexcept {
+Result<Opened, Error>
+Seal::open(MemoryView datagram, uint64 wallTimeUs) noexcept {
 	MessageParser const parser{};
 	ByteReader          reader{datagram};
 
@@ -202,7 +202,16 @@ Seal::open(MemoryView datagram) noexcept {
 		return maybeMessage.moveError();
 	}
 
-	return Ok(Envelope{.header = header, .message = maybeMessage.moveResult()});
+	bool const timely = isTimely(header.stamp, wallTimeUs, _maxClockSkewUs);
+	if (!timely) {
+		_counters.wrongTime += 1U;
+	}
+
+	return Ok(Opened{
+			.header  = header,
+			.message = maybeMessage.moveResult(),
+			.trust   = timely ? SenderTrust::ClusterMember : SenderTrust::WrongTime,
+	});
 }
 
 }  // End of namespace tribe

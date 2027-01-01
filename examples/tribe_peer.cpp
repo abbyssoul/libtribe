@@ -46,6 +46,7 @@
 #include <fstream>
 #include <iostream>
 #include <optional>
+#include <random>
 #include <string>
 
 
@@ -179,7 +180,9 @@ public:
 		, _wantedReceiveBuffer{socketSettings.receiveBufferBytes}
 		, _statsInterval{statsInterval}
 		, _sendLeaveOnStop{sendLeaveOnStop} {
-		auto const rngSeed = (selfInfo.id.low << 32U) ^ _boundAddress.port ^ 0x517CC1B727220A95ULL;
+		// Tokens are made from this. With the same ones after a restart, recorded answers would be believed.
+		std::random_device entropy{};
+		auto const         rngSeed = (static_cast<uint64>(entropy()) << 32U) | entropy();
 		auto maybeEngine = makeTribeEngine(selfInfo, _boundAddress, settings, rngSeed);
 		if (!maybeEngine) {
 			throw std::runtime_error{"Failed to allocate TribeEngine"};
@@ -336,13 +339,14 @@ private:
 		auto const& refused = _seal.counters();
 		_log.info("[STATS] node={} members={} suspects={} seeds={} rumorsWaiting={} tombstones={} lhm={} probes={} "
 				  "probesUnanswered={} probesFailed={} joined={} suspected={} refuted={} died={} left={} released={} "
-				  "selfRefuted={} joinsSentOn={} fromFuture={} notSigned={} "
-				  "unknownKey={} wrongSignature={} undecodable={} rumorsDisplaced={} outputLost={}",
+				  "selfRefuted={} joinsSentOn={} fromFuture={} misdirected={} notAsked={} "
+				  "notSigned={} unknownKey={} wrongSignature={} wrongTime={} undecodable={} rumorsDisplaced={} outputLost={}",
 				  fmt::streamed(_engine.self().id), stats.members, stats.suspects, stats.seeds, stats.rumorsWaiting,
 				  stats.tombstones, stats.localHealthMultiplier, total.probes, total.probesUnanswered,
 				  total.probesFailed, total.joined, total.suspected, total.refuted, total.died, total.left,
 				  total.released, total.selfRefuted, total.joinsSentOn, total.fromFuture,
-				  refused.notSigned, refused.unknownKey, refused.wrongSignature, refused.undecodable,
+				  total.misdirected, total.notAsked, refused.notSigned, refused.unknownKey, refused.wrongSignature,
+				  refused.wrongTime, refused.undecodable,
 				  total.rumorsDisplaced, total.outputLost);
 	}
 
@@ -384,6 +388,9 @@ private:
 							  _engine.model().members().size());
 				} else if constexpr (std::is_same_v<T, SelfRefuted>) {
 					_log.info("[REFUTE] node={} newGen={}", selfId, e.newIncarnation);
+				} else if constexpr (std::is_same_v<T, ClockRefused>) {
+					_log.warning("node={} {} refuses this node, as the clocks differ: the one here is {} ms ahead", selfId,
+								 fmt::streamed(e.by), e.aheadMs);
 				}
 			}, ev);
 		}
@@ -461,7 +468,7 @@ private:
 	}
 
 	void onDatagram(TimestampMs now, Address const& srcAddr, MemoryView payload) {
-		auto const maybeOpened = _seal.open(payload);
+		auto const maybeOpened = _seal.open(payload, wallTimeUs());
 		if (!maybeOpened) {
 			return;  // Counted by the seal: a line in the log for each would let anybody fill it
 		}
@@ -473,12 +480,7 @@ private:
 					  fmt::streamed(redir.altAddress));
 		}
 
-		if (auto const* rejected = std::get_if<ConnectResponseRejected>(&message);
-			rejected && rejected->reason == JoinRefusal::ClockSkew) {
-			_log.warning("{} does not accept this node: the clock here is ahead of the one there", fmt::streamed(srcAddr));
-		}
-
-		auto const out = _engine.onMessage(now, srcAddr, message);
+		auto const out = _engine.onMessage(now, srcAddr, *maybeOpened);
 		if (out) {
 			executeStep(*out);
 		}
