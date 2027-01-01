@@ -24,85 +24,119 @@
 
 #include <solace/utils.hpp>
 
+#include <algorithm>
+#include <cstddef>
+
 
 using namespace Solace;
 
 
 namespace tribe {
 
+namespace /* anonymous */ {
+
+/// The compiler makes one load of this.
+template <typename T>
+T
+loadLE(byte const* bytes) noexcept {
+	T value = 0;
+	for (std::size_t i = 0; i < sizeof(T); ++i) {
+		value = static_cast<T>(value | static_cast<T>(static_cast<T>(bytes[i]) << (8U * i)));
+	}
+
+	return value;
+}
+
+NodeID
+loadNodeID(byte const* bytes) noexcept {
+	return {.low = loadLE<uint64>(bytes), .high = loadLE<uint64>(bytes + sizeof(uint64))};
+}
+
+constexpr ByteReader::size_type NodeIDSize   = 2U * sizeof(uint64);
+constexpr ByteReader::size_type NodeInfoSize = NodeIDSize + sizeof(uint64);
+
+NodeInfo
+loadNodeInfo(byte const* bytes) noexcept {
+	return {.id = loadNodeID(bytes), .gen = loadLE<uint64>(bytes + NodeIDSize)};
+}
+
+}  // anonymous namespace
+
+
+byte const*
+Decoder::take(ByteReader::size_type size) noexcept {
+	auto const rest = _src.viewRemaining();
+	if (rest.size() < size || !_src.advance(size)) {
+		return nullptr;
+	}
+
+	return static_cast<byte const*>(rest.dataAddress());
+}
+
+
 Result<uint8, Error>
 Decoder::readUInt8() noexcept {
-	uint8 value = 0;
-	if (auto const res = _src.readLE(value); !res) {
+	auto const* bytes = take(sizeof(uint8));
+	if (!bytes) {
 		return makeError(TribeError::TruncatedMessage, "Decoder::readUInt8");
 	}
 
-	return Ok(value);
+	return Ok(loadLE<uint8>(bytes));
 }
 
 
 Result<uint16, Error>
 Decoder::readUInt16() noexcept {
-	uint16 value = 0;
-	if (auto const res = _src.readLE(value); !res) {
+	auto const* bytes = take(sizeof(uint16));
+	if (!bytes) {
 		return makeError(TribeError::TruncatedMessage, "Decoder::readUInt16");
 	}
 
-	return Ok(value);
+	return Ok(loadLE<uint16>(bytes));
 }
 
 
 Result<uint32, Error>
 Decoder::readUInt32() noexcept {
-	uint32 value = 0;
-	if (auto const res = _src.readLE(value); !res) {
+	auto const* bytes = take(sizeof(uint32));
+	if (!bytes) {
 		return makeError(TribeError::TruncatedMessage, "Decoder::readUInt32");
 	}
 
-	return Ok(value);
+	return Ok(loadLE<uint32>(bytes));
 }
 
 
 Result<uint64, Error>
 Decoder::readUInt64() noexcept {
-	uint64 value = 0;
-	if (auto const res = _src.readLE(value); !res) {
+	auto const* bytes = take(sizeof(uint64));
+	if (!bytes) {
 		return makeError(TribeError::TruncatedMessage, "Decoder::readUInt64");
 	}
 
-	return Ok(value);
+	return Ok(loadLE<uint64>(bytes));
 }
 
 
 Result<NodeID, Error>
 Decoder::readNodeID() noexcept {
-	auto maybeLow = readUInt64();
-	if (!maybeLow) {
-		return maybeLow.moveError();
+	auto const* bytes = take(NodeIDSize);
+	if (!bytes) {
+		return makeError(TribeError::TruncatedMessage, "Decoder::readNodeID");
 	}
 
-	auto maybeHigh = readUInt64();
-	if (!maybeHigh) {
-		return maybeHigh.moveError();
-	}
-
-	return Ok(NodeID{.low = *maybeLow, .high = *maybeHigh});
+	return Ok(loadNodeID(bytes));
 }
 
 
 Result<NodeInfo, Error>
 Decoder::readNodeInfo() noexcept {
-	auto maybeId = readNodeID();
-	if (!maybeId) {
-		return maybeId.moveError();
+	auto const* bytes = take(NodeInfoSize);
+	if (!bytes) {
+		return makeError(TribeError::TruncatedMessage, "Decoder::readNodeInfo");
 	}
 
-	auto maybeGen = readUInt64();
-	if (!maybeGen) {
-		return maybeGen.moveError();
-	}
-
-	return Ok(NodeInfo{.id = *maybeId, .gen = *maybeGen});
+	return Ok(loadNodeInfo(bytes));
 }
 
 
@@ -119,44 +153,31 @@ Decoder::readAddress() noexcept {
 
 Result<Address, Error>
 Decoder::readOptionalAddress() noexcept {
-	auto maybeFamily = readUInt8();
-	if (!maybeFamily) {
-		return maybeFamily.moveError();
+	auto const* family = take(sizeof(uint8));
+	if (!family) {
+		return makeError(TribeError::TruncatedMessage, "Decoder::readAddress");
 	}
 
-	auto const family = static_cast<AddressFamily>(*maybeFamily);
-	switch (family) {
-	case AddressFamily::IPv4: {
-		auto maybePort = readUInt16();
-		if (!maybePort) {
-			return maybePort.moveError();
-		}
-
-		Address addr{.family = AddressFamily::IPv4, .port = *maybePort};
-		if (auto const res = _src.read(wrapMemory(addr.bytes, Address::IPv4Length)); !res) {
-			return makeError(TribeError::TruncatedMessage, "Decoder::readAddress");
-		}
-
-		return Ok(addr);
-	}
-	case AddressFamily::IPv6: {
-		auto maybePort = readUInt16();
-		if (!maybePort) {
-			return maybePort.moveError();
-		}
-
-		Address addr{.family = AddressFamily::IPv6, .port = *maybePort};
-		if (auto const res = _src.read(wrapMemory(addr.bytes, Address::IPv6Length)); !res) {
-			return makeError(TribeError::TruncatedMessage, "Decoder::readAddress");
-		}
-
-		return Ok(addr);
-	}
+	Address address{.family = static_cast<AddressFamily>(*family)};
+	switch (address.family) {
+	case AddressFamily::IPv4:
+	case AddressFamily::IPv6:
+		break;
 	case AddressFamily::Unspecified:
 		return Ok(Address{});
+	default:
+		return makeError(TribeError::InvalidAddress, "Decoder::readAddress");
 	}
 
-	return makeError(TribeError::InvalidAddress, "Decoder::readAddress");
+	auto const  length = (address.family == AddressFamily::IPv4) ? Address::IPv4Length : Address::IPv6Length;
+	auto const* bytes  = take(sizeof(uint16) + length);
+	if (!bytes) {
+		return makeError(TribeError::TruncatedMessage, "Decoder::readAddress");
+	}
+	address.port = loadLE<uint16>(bytes);
+	std::copy_n(bytes + sizeof(uint16), length, address.bytes);
+
+	return Ok(address);
 }
 
 
@@ -178,18 +199,10 @@ Decoder::readGossipItem() noexcept {
 		return makeError(TribeError::InvalidMessage, "Decoder::readGossipItem");
 	}
 
-	auto maybeNode = readNodeInfo();
-	if (!maybeNode) {
-		return maybeNode.moveError();
-	}
-
-	NodeID from{};
-	if (isReporterSent(kind)) {
-		auto maybeFrom = readNodeID();
-		if (!maybeFrom) {
-			return maybeFrom.moveError();
-		}
-		from = *maybeFrom;
+	bool const  hasReporter = isReporterSent(kind);
+	auto const* bytes       = take(NodeInfoSize + (hasReporter ? NodeIDSize : 0U));
+	if (!bytes) {
+		return makeError(TribeError::TruncatedMessage, "Decoder::readGossipItem");
 	}
 
 	auto maybeAddr = readOptionalAddress();
@@ -199,8 +212,8 @@ Decoder::readGossipItem() noexcept {
 
 	return Ok(GossipItem{
 			.kind    = kind,
-			.node    = *maybeNode,
-			.from    = from,
+			.node    = loadNodeInfo(bytes),
+			.from    = hasReporter ? loadNodeID(bytes + NodeInfoSize) : NodeID{},
 			.address = *maybeAddr,
 	});
 }

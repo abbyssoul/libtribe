@@ -260,8 +260,8 @@ build/Release/bin/tribe_flood --target 127.0.0.1:5670 --seconds 5
 ### 6. Version 2 of the wire format
 
 These break compatibility, so they come together and once. There is an agreed
-[proposal](proposals/wire-version-2.md). It is built, and only the proof with
-many nodes is missing:
+[proposal](proposals/wire-version-2.md). It is built, and only the proof on
+real computers is missing:
 
 - **Wider node ids.** With random 32-bit ids, 1,000,000 nodes have about 116 pairs with the same id, and 100,000 have one.
   Two such nodes fight over one identity. Use 128 bits, or assign ids centrally and refuse duplicates.
@@ -273,6 +273,7 @@ many nodes is missing:
 ### 7. Prove it
 
 1. 1,000,000 simulated nodes: joining, 1% dying at once, churn, 1% loss.
+   [Done](proposals/wire-version-2.md#step-6-first-half-a-million-simulated-nodes) with version 2 of the format.
 2. 100,000 real peers on the computers of the home lab. Many peers in one process, each with its own socket.
 3. 1,000,000 real peers if memory and ports allow it. A default engine takes 8 KiB, so the engines need 8 GiB. The sockets
    need more.
@@ -357,7 +358,7 @@ each second as 1,000,000 in a minute. "Busiest" is the node that gets the most m
 | Nodes, joining within | | Before | Now |
 | --- | --- | --- | --- |
 | 100,000, 6 s | busiest, messages/s | 17,220 | 4,471 |
-| 1,000,000, 60 s | busiest, messages/s | | 4,928 |
+| 1,000,000, 60 s | busiest, messages/s | | 4,928 (4,907 with version 2) |
 | 1,000,000, 60 s | busiest after joining, messages/s | | 340 |
 | 100,000, 6 s, a node handles 5,000/s | lost datagrams | 797,000 | 0 |
 | 100,000, 1 s, a node handles 5,000/s | lost datagrams | 1,239,000 | 116,000 |

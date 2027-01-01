@@ -3,7 +3,8 @@
 **Status:** agreed on 1 January 2027, with all four [decisions](#decisions). The library part is built: the
 [format](#after-step-1), [generations as times](#after-step-2), [signatures](#after-step-3) and [the rules against
 recordings](#after-step-4). [The protocol](../protocol.md#5-wire-protocol-version-2) describes it, and
-[`tribe_peer`](#after-step-5) uses all of it. The proof with real computers is [still to do](#steps). It is step 6 of the [plan for
+[`tribe_peer`](#after-step-5) uses all of it. [A million simulated nodes](#step-6-first-half-a-million-simulated-nodes) passed, and the
+proof with real computers is [still to do](#steps). It is step 6 of the [plan for
 1,000,000 peers](../scaling-to-1m.md#6-version-2-of-the-wire-format). [Encryption between
 peers](#later-a-channel-for-each-pair) can follow without another break.
 
@@ -329,6 +330,30 @@ Each one ends with all tests, the fuzzers and `make scale-gates` passing:
    computers, where signing and longer messages cost something. Accept it if the busiest entry point stays below 5,000
    messages/s, and a signed `Ping` takes at most 10% more processor cycles than now.
 7. **Channels,** if wanted, as a proposal of their own.
+
+### Step 6, first half: a million simulated nodes
+
+Run on 1 January 2027 with `tribe_sim` and its default seed, one run each, 4 entry points. 5 and 3 minutes on a notebook, 12.4
+GiB.
+
+| | All join within 60 s, then 1% die at once | All join within 20 s, with 1% loss, a delay of 50 ms, and 0.02% that leave or return each second |
+| --- | --- | --- |
+| Healthy peers declared dead | **0** | **0** |
+| Busiest entry point while joining | **4,907 messages/s** (limit: 5,000) | 13,339, as three times as many join each second |
+| In the largest cluster at the end | all 990,000 | all but 16 of 993,036, and all but 42 twenty seconds earlier |
+| A death is found after (median, 99%) | 7.0 s, 12.6 s | 7.0 s, 12.0 s to 13.1 s |
+| Links to dead nodes | 0.01% after 15 s | 0.14%, as nodes die all the time |
+| Traffic of a node at the end, not signed | 410 bytes/s | 450 bytes/s |
+
+The few nodes outside had lost messages while they joined. Each node checks every few minutes that it is still in the cluster,
+so they would find back later than these runs lasted.
+
+**A signed `Ping` is within the limit, but only just.** Reading ids in one piece, and looking up the peer of each rumour once
+instead of two or three times, made up for the checks of step 4. In three measurements, each the median of 5 runs, a `Ping`
+with 8 rumours took 6.5%, 8.0% and 10.3% more cycles than in version 1, and 7.2% to 8.5% without rumours. 10% are allowed. The
+behaviour did not change: seven scenarios give the same numbers as before.
+
+**Still to do:** 100,000 peers on real computers. The simulator does not sign, and does not know what a message costs.
 
 ### After step 5
 

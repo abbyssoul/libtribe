@@ -437,7 +437,7 @@ private:
 	/// A probe of @p id failed: suspect it, and tell others.
 	void suspectAfterProbe(NodeID id, TimestampMs nowMs, StepOutput& out) noexcept;
 	/// Tell of the newer incarnation of a peer, if @p rumor is about an earlier one.
-	void answerFor(GossipItem const& rumor) noexcept;
+	void answerFor(GossipItem const& rumor, Peer const& peer) noexcept;
 	void markPeerDeadOrLeft(NodeID id,
 							Solace::uint64 gen,
 							bool voluntaryLeave,

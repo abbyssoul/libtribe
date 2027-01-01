@@ -1019,17 +1019,16 @@ TribeEngine::suspectAfterProbe(NodeID id, TimestampMs nowMs, StepOutput& out) no
 
 
 void
-TribeEngine::answerFor(GossipItem const& rumor) noexcept {
-	auto const peer = _model.findMember(rumor.node.id);
-	if (!peer || !TribeModel::isAlive(*peer) || (*peer).generation <= rumor.node.gen) {
+TribeEngine::answerFor(GossipItem const& rumor, Peer const& peer) noexcept {
+	if (!TribeModel::isAlive(peer) || peer.generation <= rumor.node.gen) {
 		return;
 	}
 	// The peer itself chose this incarnation. A higher one would make its own next refutation look old.
 	enqueueGossip(GossipItem{
 			.kind    = GossipKind::Alive,
-			.node    = NodeInfo{.id = rumor.node.id, .gen = (*peer).generation},
+			.node    = NodeInfo{.id = rumor.node.id, .gen = peer.generation},
 			.from    = _model.self().id,
-			.address = (*peer).address,
+			.address = peer.address,
 	});
 }
 
@@ -1155,7 +1154,11 @@ TribeEngine::applyGossip(GossipList const& gossip,
 		}
 
 		if (item.kind == GossipKind::Suspect || item.kind == GossipKind::Dead) {
-			answerFor(item);
+			if (auto const peer = _model.findMember(item.node.id); peer) {
+				answerFor(item, *peer);
+			} else if (item.kind == GossipKind::Suspect) {
+				continue;  // Most rumors are about peers of others
+			}
 		}
 
 		switch (item.kind) {

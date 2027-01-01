@@ -31,10 +31,6 @@
 
 namespace tribe {
 
-struct WireError {
-	Solace::Error value;
-};
-
 class Decoder {
 public:
 	constexpr explicit Decoder(Solace::ByteReader& src) noexcept
@@ -59,6 +55,10 @@ public:
 	[[nodiscard]] Solace::Result<SampleList, Solace::Error>         readSampleList() noexcept;
 
 private:
+	/// Check once that the next @p size bytes are there, and go on behind them.
+	/// @return The first of them, or nullptr if some are missing.
+	Solace::byte const* take(Solace::ByteReader::size_type size) noexcept;
+
 	Solace::ByteReader& _src;
 };
 
