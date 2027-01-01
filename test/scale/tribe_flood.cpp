@@ -20,10 +20,10 @@
  ******************************************************************************/
 #include "datagramSocket.hpp"
 
-#include "tribe/protocol/messageWriter.hpp"
+#include "tribe/protocol/seal.hpp"
+
 
 #include <clime/parser.hpp>
-#include <solace/hashing/hmac.hpp>
 #include <solace/output_utils.hpp>
 #include <solace/version.hpp>
 
@@ -83,19 +83,15 @@ encodePing(Options const& options, uint32 sender, MutableMemoryView dest) {
 				GossipItem{GossipKind::Suspect, {.id = {.low = 0xE0000000U + i}, .gen = 1}, {.low = 1}, {}}));
 	}
 
-	ByteWriter    writer{dest};
-	MessageWriter messages{writer, GroupID{.value = options.clusterId}};
-	if (!messages.write(ping)) {
+	Seal seal{GroupID{.value = options.clusterId}};
+	if (!options.clusterSecret.empty() && !seal.addKey(1, options.clusterSecret.view())) {
 		return 0;
 	}
-	if (!options.clusterSecret.empty()) {
-		auto const tag = hashing::HmacSha256{options.clusterSecret.view()}.sign(writer.viewWritten());
-		if (!writer.write(tag.data())) {
-			return 0;
-		}
-	}
+	auto const sinceEpoch = std::chrono::system_clock::now().time_since_epoch();
+	auto const nowUs      = std::chrono::duration_cast<std::chrono::microseconds>(sinceEpoch).count();
+	auto const datagram   = seal.close(ping, static_cast<uint64>(nowUs), dest);
 
-	return writer.viewWritten().size();
+	return datagram ? (*datagram).size() : 0U;
 }
 
 

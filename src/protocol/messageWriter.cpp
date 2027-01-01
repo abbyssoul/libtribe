@@ -44,12 +44,11 @@ writeFields(Encoder& encoder, Fields const&... fields) noexcept {
 
 Result<void, Error>
 MessageWriter::writeHeader(Gossip::MessageType type, NodeID from, NodeID to) noexcept {
-	constexpr uint8 NotSigned = 0;
-	constexpr uint8 NoFlags   = 0;
+	constexpr uint8 NoFlags = 0;
 
 	Encoder encode{_writer};
 
-	return writeFields(encode, Gossip::ProtocolVersion, static_cast<uint8>(type), NotSigned, NoFlags, _clusterId.value,
+	return writeFields(encode, Gossip::ProtocolVersion, static_cast<uint8>(type), _key, NoFlags, _clusterId.value,
 					   from, to, _stamp);
 }
 

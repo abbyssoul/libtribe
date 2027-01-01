@@ -41,6 +41,10 @@ errorDescription(int code) noexcept {
 	case TribeError::CapacityExceeded:   return "Fixed table capacity exceeded";
 	case TribeError::UnsupportedVersion: return "Unsupported wire protocol version";
 	case TribeError::ClusterMismatch:    return "Cluster identifier mismatch";
+	case TribeError::NotSigned:          return "Datagram is not signed";
+	case TribeError::UnknownKey:         return "No secret with this number";
+	case TribeError::WrongSignature:     return "Wrong signature";
+	case TribeError::InvalidKey:         return "Secret can not be used or removed";
 	case TribeError::Unauthorized:       return "Unauthorized join request";
 	case TribeError::Forbidden:          return "Joining is forbidden";
 	case TribeError::Overloaded:         return "Node peer capacity is full";

@@ -18,14 +18,12 @@
  *	@file		test/scale/tribe_swarm.cpp
  *	@brief		Runs thousands of TribeEngines, each with its own UDP socket, as a part of a cluster on several computers
  ******************************************************************************/
-#include "tribe/protocol/messageParser.hpp"
-#include "tribe/protocol/messageWriter.hpp"
+#include "tribe/protocol/seal.hpp"
 #include "tribe/tribe.hpp"
 
 #include <clime/parser.hpp>
 #include <solace/byteReader.hpp>
 #include <solace/byteWriter.hpp>
-#include <solace/hashing/hmac.hpp>
 #include <solace/memoryManager.hpp>
 #include <solace/output_utils.hpp>
 #include <solace/version.hpp>
@@ -75,7 +73,7 @@ numberOf(NodeID id) noexcept {
 using Clock = std::chrono::steady_clock;
 
 Version const         AppVersion{0, 1, 0};
-constexpr std::size_t MaxDatagramSize = Gossip::MaxMessageSize + hashing::HmacSha256::TagSize;
+constexpr std::size_t MaxDatagramSize = Gossip::MaxMessageSize;
 constexpr std::size_t BatchSize       = 32;
 constexpr TimestampMs TickMs          = 10;
 constexpr TimestampMs Never           = std::numeric_limits<TimestampMs>::max();
@@ -299,7 +297,7 @@ engineMemory(Options const& options) noexcept {
 struct Cluster {
 	Options const&                     options;
 	std::vector<Address>               bootstraps{};
-	Optional<hashing::HmacSha256>      signature{none};
+	Seal                               seal;  ///< Each thread has a copy.
 	std::chrono::system_clock::time_point start{};
 
 	/// Time since all computers started together. All clocks have to be right.
@@ -349,6 +347,7 @@ class Worker {
 public:
 	Worker(Cluster const& cluster, std::vector<PeerSlot>&& peers)
 		: _cluster{cluster}
+		, _seal{cluster.seal}
 		, _peers{mv(peers)}
 		, _due(_peers.size(), Never)
 		, _epoll{::epoll_create1(EPOLL_CLOEXEC)} {
@@ -476,28 +475,13 @@ private:
 		++_sums.received;
 		_sums.receivedBytes += datagram.size();
 
-		auto content = datagram;
-		if (_cluster.signature) {
-			auto const tagSize = hashing::HmacSha256::TagSize;
-			if (datagram.size() <= tagSize) {
-				++_sums.invalid;
-				return;
-			}
-			content = datagram.slice(0, datagram.size() - tagSize);
-			if (!(*_cluster.signature).verify(content, datagram.slice(datagram.size() - tagSize, datagram.size()))) {
-				++_sums.invalid;
-				return;
-			}
-		}
-
-		ByteReader reader{content};
-		auto const message = _parser.parse(reader, _cluster.options.membership.clusterId);
-		if (!message) {
+		auto const opened = _seal.open(datagram);
+		if (!opened) {
 			++_sums.invalid;
 			return;
 		}
 		auto const begin  = Clock::now();
-		auto const output = peer.engine.onMessage(now, source, *message);
+		auto const output = peer.engine.onMessage(now, source, (*opened).message);
 		_sums.engineNanoseconds += nanosecondsSince(begin);
 		if (output) {
 			execute(peer, now, *output, false);
@@ -554,6 +538,12 @@ private:
 		}
 	}
 
+	static uint64 wallTimeUs() noexcept {
+		auto const now = std::chrono::system_clock::now().time_since_epoch();
+
+		return static_cast<uint64>(std::chrono::duration_cast<std::chrono::microseconds>(now).count());
+	}
+
 	static uint64 keyOf(uint32 holder, uint32 dead) noexcept { return (static_cast<uint64>(holder) << 32U) | dead; }
 
 	void execute(PeerSlot const& peer, TimestampMs now, StepOutput const& output, bool isTick) {
@@ -593,18 +583,10 @@ private:
 
 	void send(PeerSlot const& peer, SendDatagram const& datagram) {
 		std::array<byte, MaxDatagramSize> buffer;
-		ByteWriter    writer{wrapMemory(buffer.data(), buffer.size())};
-		MessageWriter messages{writer, _cluster.options.membership.clusterId};
-		if (!messages.write(datagram.message)) {
+		auto const sealed = _seal.close(datagram.message, wallTimeUs(), wrapMemory(buffer.data(), buffer.size()));
+		if (!sealed) {
 			++_sums.notSent;
 			return;
-		}
-		if (_cluster.signature) {
-			auto const tag = (*_cluster.signature).sign(writer.viewWritten());
-			if (!writer.write(tag.data())) {
-				++_sums.notSent;
-				return;
-			}
 		}
 
 		auto const& message = datagram.message;
@@ -616,7 +598,7 @@ private:
 		}
 
 		auto const destination = toSocketAddress(datagram.destination);
-		auto const size        = static_cast<std::size_t>(writer.viewWritten().size());
+		auto const size        = static_cast<std::size_t>((*sealed).size());
 		auto const sent        = ::sendto(peer.descriptor, buffer.data(), size, MSG_DONTWAIT,
 										  reinterpret_cast<sockaddr const*>(&destination), sizeof(destination));
 		if (sent < 0) {
@@ -670,12 +652,12 @@ private:
 	}
 
 	Cluster const&           _cluster;
+	Seal                     _seal;
 	std::vector<PeerSlot>    _peers;
 	std::vector<TimestampMs> _due;
 	int                      _epoll;
 	bool                     _killed{false};
 	std::size_t              _nextChecked{0};
-	MessageParser            _parser{};
 	Sums                     _sums{};
 	std::unordered_map<uint64, Finding> _findings{};  ///< By holder and dead peer.
 
@@ -837,9 +819,13 @@ run(Options const& options) {
 		throw std::invalid_argument{"--bind needs an IPv4 address and a port"};
 	}
 
-	Cluster cluster{.options = options, .bootstraps = parseAddresses(options.bootstraps)};
-	if (!options.clusterSecret.empty()) {
-		cluster.signature = hashing::HmacSha256{options.clusterSecret.view()};
+	Cluster cluster{
+			.options    = options,
+			.bootstraps = parseAddresses(options.bootstraps),
+			.seal       = Seal{options.membership.clusterId},
+	};
+	if (!options.clusterSecret.empty() && !cluster.seal.addKey(1, options.clusterSecret.view())) {
+		throw std::invalid_argument{"--cluster-secret can not be used"};
 	}
 	cluster.start = (options.startAt > 0)
 			? std::chrono::system_clock::time_point{std::chrono::seconds{options.startAt}}

@@ -54,11 +54,12 @@ using SeedToken = Solace::uint64;
  * Passive-view candidate endpoint discovered via config, redirect, broadcast or peer sampling.
  */
 struct SeedPeer {
-	Solace::uint16         ttl{0};           ///< Remaining join attempts before expiry.
+	// The largest first: there is one for each place of the passive view.
 	SeedToken              token{};          ///< Handshake token associated with this seed.
 	Solace::Optional<NodeID> knownId{};      ///< Known NodeID if discovered from a PeerSample.
-	Solace::uint16         age{0};           ///< Cyclon-style sample age (fresher entries preferred).
 	TimestampMs            retryAfterMs{0};  ///< Earliest timestamp for the next JoinReq attempt.
+	Solace::uint16         ttl{0};           ///< Remaining join attempts before expiry.
+	Solace::uint16         age{0};           ///< Cyclon-style sample age (fresher entries preferred).
 	bool                   rejected{false};  ///< True if rejected and eligible for immediate eviction.
 	bool                   asked{false};     ///< True while the answer to a ConnectRequest is due, until retryAfterMs.
 	bool                   isCheck{false};   ///< Named by an entry point: asked even if the view needs nobody.
@@ -78,15 +79,18 @@ struct SuspicionState {
 
 	TimestampMs                                   startedAtMs{0};
 	TimestampMs                                   deadlineMs{0};
-	Solace::InplaceVector<NodeID, MaxConfirmers>  confirmers{};
+	/// Short forms of their ids, as each peer has room for this. If two are the same, one confirmation is missing.
+	Solace::InplaceVector<Solace::uint32, MaxConfirmers>  confirmers{};
 	Solace::uint32                                timesAsked{0};  ///< Pings to it since the suspicion began.
 
 	[[nodiscard]] bool addConfirmer(NodeID confirmer) noexcept {
-		if (confirmers.contains(confirmer)) {
+		auto const mixed = confirmer.low ^ confirmer.high;
+		auto const brief = static_cast<Solace::uint32>(mixed ^ (mixed >> 32U));
+		if (confirmers.contains(brief)) {
 			return false;
 		}
 
-		return confirmers.push_back(confirmer).isOk();
+		return confirmers.push_back(brief).isOk();
 	}
 
 	void reset() noexcept {
@@ -125,7 +129,6 @@ struct Peer {
 	Address        address{};             ///< Network endpoint to reach this peer.
 	Liveness       liveness{};            ///< Current SWIM liveness state.
 	SuspicionState suspicion{};           ///< Active Lifeguard Dogpile suspicion state (when Suspected).
-	Solace::uint64 comSequence{0};        ///< Highest observed communication sequence number.
 	Solace::uint32 capacity{0};           ///< Peer's advertised maxPeers capacity, if known.
 	Solace::uint32 peerCount{0};          ///< Peer's advertised active peer count (load hint for redirects).
 	Solace::uint16 flapScore{0};          ///< Ringpop-style flap dampening penalty score.

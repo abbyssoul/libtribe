@@ -1,4 +1,4 @@
-# libFuzzer targets for untrusted network inputs (address parser, wire codec, SWIM engine).
+# libFuzzer targets for untrusted network inputs (address parser, wire codec, signatures, SWIM engine).
 # Configure with -DTRIBE_BUILD_FUZZERS=ON using Clang (see ci/fuzz.sh).
 
 if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
@@ -11,6 +11,7 @@ target_link_libraries(tribe-fuzz-corpus PRIVATE ${PROJECT_NAME})
 set(TRIBE_FUZZ_TARGETS
   address
   protocol
+  seal
   engine
 )
 
@@ -20,4 +21,4 @@ foreach(target ${TRIBE_FUZZ_TARGETS})
   target_link_options(fuzz_${target} PRIVATE -fsanitize=fuzzer)
 endforeach()
 
-add_custom_target(fuzzers DEPENDS tribe-fuzz-corpus fuzz_address fuzz_protocol fuzz_engine)
+add_custom_target(fuzzers DEPENDS tribe-fuzz-corpus fuzz_address fuzz_protocol fuzz_seal fuzz_engine)

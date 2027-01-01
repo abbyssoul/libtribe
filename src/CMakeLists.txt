@@ -11,6 +11,7 @@ set(SOURCE_FILES
     protocol/encoder.cpp
     protocol/messageParser.cpp
     protocol/messageWriter.cpp
+    protocol/seal.cpp
 )
 
 add_library(${PROJECT_NAME} ${SOURCE_FILES})

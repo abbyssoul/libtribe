@@ -60,9 +60,11 @@ tribe::example::writeMetrics(metriq::Writer& out, PeerNumbers const& numbers) {
 	out.total("output.lost", "{message}", total.outputLost);
 
 	out.beginMetric("messages.refused", "{message}", Kind::Total);
-	out.number({{"reason", "untrusted"}}, total.untrusted);
+	out.number({{"reason", "not_signed"}}, numbers.refused.notSigned);
+	out.number({{"reason", "unknown_key"}}, numbers.refused.unknownKey);
+	out.number({{"reason", "wrong_signature"}}, numbers.refused.wrongSignature);
 	out.number({{"reason", "from_future"}}, total.fromFuture);
-	out.number({{"reason", "undecodable"}}, numbers.undecodable);
+	out.number({{"reason", "undecodable"}}, numbers.refused.undecodable);
 	out.endMetric();
 
 	out.beginMetric("datagrams", "{datagram}", Kind::Total);

@@ -303,16 +303,28 @@ Handling unknown-peer messages must balance four competing constraints:
 4. **Cluster security**: non-members must be ignored completely; only peers that cryptographically prove they belong
    to the same cluster may interact with the membership protocol.
 
-### 4.1 Transport-Layer `SenderTrust`
+### 4.1 Signatures
 
-Consistent with the Sans-IO principle, cryptographic authentication (e.g., HMAC-SHA256 over a shared cluster secret,
-AEAD, or DTLS) lives in the application driver's transport envelope rather than hardcoding a single cipher suite
-inside `libtribe`. After verifying the datagram's authentication tag and cluster ID, the driver passes
-`SenderTrust` into `TribeEngine::onMessage`:
+All members of a cluster share a secret, and sign each datagram with it. `Seal` (`tribe/protocol/seal.hpp`) does that:
 
-- `SenderTrust::Untrusted`: sender did **not** present valid cryptographic proof of cluster membership (or transport
-  authentication is disabled/unverified).
-- `SenderTrust::ClusterMember`: driver cryptographically verified that the sender belongs to this cluster.
+- **The signature is the first 16 bytes of HMAC-SHA256** over the whole datagram before it, header included. It follows after
+  the message, and `key` in the header is the number of the secret, from 1 to 255.
+- **The key of the HMAC is not the secret itself,** but `HMAC-SHA256(secret, "libtribe 2 sign")`. So another use of the secret
+  later can not be confused with this one.
+- **A node with a secret refuses** datagrams without a signature, with a number that it does not know, or with a wrong
+  signature. Nothing but the header is read before that. It does not answer, and counts them: see `Seal::counters()`.
+- **A node without a secret refuses signed datagrams,** as it could not check them.
+- **The secret can be changed while the cluster runs,** as a node accepts two: `addKey()` on all nodes, then `signWith()` on
+  all nodes, then `removeKey()`.
+
+A signature tells that the sender is a member, but not which one, and members are believed. It does not hide the content. And
+recorded datagrams are still accepted: the rules against that are [not built yet](proposals/wire-version-2.md#steps).
+
+**Other protection,** such as DTLS, can take the place of `Seal`. Then the driver reads messages with `MessageParser`, and tells
+`TribeEngine::onMessage` what it found:
+
+- `SenderTrust::Untrusted`: the sender did **not** prove that it belongs to the cluster.
+- `SenderTrust::ClusterMember`: it did. This is the default, and right for what `Seal::open()` returns.
 
 ### 4.2 Exact Handling Matrix
 
@@ -360,7 +372,7 @@ are not checked yet.
 | ---: | :--- | ---: | :--- |
 | 0 | `version` | 1 | `Gossip::ProtocolVersion` (`2`). Any other value returns `TribeError::UnsupportedVersion` |
 | 1 | `type` | 1 | Message type code (`Gossip::MessageType`). Unknown codes return `TribeError::InvalidMessage` |
-| 2 | `key` | 1 | Number of the secret that signed the message. Always 0 for now: not said |
+| 2 | `key` | 1 | Number of the secret that signed the message, or 0 if it is [not signed](#41-signatures) |
 | 3 | `flags` | 1 | 0. Anything else returns `TribeError::InvalidMessage`, as a later version gives it a meaning |
 | 4 | `clusterId` | 4 | Cluster group identifier (`GroupID`). `MessageParser::parse(src, expectedCluster)` returns `TribeError::ClusterMismatch` for another one |
 | 8 | `from` | 16 | The sender |
@@ -414,10 +426,9 @@ A driver integrates `TribeEngine` using a single wakeup timer and a single datag
 2. Tell the time with `engine.setClock(nowMs, wallMs)`, now and with each batch of datagrams, and register the entry points with
    `engine.addBootstrap(address, nowMs)`.
 3. On each received datagram:
-   - Verify transport framing / HMAC (if configured) to obtain `SenderTrust` and inner payload.
-   - Parse the payload with `MessageParser::parse(reader, clusterId)`.
-   - Call `engine.onMessage(nowMs, srcAddr, msg, trust)`.
-   - Execute emitted `StepOutput::directives` (`SendDatagram`) and handle `StepOutput::events` (`PeerJoined`,
+   - Check its signature and read it with `seal.open(datagram)`.
+   - Call `engine.onMessage(nowMs, srcAddr, message)`.
+   - Write emitted `StepOutput::directives` (`SendDatagram`) with `seal.close(message, wallTimeUs, buffer)`, send them, and handle `StepOutput::events` (`PeerJoined`,
      `PeerSuspected`, `PeerRefuted`, `PeerDead`, `PeerLeft`, `PeerRemoved`, `SelfRefuted`).
    - Re-arm the single timer to `engine.nextDeadlineMs()`.
 4. When the timer fires at `nowMs`, call `engine.onTick(nowMs)`, process `StepOutput`, and re-arm to
@@ -454,7 +465,14 @@ suspect it. Each peer makes about 55 series, so let only some peers of a large c
 | `suspected`, `refuted` | Peers that became suspects, and those that turned out to be alive |
 | `selfRefuted` | How often others suspected this node. If it grows, this node or its network is too slow |
 | `joinsSentOn` | Newcomers that were sent to another node, or turned away |
-| `untrusted` | Messages without proof that the sender belongs to the cluster |
+| `untrusted` | Messages that the driver passed on with `SenderTrust::Untrusted` |
 | `fromFuture` | Claims that were ignored, as their `gen` lies in the future. If it grows, a clock is wrong, here or elsewhere |
 | `rumorsDisplaced` | Rumors that made room for newer ones too early. If it grows, raise `maxGossipEntries` |
 | `outputLost` | Output that did not fit into a step. Anything but 0 is a fault of the engine: please report it |
+
+| `Seal::counters()` | Datagrams that were refused |
+| --- | --- |
+| `notSigned` | Somebody has no secret |
+| `unknownKey` | Signed with a secret that this node does not have. If it grows after a change of the secret, a node was forgotten |
+| `wrongSignature` | Changed on the way, or from somebody with another secret |
+| `undecodable` | Not a message, or one of another version or cluster |

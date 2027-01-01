@@ -269,11 +269,11 @@ TribeModel::addSeed(Address const& address,
 	}
 
 	SeedPeer const newSeed{
-			.ttl          = _params.seedTtl,
 			.token        = token,
 			.knownId      = knownId,
-			.age          = age,
 			.retryAfterMs = nowMs,
+			.ttl          = _params.seedTtl,
+			.age          = age,
 			.rejected     = false,
 	};
 
@@ -339,11 +339,11 @@ TribeModel::replaceSeed(Address const& victim,
 	}
 
 	SeedPeer const newSeed{
-			.ttl          = _params.seedTtl,
 			.token        = token,
 			.knownId      = knownId,
-			.age          = age,
 			.retryAfterMs = nowMs,
+			.ttl          = _params.seedTtl,
+			.age          = age,
 			.rejected     = false,
 	};
 

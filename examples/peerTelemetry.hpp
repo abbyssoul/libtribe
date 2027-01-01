@@ -24,6 +24,7 @@
 
 #include "datagramSocket.hpp"
 
+#include "tribe/protocol/seal.hpp"
 #include "tribe/tribe.hpp"
 
 #include <logq/log.hpp>
@@ -45,7 +46,7 @@ struct PeerNumbers {
 	EngineStats                      engine{};
 	SocketCounters                   socket{};
 	Solace::Optional<Solace::uint32> kernelDrops{};
-	Solace::uint64                   undecodable{0};
+	tribe::Seal::Counters            refused{};
 	Solace::uint64                   lostLogLines{0};
 };
 

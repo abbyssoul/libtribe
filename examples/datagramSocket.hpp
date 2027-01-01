@@ -25,7 +25,6 @@
 #include "tribe/networkAddress.hpp"
 #include "tribe/protocol/gossip.hpp"
 
-#include <solace/hashing/hmac.hpp>
 #include <solace/memoryView.hpp>
 #include <solace/mutableMemoryView.hpp>
 #include <solace/optional.hpp>
@@ -85,7 +84,7 @@ fromAsioEndpoint(asio::ip::udp::endpoint const& endpoint) noexcept;
 class DatagramSocket {
 public:
 	static constexpr std::size_t BatchSize       = 64;
-	static constexpr std::size_t MaxDatagramSize = Gossip::MaxMessageSize + Solace::hashing::HmacSha256::TagSize;
+	static constexpr std::size_t MaxDatagramSize = Gossip::MaxMessageSize;
 
 	/// Open and bind a socket. Throws std::system_error, as Asio does.
 	DatagramSocket(asio::io_context& io, Address const& bindAddress, SocketSettings const& settings);

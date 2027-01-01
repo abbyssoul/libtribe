@@ -41,6 +41,10 @@ enum class TribeError : int {
 	CapacityExceeded   = 5,    ///< Fixed-capacity table or effect queue is full.
 	UnsupportedVersion = 6,    ///< Wire protocol version is not supported by this parser.
 	ClusterMismatch    = 7,    ///< Datagram carries a different cluster / group identifier.
+	NotSigned          = 8,    ///< Datagram has no signature, but the cluster has a secret.
+	UnknownKey         = 9,    ///< There is no secret with this number.
+	WrongSignature     = 10,   ///< Datagram was changed, or signed with another secret.
+	InvalidKey         = 11,   ///< Number or secret can not be used, or the secret is still needed.
 	Unauthorized       = 401,  ///< Join request failed authentication.
 	Forbidden          = 403,  ///< Node is configured not to accept new peers.
 	Overloaded         = 529,  ///< Node is at peer capacity and cannot accept another peer.

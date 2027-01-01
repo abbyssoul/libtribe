@@ -1,9 +1,10 @@
 # Proposal: version 2 of the wire format
 
 **Status:** agreed on 1 January 2027, with all four [decisions](#decisions). [Step 1](#after-step-1), the format, is
-built the same day: see [the protocol](../protocol.md#5-wire-protocol-version-2). So is [step 2](#after-step-2), generations as times. The other rules are not checked yet.
-It is step 6 of the [plan for 1,000,000 peers](../scaling-to-1m.md#6-version-2-of-the-wire-format). [Encryption between
-peers](#later-a-channel-for-each-pair) can follow without another break.
+built the same day: see [the protocol](../protocol.md#5-wire-protocol-version-2). So is [step 2](#after-step-2),
+generations as times. [Step 3](#after-step-3), signing in the library. The other rules are not
+checked yet. It is step 6 of the [plan for 1,000,000 peers](../scaling-to-1m.md#6-version-2-of-the-wire-format).
+[Encryption between peers](#later-a-channel-for-each-pair) can follow without another break.
 
 Version 1 finds dead peers and lets a cluster grow, but it believes too much: who a message is from, when it was sent,
 and how new a claim is. Version 2 closes that in one change, as each of its parts breaks compatibility.
@@ -315,9 +316,9 @@ Each one ends with all tests, the fuzzers and `make scale-gates` passing:
 
 1. **Format ([done](#after-step-1)):** wider ids and generations, the new header, no new rules. In the simulator, all
    but bytes and memory should stay as it is. Measure both.
-2. **Generations as times ([done](#after-step-2)).** From here on, each row of [What is wrong today](#what-is-wrong-today) gets a test, in the
-   step that closes it.
-3. **`Seal`,** with tests that change each byte of a datagram, and a fuzzer of its own.
+2. **Generations as times ([done](#after-step-2)).** From here on, each row of [What is wrong
+   today](#what-is-wrong-today) gets a test, in the step that closes it.
+3. **`Seal` ([done](#after-step-3)),** with tests that change each byte of a datagram, and a fuzzer of its own.
 4. **Who, to whom and when:** the rules for stamps, tokens, addresses and helpers. The simulator gets clocks that
    differ, and a recorder that repeats datagrams. New gates: no dead peer comes back, and no link is cut by a recording.
 5. **`tribe_peer`:** random ids, a good seed for random numbers, two secrets, and the new counters in its metrics. A
@@ -327,14 +328,36 @@ Each one ends with all tests, the fuzzers and `make scale-gates` passing:
    messages/s, and a signed `Ping` takes at most 10% more processor cycles than now.
 7. **Channels,** if wanted, as a proposal of their own.
 
+### After step 3
+
+`tribe::Seal` signs and checks datagrams as described above, with two secrets. Its tests change each bit and each length
+of a datagram, and compare one with what another implementation (Python) makes. Each of 13 faults that were put into it
+on purpose is found by them. A new fuzzer checks that nothing gets past a member without the secret: 2.6 million runs
+found nothing. `tribe_peer` and the load tools use it, and `tribe_peer` has one secret for now.
+
+What is different from the plan: `Seal` compares the 16 bytes itself, so libsolace did not have to change. `open()` gets
+no time yet, as the time of a datagram is checked with step 4.
+
+| | Version 1 | After step 1 | Now |
+| --- | --- | --- | --- |
+| Cycles for a signed `Ping` with 8 rumours and its `Ack`, median of 3 | 10,800 | 13,000 | **11,900, 10% more than version 1** |
+| The same without rumours | 8,700 | 9,700 | 9,100, 4% more |
+| An engine with default settings | 10.0 KB | 13.9 KB | **12.6 KB** |
+| A node at rest, signed (calculated) | 294 bytes/s | 472 | 440 |
+
+- **Most of the time came from clearing memory:** each step began with 29 KB of zeros for its output, of which a `Ping`
+  needs 1 KB. That was so in version 1 too, with 16 KB.
+- **An engine is still above 10 KiB.** Of the 2.6 KB more than in version 1, half are in the table of 32 rumours, which
+  grew from 40 to 80 bytes each.
+
 ### After step 2
 
-Built on 1 January 2027. The application tells the engine the time with `setClock()`, which also works without signatures.
-The lockout is gone, and a test for each way to believe a wrong generation fails if its check is taken out. Without wrong
-claims nothing changed: the simulator gives the same numbers as after step 1.
+Built on 1 January 2027. The application tells the engine the time with `setClock()`, which also works without
+signatures. The lockout is gone, and a test for each way to believe a wrong generation fails if its check is taken out.
+Without wrong claims nothing changed: the simulator gives the same numbers as after step 1.
 
-**What happens if clocks differ by more than the 15 s?** 5,000 simulated nodes, of which 0.1% leave or return each second, one
-run each:
+**What happens if clocks differ by more than the 15 s?** 5,000 simulated nodes, of which 0.1% leave or return each
+second, one run each:
 
 | Clocks differ by up to | 14 s | 30 s | 60 s | 120 s |
 | --- | --- | --- | --- | --- |
@@ -342,8 +365,9 @@ run each:
 | From 80 to 120 s | 0 | 0 | 0 | 5 |
 | Joined at the end | all | all but 2 | all but 1 | all but 1 |
 
-A node that just started seems to come from the future for those whose clock is behind. They ignore it, and it declares them
-dead. This ends by itself as its generation grows old. It will be stricter with step 4, as each message has a time then.
+A node that just started seems to come from the future for those whose clock is behind. They ignore it, and it declares
+them dead. This ends by itself as its generation grows old. It will be stricter with step 4, as each message has a time
+then.
 
 ### After step 1
 

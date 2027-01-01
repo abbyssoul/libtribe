@@ -32,46 +32,47 @@ field-tested SWIM lessons, [docs/scaling-to-1m.md](docs/scaling-to-1m.md) for th
 
 ## Usage
 
-The driver owns networking, timers, clocks, transport authentication, and configuration loading. Feed incoming
-datagrams to `TribeEngine::onMessage`, advance timers with `TribeEngine::onTick` using `nextDeadlineMs()`, and
-transmit any returned `SendDatagram` directives. Tell the engine the time of day with `setClock`, or it can not check
-[generations](docs/protocol.md#21-node-identity-and-incarnation):
+The driver owns networking, timers, clocks, secrets and configuration loading. Feed incoming datagrams to
+`TribeEngine::onMessage`, advance timers with `TribeEngine::onTick` using `nextDeadlineMs()`, and transmit any returned
+`SendDatagram` directives. Tell the engine the time of day with `setClock`, or it can not check
+[generations](docs/protocol.md#21-node-identity-and-incarnation).
+
+`Seal` turns messages into signed datagrams, and refuses those that nobody of the cluster has signed. Give it the secret
+with `seal.addKey(1, secret)`. Messages are [not encrypted](docs/protocol.md#41-signatures):
 
 ```cpp
-#include <tribe/protocol/messageParser.hpp>
-#include <tribe/protocol/messageWriter.hpp>
+#include <tribe/protocol/seal.hpp>
 #include <tribe/tribe.hpp>
 
-#include <solace/byteBuffer.hpp>
+#include <cstdint>
 
 Solace::Result<void, tribe::Error>
 onDatagram(tribe::TribeEngine& engine,
-           tribe::TimestampMs nowMs,
+           tribe::Seal& seal,
+           tribe::TimestampMs nowMs,       // steady clock
+           std::uint64_t wallTimeUs,       // microseconds since 1970
            tribe::Address const& srcAddress,
            Solace::MemoryView datagram,
-           tribe::SenderTrust trust,
            auto&& sendDatagram) {
-	Solace::ByteReader reader{datagram};
-	auto const clusterId = engine.model().params().clusterId;
-	auto maybeMessage = tribe::MessageParser{}.parse(reader, clusterId);
-	if (!maybeMessage) {
-		return maybeMessage.moveError();
+	auto const maybeOpened = seal.open(datagram);
+	if (!maybeOpened) {
+		return Solace::Ok();  // From a stranger, or damaged: counted in seal.counters()
 	}
 
-	auto maybeOut = engine.onMessage(nowMs, srcAddress, *maybeMessage, trust);
+	engine.setClock(nowMs, wallTimeUs / 1000);
+	auto maybeOut = engine.onMessage(nowMs, srcAddress, (*maybeOpened).message);
 	if (!maybeOut) {
 		return maybeOut.moveError();
 	}
 
-	Solace::ByteBuffer<tribe::Gossip::MaxMessageSize> outBuf{};
+	Solace::byte buffer[tribe::Gossip::MaxMessageSize];
 	for (auto const& directive : (*maybeOut).directives) {
-		auto const& send = std::get<tribe::SendDatagram>(directive);
-		Solace::ByteWriter   writer{outBuf};
-		tribe::MessageWriter msgWriter{writer, clusterId};
-		if (auto res = msgWriter.write(send.message); !res) {
-			return res;
+		auto const& send   = std::get<tribe::SendDatagram>(directive);
+		auto        closed = seal.close(send.message, wallTimeUs, Solace::wrapMemory(buffer));
+		if (!closed) {
+			return closed.moveError();
 		}
-		sendDatagram(send.destination, outBuf.data());
+		sendDatagram(send.destination, *closed);
 	}
 
 	return Solace::Ok();

@@ -106,12 +106,17 @@ using MembershipEvent = std::variant<PeerJoined,
 /// If there is more to do than fits, TribeEngine::nextDeadlineMs() is due at once, and onTick() goes on with the rest.
 struct StepOutput {
 	static constexpr std::size_t MaxDirectives = 32;
+
+	/// Not defaulted, and the lists have no initializer: otherwise `StepOutput{}` clears all of its 29 KB, for each
+	/// datagram.
+	StepOutput() noexcept {}
+
 	/// One message can tell of the sender's return, and with each rumor of a peer that is dead and removed.
 	static constexpr std::size_t MaxEvents     = (2 * Gossip::MaxGossipPerPacket) + 2;
 
 	/// Outbound directives (datagrams to send).
-	Solace::InplaceVector<Directive, MaxDirectives>     directives{};
-	Solace::InplaceVector<MembershipEvent, MaxEvents>   events{};
+	Solace::InplaceVector<Directive, MaxDirectives>     directives;
+	Solace::InplaceVector<MembershipEvent, MaxEvents>   events;
 	/// Directives and events that did not fit. This is a fault of the engine: it should stop before.
 	Solace::uint32                                      lost{0};
 };

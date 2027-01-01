@@ -38,6 +38,8 @@ jobs:
             max_len: 256
           - target: protocol
             max_len: 2048
+          - target: seal
+            max_len: 2048
           - target: engine
             max_len: 4096
     env:

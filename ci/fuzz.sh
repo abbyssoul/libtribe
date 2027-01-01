@@ -5,7 +5,7 @@ set -euo pipefail
 # Usage:
 #   bash ci/fuzz.sh [seconds] [target]
 # Examples:
-#   bash ci/fuzz.sh 600             # Fuzz all targets (address, protocol, engine) for 600s each
+#   bash ci/fuzz.sh 600             # Fuzz all targets (address, protocol, seal, engine) for 600s each
 #   bash ci/fuzz.sh 600 protocol    # Fuzz only fuzz_protocol for 600s
 
 export CC=${CC:-clang}
@@ -16,9 +16,9 @@ selected=${2:-all}
 [[ $seconds =~ ^[1-9][0-9]*$ ]] || { echo "Expected a positive time limit in seconds" >&2; exit 2; }
 
 case "$selected" in
-    all) targets=(address protocol engine) ;;
-    address|protocol|engine) targets=("$selected") ;;
-    *) echo "Unknown fuzz target '$selected' (expected: all, address, protocol, engine)" >&2; exit 2 ;;
+    all) targets=(address protocol seal engine) ;;
+    address|protocol|seal|engine) targets=("$selected") ;;
+    *) echo "Unknown fuzz target '$selected' (expected: all, address, protocol, seal, engine)" >&2; exit 2 ;;
 esac
 
 out=${FUZZ_OUT_DIR:-build/fuzz}
@@ -54,6 +54,7 @@ for target in "${targets[@]}"; do
     case "$target" in
         address)  max_len=256 ;;
         protocol) max_len=2048 ;;
+        seal)     max_len=2048 ;;
         engine)   max_len=4096 ;;
     esac
 

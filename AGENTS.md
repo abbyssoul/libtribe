@@ -23,6 +23,8 @@ Apply them to library code, examples and tests. Keep changes local and require C
     `self.gen = T_gen + 1` via self-refutation. Drivers should also seed initial `gen` monotonically (e.g., Unix time).
   - Lifeguard Buddy System must synthesize `Suspect(P, P.gen)` directly from `TribeModel`'s active peer state when
     packing gossip to a currently-suspected peer `P`, even after the rumor ages out of `_gossipQueue`.
+  - Datagrams are signed and checked by `Seal` only, before anything but the header is read. Do not sign in a driver, and do
+    not answer what it refuses. Change something in it on purpose to see that its tests notice: two gaps were found that way.
   - Untrusted packets are dropped in `TribeEngine::onMessage` before any handler, even with the id of a member: only
     `ConnectRequest` gets a rejection. Do not check trust in handlers instead: `Leave` was forgotten that way.
   - `Ping`/`PingReq` from authenticated non-members must never mutate the receiver's active view (no auto-join/auto-heal).

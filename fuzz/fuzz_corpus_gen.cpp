@@ -214,13 +214,17 @@ buildProtocolPackets(GroupID clusterId) {
 }
 
 void
-generateProtocolAndEngineSeeds(std::filesystem::path const& protoDir, std::filesystem::path const& engineDir) {
+generateProtocolAndEngineSeeds(std::filesystem::path const& protoDir,
+							   std::filesystem::path const& sealDir,
+							   std::filesystem::path const& engineDir) {
 	std::filesystem::create_directories(protoDir);
+	std::filesystem::create_directories(sealDir);
 	std::filesystem::create_directories(engineDir);
 
 	auto const packets = buildProtocolPackets(GroupID{.value = 42});
 	for (auto const& [name, bytes] : packets) {
 		writeFile(protoDir / name, bytes.data(), bytes.size());
+		writeFile(sealDir / name, bytes.data(), bytes.size());
 	}
 
 	// Build multi-step fuzz_engine scripts that combine packets, ticks, untrusted probes, and leave.
@@ -268,7 +272,7 @@ main(int argc, char const* argv[]) {
 
 	std::filesystem::path const root{argv[1]};
 	generateAddressSeeds(root / "address");
-	generateProtocolAndEngineSeeds(root / "protocol", root / "engine");
+	generateProtocolAndEngineSeeds(root / "protocol", root / "seal", root / "engine");
 
 	return EXIT_SUCCESS;
 }

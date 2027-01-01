@@ -83,10 +83,11 @@ private:
 	Result<void, Error> _status{Ok()};
 };
 
+}  // anonymous namespace
 
-/// @param header Its sender and receiver belong to the message too.
+
 Result<Message, Error>
-parseBody(Gossip::MessageHeader const& header, ByteReader& src) noexcept {
+MessageParser::parseBody(Gossip::MessageHeader const& header, ByteReader& src) const noexcept {
 	FieldReader reader{src};
 
 	switch (header.type) {
@@ -170,7 +171,6 @@ parseBody(Gossip::MessageHeader const& header, ByteReader& src) noexcept {
 	return makeError(TribeError::InvalidMessage, "MessageParser::parse");
 }
 
-}  // anonymous namespace
 
 
 Result<Gossip::MessageHeader, Error>

@@ -22,6 +22,7 @@
 #include "tribe/networkAddress.hpp"
 #include "tribe/protocol/messageParser.hpp"
 #include "tribe/protocol/messageWriter.hpp"
+#include "tribe/protocol/seal.hpp"
 #include "tribe/tribe.hpp"
 
 #include <solace/byteBuffer.hpp>
@@ -196,6 +197,26 @@ TEST(TestNoAllocation, tribeEngineAndBroadcastModelDoNotAllocateOnHotPath) {
 		ASSERT_TRUE(update(broadcastModel, JoinBroadcastGroup{.groupAddress = bcast}).isOk());
 		ASSERT_TRUE(update(broadcastModel, Broadcast{.groupAddress = bcast, .rounds = 1}).isOk());
 		ASSERT_TRUE(update(broadcastModel, LeaveBroadcastGroup{.groupAddress = bcast}).isOk());
+	}
+	EXPECT_EQ(before, allocationCount);
+}
+
+
+TEST(TestNoAllocation, signedDatagramsDoNotAllocate) {
+	byte storage[Gossip::MaxMessageSize]{};
+
+	auto const before = allocationCount;
+	{
+		Seal seal{GroupID{.value = 7}};
+		ASSERT_TRUE(seal.addKey(1, StringView{"old"}.view()).isOk());
+		ASSERT_TRUE(seal.addKey(2, StringView{"new"}.view()).isOk());
+		ASSERT_TRUE(seal.signWith(2).isOk());
+		ASSERT_TRUE(seal.removeKey(1).isOk());
+		auto const datagram = seal.close(LeaveMessage{.nodeInfo = {.id = {2}, .gen = 1}}, 1, wrapMemory(storage));
+		ASSERT_TRUE(datagram.isOk());
+		EXPECT_TRUE(seal.open(*datagram).isOk());
+		storage[60] = static_cast<byte>(storage[60] ^ 1U);
+		EXPECT_TRUE(seal.open(*datagram).isError());
 	}
 	EXPECT_EQ(before, allocationCount);
 }

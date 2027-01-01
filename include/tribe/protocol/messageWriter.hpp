@@ -37,10 +37,15 @@ namespace tribe {
 class MessageWriter {
 public:
 	/// @param stamp When the messages are sent: microseconds since 1970, or 0 to leave it open.
-	constexpr explicit MessageWriter(Solace::ByteWriter& dest, GroupID clusterId = {}, Solace::uint64 stamp = 0) noexcept
+	/// @param key Number of the secret that the messages are signed with afterwards, see Seal. 0: they are not.
+	constexpr explicit MessageWriter(Solace::ByteWriter& dest,
+									 GroupID clusterId = {},
+									 Solace::uint64 stamp = 0,
+									 Solace::uint8 key = 0) noexcept
 		: _writer{dest}
 		, _clusterId{clusterId}
 		, _stamp{stamp}
+		, _key{key}
 	{}
 
 	constexpr Solace::ByteWriter&       writer() noexcept { return _writer; }
@@ -67,6 +72,7 @@ private:
 	Solace::ByteWriter& _writer;
 	GroupID             _clusterId{};
 	Solace::uint64      _stamp{0};
+	Solace::uint8       _key{0};
 };
 
 }  // End of namespace tribe

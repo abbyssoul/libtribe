@@ -41,6 +41,10 @@ struct MessageParser {
 	[[nodiscard]]
 	Solace::Result<Gossip::MessageHeader, Error> parseMessageHeader(Solace::ByteReader& src) const noexcept;
 
+	/// Parse the fields after a header. Its ids belong to the message too.
+	[[nodiscard]]
+	Solace::Result<Message, Error> parseBody(Gossip::MessageHeader const& header, Solace::ByteReader& src) const noexcept;
+
 	/// Parse a complete gossip datagram into an Envelope without allocating memory.
 	[[nodiscard]]
 	Solace::Result<Envelope, Error> parseEnvelope(Solace::ByteReader& src) const noexcept;

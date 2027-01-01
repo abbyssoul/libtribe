@@ -22,15 +22,13 @@
 #include "peerTelemetry.hpp"
 
 #include "tribe/ostream.hpp"
-#include "tribe/protocol/messageParser.hpp"
-#include "tribe/protocol/messageWriter.hpp"
+#include "tribe/protocol/seal.hpp"
 #include "tribe/tribe.hpp"
 
 #include <clime/parser.hpp>
 #include <kvic/kvic.hpp>
 #include <logq/log.hpp>
 #include <metriq/collector.hpp>
-#include <solace/hashing/hmac.hpp>
 #include <solace/inplaceVector.hpp>
 #include <solace/output_utils.hpp>
 #include <solace/version.hpp>
@@ -60,6 +58,7 @@ namespace /* anonymous */ {
 
 Version const         AppVersion{0, 1, 0};
 constexpr std::size_t MaxCliSeeds       = 16;
+constexpr uint8       KeyNumber         = 1;  ///< Of the secret, which has to be the same on all nodes.
 
 /// Batches to receive before timers and signals get their turn.
 constexpr std::size_t MaxBatchesInARow  = 4;
@@ -175,8 +174,7 @@ public:
 		, _deadlineTimer{io}
 		, _statsTimer{io}
 		, _startTime{std::chrono::steady_clock::now()}
-		, _clusterId{settings.clusterId}
-		, _signature{clusterSecret.empty() ? none : makeSignature(clusterSecret)}
+		, _seal{settings.clusterId, settings.maxClockSkewMs}
 		, _boundAddress{_socket.localAddress()}
 		, _wantedReceiveBuffer{socketSettings.receiveBufferBytes}
 		, _statsInterval{statsInterval}
@@ -188,6 +186,9 @@ public:
 		}
 		_engine = maybeEngine.moveResult();
 		_engine.setClock(nowMs(), wallTimeUs() / 1000U);
+		if (!clusterSecret.empty() && !_seal.addKey(KeyNumber, clusterSecret.view())) {
+			throw std::runtime_error{"The secret of the cluster can not be used"};
+		}
 
 		for (auto const& seedAddr : initialSeeds) {
 			static_cast<void>(_engine.addBootstrap(seedAddr, nowMs()));
@@ -199,9 +200,10 @@ public:
 	void start() {
 		_log.info("[START] node={} gen={} cluster={} bind={} maxPeers={} targetPeers={} bootstraps={} auth={} "
 				  "receiveBuffer={} sendBuffer={}",
-				  fmt::streamed(_engine.self().id), _engine.self().gen, _clusterId.value, fmt::streamed(_boundAddress),
+				  fmt::streamed(_engine.self().id), _engine.self().gen, _engine.model().params().clusterId.value,
+				  fmt::streamed(_boundAddress),
 				  _engine.model().params().maxPeers, _engine.model().params().effectiveTargetPeers(),
-				  _engine.bootstraps().size(), _signature ? "hmac-sha256" : "open", _socket.receiveBufferBytes(),
+				  _engine.bootstraps().size(), (_seal.signingKey() != 0) ? "hmac-sha256" : "open", _socket.receiveBufferBytes(),
 				  _socket.sendBufferBytes());
 		if (_socket.receiveBufferBytes() < _wantedReceiveBuffer) {
 			_log.warning("The system limits the receive buffer to {} bytes instead of {}. Bursts can get lost: raise "
@@ -224,7 +226,7 @@ public:
 				.engine       = _engine.stats(),
 				.socket       = _socket.counters(),
 				.kernelDrops  = _socket.kernelDrops(),
-				.undecodable  = _undecodable,
+				.refused      = _seal.counters(),
 				.lostLogLines = _log.lostLines(),
 		};
 	}
@@ -266,11 +268,6 @@ public:
 	}
 
 private:
-	/// Hashes the secret once for all datagrams.
-	static Optional<hashing::HmacSha256> makeSignature(StringView secret) {
-		return Optional<hashing::HmacSha256>{hashing::HmacSha256{secret.view()}};
-	}
-
 	TimestampMs nowMs() const noexcept {
 		auto const elapsed = std::chrono::steady_clock::now() - _startTime;
 
@@ -290,25 +287,14 @@ private:
 			return;
 		}
 
-		auto          buffer = _socket.nextDatagram();
-		ByteWriter    writer{buffer};
-		MessageWriter msgWriter{writer, _clusterId, wallTimeUs()};
-		if (auto const res = msgWriter.write(dir.message); !res) {
-			_log.warning("Encode failed: {}", fmt::streamed(res.getError()));
+		auto const datagram = _seal.close(dir.message, wallTimeUs(), _socket.nextDatagram());
+		if (!datagram) {
+			_log.warning("Encode failed: {}", fmt::streamed(datagram.getError()));
 
 			return;
 		}
 
-		if (_signature) {
-			auto const tag = (*_signature).sign(writer.viewWritten());
-			if (auto const res = writer.write(tag.data()); !res) {
-				_log.warning("Failed to append HMAC tag: {}", fmt::streamed(res.getError()));
-
-				return;
-			}
-		}
-
-		_socket.enqueue(dir.destination, writer.viewWritten().size());
+		_socket.enqueue(dir.destination, (*datagram).size());
 	}
 
 	/// What was lost, or nothing: one line for each datagram would make it worse.
@@ -345,16 +331,18 @@ private:
 
 	/// How the engine is doing. The numbers from `probes` on are totals since the start.
 	void reportStats() {
-		auto const  stats = _engine.stats();
-		auto const& total = stats.counters;
+		auto const  stats   = _engine.stats();
+		auto const& total   = stats.counters;
+		auto const& refused = _seal.counters();
 		_log.info("[STATS] node={} members={} suspects={} seeds={} rumorsWaiting={} tombstones={} lhm={} probes={} "
 				  "probesUnanswered={} probesFailed={} joined={} suspected={} refuted={} died={} left={} released={} "
-				  "selfRefuted={} joinsSentOn={} untrusted={} fromFuture={} undecodable={} rumorsDisplaced={} outputLost={}",
+				  "selfRefuted={} joinsSentOn={} fromFuture={} notSigned={} "
+				  "unknownKey={} wrongSignature={} undecodable={} rumorsDisplaced={} outputLost={}",
 				  fmt::streamed(_engine.self().id), stats.members, stats.suspects, stats.seeds, stats.rumorsWaiting,
 				  stats.tombstones, stats.localHealthMultiplier, total.probes, total.probesUnanswered,
 				  total.probesFailed, total.joined, total.suspected, total.refuted, total.died, total.left,
-				  total.released, total.selfRefuted, total.joinsSentOn, total.untrusted, total.fromFuture,
-				  _undecodable,
+				  total.released, total.selfRefuted, total.joinsSentOn, total.fromFuture,
+				  refused.notSigned, refused.unknownKey, refused.wrongSignature, refused.undecodable,
 				  total.rumorsDisplaced, total.outputLost);
 	}
 
@@ -473,40 +461,24 @@ private:
 	}
 
 	void onDatagram(TimestampMs now, Address const& srcAddr, MemoryView payload) {
-		SenderTrust trust = SenderTrust::ClusterMember;
-
-		if (_signature) {
-			if (payload.size() <= hashing::HmacSha256::TagSize) {
-				trust = SenderTrust::Untrusted;
-			} else {
-				auto const bodyLen  = payload.size() - hashing::HmacSha256::TagSize;
-				auto const bodyView = payload.slice(0, bodyLen);
-				trust               = (*_signature).verify(bodyView, payload.slice(bodyLen, payload.size()))
-						? SenderTrust::ClusterMember
-						: SenderTrust::Untrusted;
-				payload             = bodyView;
-			}
+		auto const maybeOpened = _seal.open(payload);
+		if (!maybeOpened) {
+			return;  // Counted by the seal: a line in the log for each would let anybody fill it
 		}
+		auto const& message = (*maybeOpened).message;
 
-		ByteReader reader{payload};
-		auto const maybeMsg = _parser.parse(reader, _clusterId);
-		if (!maybeMsg) {
-			++_undecodable;
-			return;
-		}
-
-		if (std::holds_alternative<ConnectResponseRedirect>(*maybeMsg)) {
-			auto const& redir = std::get<ConnectResponseRedirect>(*maybeMsg);
+		if (std::holds_alternative<ConnectResponseRedirect>(message)) {
+			auto const& redir = std::get<ConnectResponseRedirect>(message);
 			_log.info("[REDIRECT] node={} from={} alt={}", fmt::streamed(_engine.self().id), fmt::streamed(srcAddr),
 					  fmt::streamed(redir.altAddress));
 		}
 
-		if (auto const* rejected = std::get_if<ConnectResponseRejected>(&*maybeMsg);
-			rejected && rejected->reason == JoinRefusal::ClockSkew && trust == SenderTrust::ClusterMember) {
+		if (auto const* rejected = std::get_if<ConnectResponseRejected>(&message);
+			rejected && rejected->reason == JoinRefusal::ClockSkew) {
 			_log.warning("{} does not accept this node: the clock here is ahead of the one there", fmt::streamed(srcAddr));
 		}
 
-		auto const out = _engine.onMessage(now, srcAddr, *maybeMsg, trust);
+		auto const out = _engine.onMessage(now, srcAddr, message);
 		if (out) {
 			executeStep(*out);
 		}
@@ -518,15 +490,12 @@ private:
 	asio::steady_timer                    _deadlineTimer;
 	asio::steady_timer                    _statsTimer;
 	std::chrono::steady_clock::time_point _startTime;
-	GroupID                               _clusterId{};
-	Optional<hashing::HmacSha256>         _signature{};
+	Seal                                  _seal;
 	TribeEngine                           _engine;
-	MessageParser                         _parser{};
 	Address                               _boundAddress{};
 	Optional<TimestampMs>                 _armedDeadline{};
 	SocketCounters                        _reported{};
 	uint32                                _reportedDrops{0};
-	uint64                                _undecodable{0};  ///< Datagrams of others, or of another version
 	uint32                                _wantedReceiveBuffer{0};
 	std::chrono::milliseconds             _statsInterval;
 	bool                                  _sendLeaveOnStop{true};
