@@ -10,11 +10,11 @@ If you want to fix an issue or add a feature - code contribution is the best way
 
 * Clone the project.
 * Make any necessary changes to the source code. Please see [coding convention](docs/coding_convention.md) about code style.
-* Include any [additional documentation](#contribute-documentation) the changes might be needed.
+* Include any [additional documentation](#contributing-documentation) the changes might be needed.
 * When adding new feature it is essential to write tests that verify that your contribution works as expected.
 * When fixing existing issues it is essential to update existing tests accordingly.
 * All code changes are subject to automatic code quality checks run as part of CI. Code changes can not be accepted if they fail quality check so please make sure this checks pass by run `make codecheck` locally before submitting.
-* Write clear, concise commit message(s) using [conventional-changelog format](https://github.com/conventional-changelog/conventional-changelog-angular/blob/master/convention.md).
+* Write clear, concise commit message(s) using [conventional-changelog format](https://github.com/conventional-changelog-archived-repos/conventional-changelog-angular/blob/master/convention.md).
 * Go to https://github.com/abbyssoul/libtribe/pulls and open a new pull request with your changes.
 * If your PR is connected to an open issue, add a line in your PR's description that says `Fixes: #123`, where `#123` is the number of the issue you're fixing.
 
@@ -45,6 +45,6 @@ Documentation is essential part of any project. To contribute documentation:
 * Edit or add any relevant documentation.
 * Make sure your changes are formatted correctly and consistently with the rest of the documentation.
 * Re-read what you wrote, and run a spell-checker on it to make sure you didn't miss anything.
-* Write clear, concise commit message(s) using [conventional-changelog format](https://github.com/conventional-changelog/conventional-changelog-angular/blob/master/convention.md). Documentation commits should use `docs(<component>): <message>`.
+* Write clear, concise commit message(s) using [conventional-changelog format](https://github.com/conventional-changelog-archived-repos/conventional-changelog-angular/blob/master/convention.md). Documentation commits should use `docs(<component>): <message>`.
 * Go to https://github.com/abbyssoul/libtribe/pulls and open a new pull request with your changes.
 * If your PR is connected to an open issue, add a line in your PR's description that says `Fixes: #123`, where `#123` is the number of the issue you're fixing.
